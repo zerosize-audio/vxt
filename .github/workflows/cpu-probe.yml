@@ -1,0 +1,79 @@
+name: cpu-probe
+
+# Measures the engine's CPU use on Windows, Linux and macOS runners with the real V-Synth XT OS,
+# which is fetched from Roland at run time, checked against its SHA-256 and never stored.
+on:
+  push:
+    branches: [cpu-probe]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  probe:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    env:
+      OS_URL: https://static.roland.com/assets/media/zip/VSYNTHXTv202.zip
+      OS_SHA256: e994487fb12c5f96bce1eede9a545c9ff1702727d7eb70c0db94aa845baba32c
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Machine
+        run: |
+          python -c "import platform, os; print(platform.platform(), platform.processor(), os.cpu_count(), 'cpus')"
+          case "$RUNNER_OS" in
+            Windows) powershell -NoProfile -Command "(Get-CimInstance Win32_Processor).Name" ;;
+            Linux) lscpu | grep -E 'Model name|^CPU\(s\)' ;;
+            macOS) sysctl -n machdep.cpu.brand_string hw.ncpu ;;
+          esac
+
+      - name: Build
+        run: cargo build --release -p vxt-engine --example host_sim --example det_render
+
+      - name: Fetch the OS
+        run: |
+          pip install psutil
+          curl -fsSL -o "$RUNNER_TEMP/os.zip" "$OS_URL"
+          python - <<'EOF'
+          import hashlib, os, sys
+          path = os.path.join(os.environ["RUNNER_TEMP"], "os.zip")
+          digest = hashlib.sha256(open(path, "rb").read()).hexdigest()
+          print("sha256", digest)
+          sys.exit(digest != os.environ["OS_SHA256"])
+          EOF
+
+      - name: Boot and cache
+        run: |
+          target/release/examples/host_sim "$RUNNER_TEMP/os.zip" "$RUNNER_TEMP/cache" 3 48000 128 none "$RUNNER_TEMP/boot.wav" 2>&1 | grep -E "ready|gate|total"
+
+      - name: Idle, 60 s
+        run: |
+          python .github/cpu-probe/probe.py idle target/release/examples/host_sim "$RUNNER_TEMP/os.zip" "$RUNNER_TEMP/cache" 60 48000 128 none "$RUNNER_TEMP/idle.wav" 2> "$RUNNER_TEMP/idle.err"
+          grep -E "ready|^t=|total" "$RUNNER_TEMP/idle.err" | awk 'NR<=3 || NR%10==0 || /total/'
+
+      - name: Playing, 60 s
+        run: |
+          python .github/cpu-probe/probe.py play target/release/examples/host_sim "$RUNNER_TEMP/os.zip" "$RUNNER_TEMP/cache" 60 48000 128 seqpc "$RUNNER_TEMP/play.wav" 2> "$RUNNER_TEMP/play.err"
+          grep -E "ready|^t=|total" "$RUNNER_TEMP/play.err" | awk 'NR<=3 || NR%10==0 || /total/'
+
+      - name: Throughput, 120 s unpaced
+        run: |
+          python .github/cpu-probe/probe.py render target/release/examples/det_render "$RUNNER_TEMP/os.zip" "$RUNNER_TEMP/cache" 120 --warm | grep -vE "^t="
+
+      - name: Remove the OS
+        if: always()
+        run: rm -rf "$RUNNER_TEMP/os.zip" "$RUNNER_TEMP/cache" "$RUNNER_TEMP"/*.wav
