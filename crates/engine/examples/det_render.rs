@@ -198,6 +198,7 @@ fn main() {
     let j = m.jit_stats().unwrap_or_default();
     println!("FINAL frames={frames} cycles={} steps={} sha256={hex}", m.cycles - origin, m.steps);
     println!("jit {j:?}");
+    println!("idle {:?}", m.idle.stats);
     println!("wall {:.1} s for {total} s emulated", t0.elapsed().as_secs_f64());
     // The emulation thread's busy share and speed factor (emulated time per busy time), and the
     // compile threads' time inside the code generator, as a share of a core over the run.

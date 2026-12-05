@@ -411,6 +411,9 @@ impl Machine {
         if self.steps >= self.step_limit {
             return;
         }
+        if self.try_cached(head) {
+            return;
+        }
         let start = self.cpu.clone();
         let (c0, s0, r0) = (self.cycles, self.steps, self.cpu.retired);
         let store0 = self.cpu.store_ops();
@@ -453,9 +456,40 @@ impl Machine {
             Some(Ok(())) => {
                 self.idle.accepted_at(head);
                 let fp = idle::Footprint::of(&obs, &pcs);
-                self.skip_proven(&pcs, &ends, &fp, s0, c0, r0);
+                let (n, len, instructions) = (self.steps - s0, self.cycles - c0, self.cpu.retired - r0);
+                self.idle.stats.observed += 1;
+                self.idle.stats.accepted += 1;
+                // The proof is built before the skip, from the bytes the iteration left as it found them.
+                match idle::CachedProof::build(start, pcs.clone(), ends.clone(), (n, len, instructions), fp.clone(), &self.board) {
+                    Some(proof) => {
+                        self.skip_proven(&proof.pcs, &proof.ends, &proof.fp, (n, len, instructions));
+                        self.idle.keep(proof);
+                    }
+                    None => self.skip_proven(&pcs, &ends, &fp, (n, len, instructions)),
+                }
             }
         }
+    }
+
+    /// Skip a proven loop again from its head without executing it, when the cached proof of
+    /// `head` applies (see [`idle`]). False when there is none, it does not apply, or no whole
+    /// iteration fits before the next event; the caller then observes the iteration.
+    fn try_cached(&mut self, head: u32) -> bool {
+        let Some(proof) = self.idle.take_cached(head) else {
+            return false;
+        };
+        let hit = proof.applies(&self.cpu, &self.board) && !self.interrupt_would_be_taken();
+        let skipped = hit && {
+            let before = self.steps;
+            self.skip_proven(&proof.pcs, &proof.ends, &proof.fp, (proof.n, proof.len, proof.instructions));
+            self.steps > before
+        };
+        if skipped {
+            self.idle.accepted_at(head);
+            self.idle.stats.cached += 1;
+        }
+        self.idle.keep(proof);
+        skipped
     }
 
     /// Whether the CPU would accept an interrupt before its next instruction: unmasked by BL and
@@ -466,17 +500,12 @@ impl Machine {
                 Some((level, _)) if u32::from(level) > (self.cpu.sr & sh4::cpu::sr::IMASK) >> 4)
     }
 
-    /// Skip the whole iterations of a loop proven idle. The iteration ran from `s0` (step count),
-    /// `c0` (cycles) and `r0` (retired) and its PCs are `pcs`, the cycle at the end of each step
-    /// `ends` (from `c0`), its memory footprint `fp`; the machine is at its head again. DREQ-paced
+    /// Skip the whole iterations of a loop proven idle. The iteration has `n` steps, `len` cycles
+    /// and `instructions` retired instructions, its PCs are `pcs`, the cycle at the end of each
+    /// step `ends` (from its start), its memory footprint `fp`; the machine is at its head. DREQ-paced
     /// frames that are quiet for `fp` do not end the skip: they run inside the jump (see
     /// `Board::quiet_horizon` and [`Machine::jump_proven`]).
-    fn skip_proven(&mut self, pcs: &[u32], ends: &[u64], fp: &idle::Footprint, s0: u64, c0: u64, r0: u64) {
-        let n = self.steps - s0;
-        let len = self.cycles - c0;
-        let instructions = self.cpu.retired - r0;
-        self.idle.stats.observed += 1;
-        self.idle.stats.accepted += 1;
+    fn skip_proven(&mut self, pcs: &[u32], ends: &[u64], fp: &idle::Footprint, (n, len, instructions): (u64, u64, u64)) {
         let now = self.cycles;
         let cap = self.board.quiet_horizon(fp, event_cap_base(&self.board, self.panel_seen, self.stop_at, now));
         if cap == u64::MAX || n == 0 || len == 0 {
@@ -491,11 +520,11 @@ impl Machine {
         }
         if let Some(hot) = self.hot.as_mut() {
             // Samples that the skipped steps would have taken: the PC of step `i` of the
-            // iteration is `pcs[(i - s0) % n]`.
+            // iteration is `pcs[(i - steps) % n]`, `steps` being the step count at the head.
             let (first, end) = (self.steps, self.steps + k * n);
             let mut i = first.next_multiple_of(HOT_PERIOD);
             while i < end {
-                let pc = pcs[((i - s0) % n) as usize];
+                let pc = pcs[((i - first) % n) as usize];
                 *hot.entry(pc).or_default() += 1;
                 i += HOT_PERIOD;
             }

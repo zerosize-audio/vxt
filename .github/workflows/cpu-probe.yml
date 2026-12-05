@@ -19,7 +19,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, ubuntu-latest, macos-latest]
+        os: [windows-latest, ubuntu-latest]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     env:
@@ -60,19 +60,29 @@ jobs:
         run: |
           target/release/examples/host_sim "$RUNNER_TEMP/os.zip" "$RUNNER_TEMP/cache" 3 48000 128 none "$RUNNER_TEMP/boot.wav" 2>&1 | grep -E "ready|gate|total"
 
-      - name: Idle, 60 s
+      - name: Playing 60 s, priorities on
         run: |
-          python .github/cpu-probe/probe.py idle target/release/examples/host_sim "$RUNNER_TEMP/os.zip" "$RUNNER_TEMP/cache" 60 48000 128 none "$RUNNER_TEMP/idle.wav" 2> "$RUNNER_TEMP/idle.err"
-          grep -E "ready|^t=|total" "$RUNNER_TEMP/idle.err" | awk 'NR<=3 || NR%10==0 || /total/'
+          target/release/examples/host_sim "$RUNNER_TEMP/os.zip" "$RUNNER_TEMP/cache" 60 48000 128 seqpc "$RUNNER_TEMP/play0.wav"  2> "$RUNNER_TEMP/play0.err" || true
+          grep -E "audio gate|^t=|total" "$RUNNER_TEMP/play0.err" | awk 'NR<=2 || NR%10==0 || /total/'
 
-      - name: Playing, 60 s
+      - name: Playing 60 s, priorities off
         run: |
-          python .github/cpu-probe/probe.py play target/release/examples/host_sim "$RUNNER_TEMP/os.zip" "$RUNNER_TEMP/cache" 60 48000 128 seqpc "$RUNNER_TEMP/play.wav" 2> "$RUNNER_TEMP/play.err"
-          grep -E "ready|^t=|total" "$RUNNER_TEMP/play.err" | awk 'NR<=3 || NR%10==0 || /total/'
+          target/release/examples/host_sim "$RUNNER_TEMP/os.zip" "$RUNNER_TEMP/cache" 60 48000 128 seqpc "$RUNNER_TEMP/play1.wav" --no-qos 2> "$RUNNER_TEMP/play1.err" || true
+          grep -E "audio gate|^t=|total" "$RUNNER_TEMP/play1.err" | awk 'NR<=2 || NR%10==0 || /total/'
+
+      - name: Playing 60 s, load 2, priorities on
+        run: |
+          target/release/examples/host_sim "$RUNNER_TEMP/os.zip" "$RUNNER_TEMP/cache" 60 48000 128 seqpc "$RUNNER_TEMP/play2.wav" --load 2 2> "$RUNNER_TEMP/play2.err" || true
+          grep -E "audio gate|^t=|total" "$RUNNER_TEMP/play2.err" | awk 'NR<=2 || NR%10==0 || /total/'
+
+      - name: Playing 60 s, load 2, priorities off
+        run: |
+          target/release/examples/host_sim "$RUNNER_TEMP/os.zip" "$RUNNER_TEMP/cache" 60 48000 128 seqpc "$RUNNER_TEMP/play3.wav" --load 2 --no-qos 2> "$RUNNER_TEMP/play3.err" || true
+          grep -E "audio gate|^t=|total" "$RUNNER_TEMP/play3.err" | awk 'NR<=2 || NR%10==0 || /total/'
 
       - name: Throughput, 120 s unpaced
         run: |
-          python .github/cpu-probe/probe.py render target/release/examples/det_render "$RUNNER_TEMP/os.zip" "$RUNNER_TEMP/cache" 120 --warm | grep -vE "^t="
+          target/release/examples/det_render "$RUNNER_TEMP/os.zip" "$RUNNER_TEMP/cache" 120 --warm | grep -vE "^t="
 
       - name: Remove the OS
         if: always()

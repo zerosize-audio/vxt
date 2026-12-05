@@ -42,6 +42,19 @@
 //! ch1 unit is not written by it (see [`Footprint`] and `Board::quiet_horizon`). The skip then runs
 //! through quiet frames, which the machine advances as it advances any clock span, and stops
 //! before the first other one.
+//!
+//! Proof reuse. The same loop is proven again and again, with the same result. An accepted proof
+//! is therefore kept as a [`CachedProof`] (per head): the start state, the iteration's PCs, cycle
+//! ends and counts, its [`Footprint`], and a copy of every RAM byte in the footprint. The next time
+//! the machine reaches the head, the proof applies when the CPU state equals the stored start state
+//! (`same_architectural_state`), every stored byte still equals the RAM, and no interrupt would be
+//! taken. This is exact because an accepted iteration is a function of the CPU state and of the
+//! bytes it reads, fetches and stores, and by (c) its stores leave every byte as it found it. Both
+//! are compared. A proof whose footprint has any byte outside RAM (flash, say) is never kept. The
+//! skip itself is
+//! unchanged: the same event cap and the same count of whole iterations before it, so no event
+//! falls inside the window. A proof that does not apply, or leaves no whole iteration before the
+//! next event, falls back to executing and proving the iteration.
 
 use std::collections::BTreeMap;
 
@@ -131,6 +144,8 @@ pub struct Stats {
     pub rejected: [u64; 5],
     /// Whole iterations skipped.
     pub skipped_iterations: u64,
+    /// Skips that reused a proof instead of executing one.
+    pub cached: u64,
     /// DSP frames run inside skips (quiet frames that did not end a skip).
     pub quiet_frames: u64,
 }
@@ -155,6 +170,8 @@ pub enum Reject {
 #[derive(Debug)]
 pub struct Detector {
     slots: Vec<Visit>,
+    /// The last accepted proof per head slot (kept across [`Detector::reset`]).
+    cached: Vec<Option<CachedProof>>,
     /// Per-head profile, filled only while profiling.
     pub profile: BTreeMap<u32, LoopStat>,
     /// Skipper counts.
@@ -163,7 +180,12 @@ pub struct Detector {
 
 impl Default for Detector {
     fn default() -> Self {
-        Self { slots: vec![Visit::default(); SLOTS], profile: BTreeMap::new(), stats: Stats::default() }
+        Self {
+            slots: vec![Visit::default(); SLOTS],
+            cached: vec![None; SLOTS],
+            profile: BTreeMap::new(),
+            stats: Stats::default(),
+        }
     }
 }
 
@@ -177,6 +199,19 @@ impl Detector {
 
     fn slot(&mut self, pc: u32) -> &mut Visit {
         &mut self.slots[(pc as usize >> 1) % SLOTS]
+    }
+
+    /// Take the cached proof of head `pc` out of its slot, if there is one for exactly that head.
+    /// Give it back with [`Detector::keep`].
+    pub fn take_cached(&mut self, pc: u32) -> Option<CachedProof> {
+        let i = (pc as usize >> 1) % SLOTS;
+        if self.cached[i].as_ref().is_some_and(|c| c.head == pc) { self.cached[i].take() } else { None }
+    }
+
+    /// Store `proof` in the slot of its head, replacing what was there.
+    pub fn keep(&mut self, proof: CachedProof) {
+        let i = (proof.head as usize >> 1) % SLOTS;
+        self.cached[i] = Some(proof);
     }
 
     /// Record a visit of the head `cpu.pc` and say whether it is a candidate: the register state
@@ -395,6 +430,12 @@ impl Footprint {
         Self { reads: coalesce(reads.to_vec()), writes: coalesce(writes.to_vec()) }
     }
 
+    /// Every range the iteration touched (loads, fetches and stores), sorted and coalesced.
+    #[must_use]
+    pub fn ranges(&self) -> Vec<(u32, u32)> {
+        coalesce(self.reads.iter().chain(&self.writes).copied().collect())
+    }
+
     /// Whether `[lo, hi)` overlaps a load, an instruction fetch or a store of the iteration.
     #[must_use]
     pub fn touches(&self, lo: u32, hi: u32) -> bool {
@@ -405,6 +446,71 @@ impl Footprint {
     #[must_use]
     pub fn stores_into(&self, lo: u32, hi: u32) -> bool {
         overlaps(&self.writes, lo, hi)
+    }
+}
+
+/// Most RAM bytes a [`CachedProof`] keeps; a larger footprint is not cached.
+const MAX_CACHED_BYTES: u32 = 4096;
+
+/// An accepted proof, kept to skip the same loop again without executing it (see the module docs).
+#[derive(Clone, Debug)]
+pub struct CachedProof {
+    head: u32,
+    start: Cpu,
+    /// PC of each step of the iteration.
+    pub pcs: Vec<u32>,
+    /// Cycle at the end of each step, from the start of the iteration.
+    pub ends: Vec<u64>,
+    /// Steps per iteration.
+    pub n: u64,
+    /// Cycles per iteration.
+    pub len: u64,
+    /// Instructions retired per iteration.
+    pub instructions: u64,
+    /// What the iteration touched.
+    pub fp: Footprint,
+    /// RAM bytes of the footprint at the start of the iteration, range by range.
+    bytes: Vec<(u32, Vec<u8>)>,
+}
+
+impl CachedProof {
+    /// Keep the proof of an iteration that ran from `start` (its head is `start.pc`) and is
+    /// accepted, with the RAM as it is now (the same as at the start of the iteration, by (c)).
+    /// `None` when a byte of the footprint is not RAM, or the footprint is too large.
+    #[must_use]
+    pub fn build(
+        start: Cpu,
+        pcs: Vec<u32>,
+        ends: Vec<u64>,
+        (n, len, instructions): (u64, u64, u64),
+        fp: Footprint,
+        board: &Board,
+    ) -> Option<Self> {
+        let mut total = 0u32;
+        let mut bytes = Vec::new();
+        for (lo, hi) in fp.ranges() {
+            if hi <= lo {
+                return None;
+            }
+            total += hi - lo;
+            if total > MAX_CACHED_BYTES {
+                return None;
+            }
+            let copy = (lo..hi).map(|a| board.ram_value(a, 1).map(|v| v as u8)).collect::<Option<Vec<u8>>>()?;
+            bytes.push((lo, copy));
+        }
+        Some(Self { head: start.pc, start, pcs, ends, n, len, instructions, fp, bytes })
+    }
+
+    /// Whether the iteration would repeat from the machine now: the CPU state equals the start
+    /// state and every kept byte equals the RAM. (The interrupt check is the machine's.)
+    #[must_use]
+    pub fn applies(&self, cpu: &Cpu, board: &Board) -> bool {
+        cpu.pc == self.head
+            && cpu.same_architectural_state(&self.start)
+            && self.bytes.iter().all(|(lo, copy)| {
+                copy.iter().zip(*lo..).all(|(&b, a)| board.ram_value(a, 1) == Some(u32::from(b)))
+            })
     }
 }
 
@@ -563,5 +669,62 @@ mod tests {
         assert!(!det.candidate(&cpu), "backing off after two rejections");
         det.accepted_at(cpu.pc);
         assert!(det.candidate(&cpu), "a proof restarts the back-off at once");
+    }
+
+    fn proof_fixture() -> (Board, Cpu, CachedProof) {
+        let mut board = Board::new(vec![0; 0x20000], crate::Model::VSynthXt, None);
+        sh4::Bus::write32(&mut board, 0x0C00_2000, 0x1122_3344);
+        let mut cpu = Cpu::new();
+        cpu.pc = 0x0C00_1000;
+        let obs = Observation { log: vec![access(false, Region::Sdram, 0x0C00_2000)], undo: BTreeMap::new(), acks: 0 };
+        let fp = Footprint::of(&obs, &[0x0C00_1000, 0x0C00_1002]);
+        let proof = CachedProof::build(cpu.clone(), vec![0x0C00_1000, 0x0C00_1002], vec![1, 2], (2, 2, 2), fp, &board)
+            .expect("all bytes are RAM");
+        (board, cpu, proof)
+    }
+
+    #[test]
+    fn cached_proof_applies_to_equal_state_and_bytes() {
+        let (board, cpu, proof) = proof_fixture();
+        assert!(proof.applies(&cpu, &board));
+    }
+
+    #[test]
+    fn cached_proof_is_rejected_when_a_byte_differs() {
+        let (mut board, cpu, proof) = proof_fixture();
+        sh4::Bus::write8(&mut board, 0x0C00_2003, 0x45);
+        assert!(!proof.applies(&cpu, &board), "a loaded byte changed");
+        let (mut board, cpu, proof) = proof_fixture();
+        sh4::Bus::write8(&mut board, 0x0C00_1001, 0x45);
+        assert!(!proof.applies(&cpu, &board), "a fetched byte changed");
+    }
+
+    #[test]
+    fn cached_proof_is_rejected_when_the_cpu_state_differs() {
+        let (board, mut cpu, proof) = proof_fixture();
+        cpu.r[3] = 1;
+        assert!(!proof.applies(&cpu, &board));
+    }
+
+    #[test]
+    fn footprint_outside_ram_is_not_cached() {
+        let board = Board::new(vec![0; 0x20000], crate::Model::VSynthXt, None);
+        let mut cpu = Cpu::new();
+        cpu.pc = 0x0C00_1000;
+        let flash = Footprint::new(&[(0x1000, 0x1004)], &[]);
+        assert!(CachedProof::build(cpu, vec![], vec![], (1, 1, 1), flash, &board).is_none());
+    }
+
+    #[test]
+    fn detector_keeps_a_proof_across_reset_and_checks_the_head() {
+        let (_, _, proof) = proof_fixture();
+        let mut det = Detector::default();
+        det.keep(proof);
+        det.reset();
+        assert!(det.take_cached(0x0C00_1002).is_none(), "another head");
+        let got = det.take_cached(0x0C00_1000).expect("kept");
+        assert!(det.take_cached(0x0C00_1000).is_none(), "taken out");
+        det.keep(got);
+        assert!(det.take_cached(0x0C00_1000).is_some());
     }
 }

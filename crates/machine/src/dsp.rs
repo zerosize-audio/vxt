@@ -26,6 +26,25 @@ use esp_native::{Compile, Engine as NativeKernels, NativeEsp};
 pub const CPU_HZ: u64 = 240_000_000;
 /// DSP sample rate: one program pass per sample.
 pub const SAMPLE_RATE: u64 = 44_100;
+
+const fn gcd(a: u64, b: u64) -> u64 {
+    if b == 0 { a } else { gcd(b, a % b) }
+}
+/// `CPU_HZ / SAMPLE_RATE` in lowest terms (800000 / 147). Frame and cycle conversions split their
+/// argument by the denominator, so they stay exact in 64 bits without a 128-bit division, which
+/// costs about 1% of the emulation thread when it runs for every frame.
+const CYCLES_NUM: u64 = CPU_HZ / gcd(CPU_HZ, SAMPLE_RATE);
+const CYCLES_DEN: u64 = SAMPLE_RATE / gcd(CPU_HZ, SAMPLE_RATE);
+
+/// `ceil(frames * CPU_HZ / SAMPLE_RATE)`: the cycle at which frame `frames` is due.
+const fn frame_to_cycle(frames: u64) -> u64 {
+    (frames / CYCLES_DEN) * CYCLES_NUM + (frames % CYCLES_DEN * CYCLES_NUM).div_ceil(CYCLES_DEN)
+}
+
+/// `floor(cycle * SAMPLE_RATE / CPU_HZ)`: the frames due by `cycle`.
+const fn cycle_to_frames(cycle: u64) -> u64 {
+    (cycle / CYCLES_NUM) * CYCLES_DEN + cycle % CYCLES_NUM * CYCLES_DEN / CYCLES_NUM
+}
 // GRAM layout of the V-Synth program, from its GRAM operations (opcodes 0x20-0x2c, 0x38/0x3c,
 // operand m = bits 17:10). A word stored at even offset `m` is read back at `m + 1` one frame
 // later, so even offsets are where a writer stores and odd ones where a reader picks it up:
@@ -356,7 +375,7 @@ impl Dsp {
     /// Cycle at which the frame `ahead` frames after the next one is due (`0` is the next frame).
     #[must_use]
     pub fn frame_cycle(&self, ahead: u64) -> u64 {
-        (u128::from(self.frames + 1 + ahead) * u128::from(CPU_HZ)).div_ceil(u128::from(SAMPLE_RATE)) as u64
+        frame_to_cycle(self.frames + 1 + ahead)
     }
 
     /// Next output word for the ch0 window (area-1 read); 0 when none is ready.
@@ -393,7 +412,7 @@ impl Dsp {
 
     /// Run every frame that is due by absolute CPU cycle `now`.
     pub fn catch_up(&mut self, now: u64) {
-        let due = (u128::from(now) * u128::from(SAMPLE_RATE) / u128::from(CPU_HZ)) as u64;
+        let due = cycle_to_frames(now);
         while self.frames < due {
             self.run_frame();
         }
@@ -645,6 +664,22 @@ impl From<DspV3> for Dsp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn frame_and_cycle_conversions_match_the_wide_arithmetic() {
+        let wide_cycle = |f: u64| (u128::from(f) * u128::from(CPU_HZ)).div_ceil(u128::from(SAMPLE_RATE)) as u64;
+        let wide_frames = |c: u64| (u128::from(c) * u128::from(SAMPLE_RATE) / u128::from(CPU_HZ)) as u64;
+        let far = [1u64 << 40, 1 << 44, 3_000_000_000_000];
+        for base in [0u64, 147 * 1000, 44_100 * 3600 * 24].into_iter().chain(far) {
+            for f in base..base + 600 {
+                assert_eq!(frame_to_cycle(f), wide_cycle(f), "frame {f}");
+                let c = wide_cycle(f);
+                for cycle in [c.saturating_sub(1), c, c + 1, c + 5441] {
+                    assert_eq!(cycle_to_frames(cycle), wide_frames(cycle), "cycle {cycle}");
+                }
+            }
+        }
+    }
 
     /// Program the chip the way the firmware does: mode 0x34 (program word) at slot 0 and a few
     /// more slots, then the clock and run bits, and a non-trivial GRAM input.

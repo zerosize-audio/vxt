@@ -190,9 +190,10 @@ fn serve(jobs: &Receiver<Msg>, done: &Sender<Done>, stop: &AtomicBool) {
     }
 }
 
-/// Put the calling compile thread in the utility `QoS` class (macOS), so compiling never competes
-/// with the host's audio threads or the emulation thread. A pending block simply runs in the
-/// interpreter a little longer. No effect elsewhere.
+/// Put the calling compile thread in the background class, so compiling never competes with the
+/// host's audio threads or the emulation thread: utility `QoS` on macOS, below-normal thread
+/// priority on Windows, nice 10 on Linux. A pending block simply runs in the interpreter a little
+/// longer.
 #[cfg(target_os = "macos")]
 fn background_qos() {
     /// `QOS_CLASS_UTILITY` from `<sys/qos.h>`.
@@ -205,5 +206,29 @@ fn background_qos() {
     let _ = unsafe { pthread_set_qos_class_self_np(UTILITY, 0) };
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(windows)]
+fn background_qos() {
+    /// `THREAD_PRIORITY_BELOW_NORMAL`.
+    const BELOW_NORMAL: i32 = -1;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetCurrentThread() -> *mut core::ffi::c_void;
+        fn SetThreadPriority(thread: *mut core::ffi::c_void, priority: i32) -> i32;
+    }
+    // SAFETY: GetCurrentThread returns the calling thread's pseudo-handle, and BELOW_NORMAL is a
+    // documented priority value. The call only changes the calling thread's priority.
+    let _ = unsafe { SetThreadPriority(GetCurrentThread(), BELOW_NORMAL) };
+}
+
+#[cfg(target_os = "linux")]
+fn background_qos() {
+    unsafe extern "C" {
+        fn setpriority(which: i32, who: u32, prio: i32) -> i32;
+    }
+    // SAFETY: takes plain integer arguments and reads no memory of ours. `PRIO_PROCESS` (0) with
+    // `who = 0` targets the calling thread, and only its nice value changes.
+    let _ = unsafe { setpriority(0, 0, 10) };
+}
+
+#[cfg(not(any(target_os = "macos", windows, target_os = "linux")))]
 fn background_qos() {}
