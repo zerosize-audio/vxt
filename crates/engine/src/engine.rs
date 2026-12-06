@@ -210,6 +210,8 @@ pub struct Stats {
     pub dsp_native: u64,
     pub dsp_compiles: u64,
     pub dsp_failed: u64,
+    /// Program and erase commands sent to the internal flash (a WRITE of a patch, a setting).
+    pub storage_writes: u64,
 }
 
 /// An input to the front-panel microcontroller model or internal MIDI RX. The worker applies these
@@ -379,6 +381,7 @@ impl EngineHandle {
             dsp_native: self.shared.dsp_native.load(Ordering::Relaxed),
             dsp_compiles: self.shared.dsp_compiles.load(Ordering::Relaxed),
             dsp_failed: self.shared.dsp_failed.load(Ordering::Relaxed),
+            storage_writes: self.shared.storage_writes.load(Ordering::Relaxed),
         }
     }
 
