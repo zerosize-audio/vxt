@@ -87,6 +87,7 @@ pub fn state_of(snap: &Snapshot) -> (Led, &'static str) {
         None if snap.package.is_none() => (Led::Idle, "NO PACKAGE"),
         None | Some(Status::Starting | Status::Booting { .. }) => (Led::Busy, "BOOTING\u{2026}"),
         Some(Status::LoadingSnapshot) => (Led::Busy, "LOADING\u{2026}"),
+        Some(Status::Ready { .. }) if snap.old_state_kept => (Led::Warn, "OLD STATE KEPT"),
         Some(Status::Ready { .. }) => {
             let dropouts = snap.stats.map_or(0, |s| s.underrun_calls);
             (if dropouts > 0 { Led::Warn } else { Led::Ready }, "READY")
@@ -291,6 +292,10 @@ mod tests {
             old_state_kept: false,
         };
         let ready = || Status::Ready { from_cache: true, elapsed: std::time::Duration::ZERO };
+        let mut kept = snap(Some(ready()), Some("a.zip"), None);
+        assert_eq!(state_of(&kept), (Led::Ready, "READY"));
+        kept.old_state_kept = true;
+        assert_eq!(state_of(&kept), (Led::Warn, "OLD STATE KEPT"), "an unused saved state is shown");
         assert_eq!(loading_of(&snap(None, None, None), false), Some(Loading::NoPackage));
         assert_eq!(loading_of(&snap(None, Some("a.zip"), None), false), Some(Loading::Starting));
         assert_eq!(loading_of(&snap(Some(Status::Starting), Some("a.zip"), None), false), Some(Loading::Starting));
