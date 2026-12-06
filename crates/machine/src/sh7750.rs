@@ -126,7 +126,7 @@ impl Timer {
 }
 
 /// SH7750 on-chip peripheral block.
-#[derive(serde::Serialize, serde::Deserialize)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub struct Sh7750 {
     /// Written in key order so that equal states give equal snapshot bytes.
     #[serde(serialize_with = "crate::board::sorted_map")]

@@ -22,6 +22,8 @@ ab_glyph = "0.2.32"
 [features]
 # Dispatch counters for the cpu-profile CI workflow; off by default and never enabled for releases.
 profiling = ["machine/profiling"]
+# Check the machine's lazy device paths against an eager shadow (see `machine`'s `lazy-check`).
+lazy-check = ["machine/lazy-check"]
 
 [dev-dependencies]
 assert_no_alloc = "1.1"

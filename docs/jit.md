@@ -129,6 +129,15 @@ After a run the dispatcher adds the run's steps and cycles to the machine counte
 devices for the part not yet advanced. If anything forced a mid-run sync, the cached event cap and
 interrupt state are recomputed before the next run.
 
+Device advances are lazy (`crates/machine/src/lazy.rs`): an advance that ends before the devices'
+next due cycle (the first cycle at which advancing would do more than move counters: a timer or
+serial event, a DMA countdown or queued job, a UART event, an IRL raise, a DSP frame, a panel poll
+with work) only records how far the devices lag, and the event cap and the pending interrupt come
+from caches. Every device access (the same set the exit rule syncs for) first brings the devices
+to its cycle and invalidates the caches, as do full advances, interrupt acknowledges and the start
+and end of each run call. The results are the eager ones bit for bit; debug builds (and the
+`lazy-check` feature) compare every cached value and every flush with an eagerly advanced shadow.
+
 Otherwise the dispatcher falls back to `Machine::step()` (the interpreter) for one step. That
 path takes interrupts, handles sleep, and covers short budgets and uncompiled PCs.
 
@@ -371,29 +380,8 @@ and `poc --jit` keeps the synchronous path.
   (a few steps per stop, 64 at most); a tail that stops land on thousands of times is still compiled.
   Exactness does not depend on it: it only changes when an entry is compiled. It is not applied
   when `hot_after` is 1 (the warm-up, and the engine's default `Options::jit_hot_after`).
-* **Regions** (see *Phase 6: regions*) are compiled by the worker too, behind the blocks. When a
-  block reaches `region_hot`, or `queue_region` is given a saved head, the head joins a deferred
-  queue (in order, once each). After every lookup and every handled answer the queue is fed: while
-  no block request is pending and no region job is with the workers, the oldest head is taken
-  (skipped if its region exists or is pending) and the emulation thread plans the region from guest
-  memory then (`Region::form_with_stops`: about 5 µs per plan, 186 steps per region formed, on the
-  firmware with `SH4_JIT_PROFILE`). A region compile takes tens of milliseconds; sent at once into
-  the threads' FIFO it delayed the warm list and the first notes' blocks, which ran interpreted
-  meanwhile (host_sim, 40 s chord-program, regions at 1024: 9 557 underrun frames at t = 2 s, against
-  0 without regions; 0 with the queue). The compile threads also take every message already in
-  their channel before compiling and compile blocks before regions; a reset answers the jobs queued
-  before it as dropped (their ids are no longer pending) and starts a new module. Planning then
-  marks the pages of all the region's units as code pages, and sends the plan as a job with its own request id
-  (`Jit::region_pending`, by entry; its PCs are not covered). The block, and every other block,
-  keeps running until the region is installed. A region request follows the block rules: a write
-  to any of its pages cancels it (`invalidate_pages`), `invalidate_all` and a flush cancel all of
-  them, a result whose id is no longer pending is dropped, and a result whose units no longer read
-  as planned (`steps_match` over every unit) is counted in `async_stale` and dropped. A dropped
-  request restarts the entry's chain count, so the region is planned again only once the entry is
-  hot again. On install the region is wired as the synchronous lookup wires it: entered in the
-  region index, its pages in `by_page`, and the entry's front-cache slot and link pointed at the
-  region (so chains into the entry take the region at once). The code compiled on the worker counts
-  chain attempts as the synchronous path's does (`worker::Job::hot`).
+* **Regions** are not formed in this mode (`region_hot` has no effect while the worker is on).
+  Region formation runs on the calling thread, and the point of this mode is to keep compiles off it.
 * **Warm-up.** `engine::warm::precompile` calls `lookup` for every entry point of the warm list.
   With the worker that only queues the compiles, so warm-up returns at once and the blocks are
   installed as the workers finish them, while audio plays. (The alternative, waiting for the queue
@@ -404,12 +392,6 @@ and `poc --jit` keeps the synchronous path.
   sounds, which the scripted session does not reach. The worker saves it every 60 s while playing
   (when the JIT has compiled since the last save) and when the engine stops, merged with the previous
   file and capped at 32,768 entries. The next start precompiles it after the scripted list.
-  With regions on (`Options::jit_region_hot`, off by default, or `SH4_JIT_REGION_HOT`), the heads
-  `(pc, key)` of the live regions are saved at the same times to
-  `{hash}-v{SNAPSHOT_VERSION}-jit-regions.keys` (merged the same way, capped at 2,048), and the next
-  start queues a region job for each head after the warm list (`Jit::queue_region`): each plan is
-  formed from the live machine's memory, and install checks it as above, so a head whose code has
-  changed since it was saved is dropped there (`restored_region_plan_whose_bytes_changed_is_dropped_at_install`).
 * `Jit::wait_pending` blocks until every job sent to the workers has been answered and handled.
   Tests and tools use it; the emulation thread does not.
 
@@ -418,12 +400,7 @@ is the reference while a block is pending, so the run is the same run. The oracl
 check this: `async_random_programs_match_interpreter` (200 random programs, the dispatcher
 alternates between waiting for installs and interpreting), the store-while-pending and
 changed-bytes tests, and the play and boot oracles (byte-identical between no JIT, `--jit`, and
-`--jit-async`, three runs of the async mode). With regions:
-`async_random_cfg_programs_with_regions_match_interpreter` (300 structured programs, threshold 1,
-over 120 regions installed), `async_region_whose_page_is_written_while_pending_is_dropped` (a store
-into a page that only the pending region marked cancels it; the region planned next runs the new
-bytes and is entered through the front cache), the restored-plan tests, and `det_render` (exact
-timing, async) with regions at 1024 and at 1 hashing the same audio as the main build.
+`--jit-async`, three runs of the async mode).
 
 ### Measurements (async compilation)
 
@@ -787,29 +764,8 @@ its first step fits the cycle limit in exact timing, or the clock is before it i
 its steps fit the step limit). Otherwise the unit leaves as before (flush, store, chain). An RTS compares its target
 against the return points of the region. The hot trigger counts chain attempts in the link slot
 (`Link::hits`); the attempt that reaches the threshold leaves for the dispatcher, which forms the
-region. Every chain counter is halved every 2^29 emulated cycles (2.24 s at 240 MHz,
-`REGION_DECAY_CYCLES`, checked at the start of a run while regions are on), so the threshold is a
-rate: an entry becomes a region when it is entered about `region_hot / 4` times per period or more,
-not when its lifetime count gets there. A page written by a store or DMA discards every region that
-has a unit on it. Blocks are one-unit regions, so one emitter serves both. With the compile workers,
-the region is planned on the emulation thread and compiled on a worker (see *Asynchronous
-compilation*).
-
-Churn (measured with `SH4_JIT_PROFILE`, `jit_bench <zip> <cache> 5 4`, synchronous compile,
-threshold 1024, chords playing; the counters are `Jit::region_diag`). Before the decay, regions kept
-forming in every 4 s round after the 4 s warm-up: 17, 25, 13, 16 and 10 (338 in all, 5 193 units),
-108 to 302 ms of compile per round. None of it was invalidation: no region was dropped (page write,
-`invalidate_all` or flush: 0), and no head was formed twice. The cause was the counter: it never
-decayed, so code entered a few dozen times a second crossed 1024 seconds after it was compiled.
-Of the 338 heads, 220 were formed 3 to 30 s after their block was compiled, and those regions took
-15.8 M of the run's 222.4 M region edges while making up 3 032 of the 5 193 units compiled; the 23
-formed 10 to 30 s after their block took 5 885 edges in all. 151 heads were already a unit of a live
-region (131 of them with every unit inside one live region), but those regions took 153 M edges
-(their heads are entered from outside the larger region), so they are kept. With the decay: 251
-regions (3 729 units), 222.2 M edges, and 11, 2, 1, 0 and 1 regions in the five rounds (5 to 107 ms
-of compile per round). With the compile workers (`JIT_BENCH_ASYNC=1`): 334 regions (4 900 units;
-more near-duplicates form while a larger region is still pending), 18, 6, 1, 0 and 1 per round,
-no drops.
+region. A page written by a store or DMA discards every region that has a unit on it. Blocks are
+one-unit regions, so one emitter serves both.
 
 Exactness: `cargo test -p sh4-jit` passes with regions forced on (threshold 1): the random
 multi-block programs (`random_cfg_programs_match_interpreter`, 300 seeds, over 18 000 region edges
@@ -821,7 +777,7 @@ boot (screenshot, stdout) against the interpreter, and `--jit-verify 1000000` is
 (1 069 144 units) and from the play snapshot (1 559 180 units).
 
 Speed: not a gain yet, so regions are off by default (`SH4_JIT_REGION_HOT` sets the threshold, 0 is
-off; the engine's `Options::jit_region_hot` sets it too). Boot, 3e9 steps, release: no regions 26.3 s; regions at threshold 256 about 69 s with 1 413
+off). Boot, 3e9 steps, release: no regions 26.3 s; regions at threshold 256 about 69 s with 1 413
 regions (33 067 units), of which about 63 s of the run is compile time (about 28 ms per region) and the
 code runs in about 5 s in both cases; threshold 4096 is 34.2 s. Regions are not the time saver yet
 because compiling a 23-unit function costs far more than the chain trampolines it removes.

@@ -6,8 +6,7 @@
 
 use sh4::{Bus, Cpu, RamRegion, cpu::sr};
 
-use crate::worker::{Job, Worker};
-use crate::{Chain, Jit, JitHost, Key, MAX_BLOCK_STEPS, MAX_STEP_CYCLES, Region, Start};
+use crate::{Chain, Jit, JitHost, Key, MAX_BLOCK_STEPS, MAX_STEP_CYCLES, Start};
 
 /// Physical RAM of the test bus (addresses are masked with `0x00FF_FFFF`).
 const RAM: usize = 16 << 20;
@@ -236,24 +235,13 @@ fn compare_with(
     steps: u64,
     window: Option<u64>,
 ) -> (Cpu, Jit) {
-    compare_mode(program, setup, steps, window, false, TEST_REGION_HOT)
+    compare_mode(program, setup, steps, window, false)
 }
 
 /// As [`compare`], with the compile worker (`asynchronous`): blocks are interpreted while their
 /// compile is pending, and the run alternates between waiting for the worker and not.
 fn compare_async(program: &[(u32, Vec<u16>)], setup: impl Fn(&mut Cpu, &mut TestBus), steps: u64) -> (Cpu, Jit) {
-    compare_mode(program, setup, steps, None, true, 0)
-}
-
-/// As [`compare_async`], with regions on at `region_hot`: regions are planned on this thread and
-/// compiled by the worker while their blocks keep running.
-fn compare_async_regions(
-    program: &[(u32, Vec<u16>)],
-    setup: impl Fn(&mut Cpu, &mut TestBus),
-    steps: u64,
-    region_hot: u64,
-) -> (Cpu, Jit) {
-    compare_mode(program, setup, steps, None, true, region_hot)
+    compare_mode(program, setup, steps, None, true)
 }
 
 /// The start state of the differential tests: `program` loaded, PC at 0x10000, privileged mode,
@@ -276,7 +264,6 @@ fn compare_mode(
     steps: u64,
     window: Option<u64>,
     asynchronous: bool,
-    region_hot: u64,
 ) -> (Cpu, Jit) {
     let (mut cpu_i, mut bus_i) = start_state(program, &setup);
     let totals_i = run_interpreter(&mut cpu_i, &mut bus_i, steps);
@@ -286,8 +273,9 @@ fn compare_mode(
     let mut jit = Jit::new().expect("cranelift host");
     if asynchronous {
         jit.set_async(true).expect("compile worker");
+    } else {
+        jit.set_region_hot(TEST_REGION_HOT);
     }
-    jit.set_region_hot(region_hot);
     let totals_j = match window {
         Some(seed) => run_jit_windowed(&mut cpu_j, &mut host, &mut jit, steps, &mut Rng(seed.wrapping_mul(0x2545_F491_4F6C_DD1D) | 1)),
         None if asynchronous => run_jit_async(&mut cpu_j, &mut host, &mut jit, steps),
@@ -1499,246 +1487,6 @@ fn region_across_two_pages_is_dropped_when_one_page_is_written() {
     );
     assert!(jit.stats.invalidated > 0, "the page write invalidated nothing");
     assert!(jit.stats.regions_formed > 0, "no region was formed");
-}
-
-/// The structured random programs of `random_cfg_programs_match_interpreter` with the compile
-/// worker and regions forced on (threshold 1): regions are planned on this thread, compiled by the
-/// worker, and installed while the blocks they were planned from keep running; the dispatcher
-/// alternates between waiting for the worker and not.
-#[test]
-fn async_random_cfg_programs_with_regions_match_interpreter() {
-    let (mut planned, mut installed) = (0, 0);
-    for seed in 1..=300u64 {
-        let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
-        let code = random_cfg(&mut rng);
-        let regs = random_regs(&mut rng);
-        let mut fpscr = 0x0004_0001u32;
-        fpscr |= (rng.below(2) as u32) << 21 | (rng.below(2) as u32) << 20 | (rng.below(2) as u32) << 18;
-        let fd = rng.below(8) == 0;
-        let mut fr = [[0u32; 16]; 2];
-        for bank in &mut fr {
-            for r in bank.iter_mut() {
-                *r = random_fr(&mut rng);
-            }
-        }
-        let fpul = random_fr(&mut rng);
-        let (_, jit) = compare_async_regions(
-            &[(CFG_BASE, code)],
-            |cpu, _| {
-                cpu.r = regs;
-                cpu.fpscr = fpscr;
-                cpu.fr = fr;
-                cpu.fpul = fpul;
-                if fd {
-                    cpu.set_sr(sr::MD | sr::FD);
-                }
-            },
-            3000,
-            TEST_REGION_HOT,
-        );
-        planned += jit.stats.regions_formed;
-        installed += jit.stats.region_installs;
-    }
-    assert!(installed > 120, "regions installed: {installed} of {planned} planned");
-}
-
-/// Two pages: a block at 0x10F00 (page A) branches to page B, whose code branches back. The
-/// region planned from the block covers both pages. A store into page B while the region's
-/// compile is pending cancels it (page B held no compiled code, so only the request marked it as a
-/// code page), the cancelled result is never installed, and the region planned next runs the new
-/// bytes, matching the interpreter.
-#[test]
-fn async_region_whose_page_is_written_while_pending_is_dropped() {
-    let bra = |from: u32, to: u32| 0xA000 | ((to.wrapping_sub(from + 4) as i32 / 2) & 0xFFF) as u16;
-    let program = vec![
-        (0x0001_0F00, vec![0x7001, bra(0x0001_0F02, 0x0001_1000), NOP]),
-        (0x0001_1000, vec![0x7102, bra(0x0001_1002, 0x0001_0F00), NOP]),
-    ];
-    let setup = |cpu: &mut Cpu, _: &mut TestBus| cpu.pc = 0x0001_0F00;
-    let (mut cpu, bus) = start_state(&program, &setup);
-    let mut host = TestHost { bus, advances: Vec::new() };
-    let mut jit = Jit::new().expect("cranelift host");
-    jit.set_async(true).expect("compile worker");
-    jit.set_region_hot(1);
-    let key = Key::of_cpu(&cpu);
-    assert!(jit.lookup(&mut host.bus, cpu.pc, key).is_none(), "first lookup queues the block");
-    jit.wait_pending(&mut host.bus);
-    let block = jit.lookup(&mut host.bus, cpu.pc, key).expect("block installed");
-    assert_eq!(jit.stats.regions_formed, 1, "the hot block plans its region");
-    assert_eq!(jit.pending_count(), 1, "the region is pending");
-    assert_eq!(jit.info(block).steps, 2, "the block runs while the region is pending");
-    // Page B gets `add #3,r1` in place of `add #2,r1`.
-    host.bus.write16(0x0001_1000, 0x7103);
-    let dirty = host.bus.take_dirty_code_pages();
-    assert_eq!(dirty, vec![0x0001_1000], "the pending region made page B a code page");
-    jit.invalidate_pages(&dirty);
-    assert_eq!(jit.pending_count(), 0, "the store cancels the region request");
-    jit.wait_pending(&mut host.bus);
-    assert_eq!(jit.stats.region_installs, 0, "the cancelled region is not installed");
-    assert_eq!(jit.stats.async_stale, 0, "dropped by its id, not by the install check");
-    // The next lookups plan the region again from the new bytes and install it.
-    let _ = jit.lookup(&mut host.bus, cpu.pc, key);
-    jit.wait_pending(&mut host.bus);
-    assert_eq!(jit.stats.region_installs, 1);
-    let (mut cpu_i, mut bus_i) = start_state(&program, &setup);
-    bus_i.write16(0x0001_1000, 0x7103);
-    let totals_i = run_interpreter(&mut cpu_i, &mut bus_i, 300);
-    let entries = jit.stats.block_entries;
-    let totals_j = run_jit_async(&mut cpu, &mut host, &mut jit, 300);
-    assert_eq!(totals_i, totals_j, "cycles and steps differ");
-    assert_eq!(format!("{cpu_i:?}"), format!("{cpu:?}"), "CPU state differs");
-    assert_eq!(cpu.r[1], 3 * 75, "the new add ran every pass");
-    // The installed region replaced the block in the front cache and the link: one function entry
-    // per run, not one per block (the blocks alone chain 150 times).
-    assert!(jit.stats.block_entries - entries < 10, "entries: {}", jit.stats.block_entries - entries);
-}
-
-/// A region planned from a saved entry (`queue_region`, as the engine does at start) whose guest
-/// bytes change behind the protocol's back after it was planned and before the result arrives:
-/// the install check drops it, no region is installed, and the code that runs is the
-/// interpreter's. (A change before planning needs no check: the plan reads the new bytes.)
-#[test]
-fn restored_region_plan_whose_bytes_changed_is_dropped_at_install() {
-    let bra = |from: u32, to: u32| 0xA000 | ((to.wrapping_sub(from + 4) as i32 / 2) & 0xFFF) as u16;
-    let program = vec![
-        (0x0001_0F00, vec![0x7001, bra(0x0001_0F02, 0x0001_1000), NOP]),
-        (0x0001_1000, vec![0x7102, bra(0x0001_1002, 0x0001_0F00), NOP]),
-    ];
-    let setup = |cpu: &mut Cpu, _: &mut TestBus| cpu.pc = 0x0001_0F00;
-    let (mut cpu, bus) = start_state(&program, &setup);
-    let mut host = TestHost { bus, advances: Vec::new() };
-    let mut jit = Jit::new().expect("cranelift host");
-    jit.set_async(true).expect("compile worker");
-    jit.set_region_hot(1 << 20);
-    let key = Key::of_cpu(&cpu);
-    assert!(jit.queue_region(&mut host.bus, 0x0001_0F00, key), "the saved head is queued");
-    assert!(!jit.queue_region(&mut host.bus, 0x0001_0F00, key), "one request per head");
-    // Plan and send it now (what the next lookup would do: no block is pending).
-    jit.feed_regions(&mut host.bus);
-    assert_eq!(jit.stats.regions_formed, 1);
-    // Change page B's first word without a write notice.
-    host.bus.load(0x0001_1000, &[0x7103]);
-    jit.wait_pending(&mut host.bus);
-    assert_eq!(jit.stats.async_stale, 1, "the install check sees the changed unit");
-    assert_eq!(jit.stats.region_installs, 0);
-    assert!(jit.region_keys().is_empty());
-    let (mut cpu_i, mut bus_i) = start_state(&program, &setup);
-    bus_i.load(0x0001_1000, &[0x7103]);
-    let totals_i = run_interpreter(&mut cpu_i, &mut bus_i, 300);
-    let totals_j = run_jit_async(&mut cpu, &mut host, &mut jit, 300);
-    assert_eq!(totals_i, totals_j, "cycles and steps differ");
-    assert_eq!(format!("{cpu_i:?}"), format!("{cpu:?}"), "CPU state differs");
-}
-
-/// A region planned from a saved entry whose bytes are unchanged is installed, and lookups at its
-/// entry return it.
-#[test]
-fn restored_region_plan_is_installed_and_used() {
-    let bra = |from: u32, to: u32| 0xA000 | ((to.wrapping_sub(from + 4) as i32 / 2) & 0xFFF) as u16;
-    let program = vec![
-        (0x0001_0F00, vec![0x7001, bra(0x0001_0F02, 0x0001_1000), NOP]),
-        (0x0001_1000, vec![0x7102, bra(0x0001_1002, 0x0001_0F00), NOP]),
-    ];
-    let setup = |cpu: &mut Cpu, _: &mut TestBus| cpu.pc = 0x0001_0F00;
-    let (mut cpu, bus) = start_state(&program, &setup);
-    let mut host = TestHost { bus, advances: Vec::new() };
-    let mut jit = Jit::new().expect("cranelift host");
-    jit.set_async(true).expect("compile worker");
-    jit.set_region_hot(1 << 20);
-    let key = Key::of_cpu(&cpu);
-    assert!(jit.queue_region(&mut host.bus, 0x0001_0F00, key));
-    jit.wait_pending(&mut host.bus);
-    assert_eq!(jit.stats.region_installs, 1);
-    assert_eq!(jit.region_keys(), vec![(0x0001_0F00, key)]);
-    let (mut cpu_i, mut bus_i) = start_state(&program, &setup);
-    let totals_i = run_interpreter(&mut cpu_i, &mut bus_i, 300);
-    let totals_j = run_jit_async(&mut cpu, &mut host, &mut jit, 300);
-    assert_eq!(totals_i, totals_j, "cycles and steps differ");
-    assert_eq!(format!("{cpu_i:?}"), format!("{cpu:?}"), "CPU state differs");
-    assert_eq!(jit.stats.block_steps, 300, "the region ran every step");
-}
-
-/// Two pages that loop into each other (a region of two units from either head), and a lone block.
-fn two_page_loop_and_a_block() -> Vec<(u32, Vec<u16>)> {
-    let bra = |from: u32, to: u32| 0xA000 | ((to.wrapping_sub(from + 4) as i32 / 2) & 0xFFF) as u16;
-    vec![
-        (0x0001_0F00, vec![0x7001, bra(0x0001_0F02, 0x0001_1000), NOP]),
-        (0x0001_1000, vec![0x7102, bra(0x0001_1002, 0x0001_0F00), NOP]),
-        (0x0001_2000, vec![NOP, 0x000B, NOP]),
-    ]
-}
-
-/// Region heads wait in the deferred queue while a block request is pending: a block requested
-/// after two regions were asked for is compiled and installed first, and the regions are planned
-/// one at a time after it, each once the workers have nothing else.
-#[test]
-fn async_block_request_goes_before_deferred_regions() {
-    let (cpu, bus) = start_state(&two_page_loop_and_a_block(), &|_: &mut Cpu, _: &mut TestBus| {});
-    let mut host = TestHost { bus, advances: Vec::new() };
-    let mut jit = Jit::new().expect("cranelift host");
-    jit.set_async(true).expect("compile worker");
-    jit.set_region_hot(1 << 20);
-    let key = Key::of_cpu(&cpu);
-    assert!(jit.queue_region(&mut host.bus, 0x0001_0F00, key));
-    assert!(jit.queue_region(&mut host.bus, 0x0001_1000, key));
-    assert!(!jit.queue_region(&mut host.bus, 0x0001_1000, key), "a head is queued once");
-    assert_eq!(jit.stats.regions_formed, 0, "nothing is planned before a lookup or an answer");
-    assert_eq!(jit.pending_count(), 2);
-    assert!(jit.lookup(&mut host.bus, 0x0001_2000, key).is_none(), "the block is requested");
-    assert_eq!(jit.stats.regions_formed, 0, "no region is planned while a block request is pending");
-    let done = jit.worker.as_ref().and_then(Worker::recv_blocking).expect("an answer");
-    assert!(!done.is_region, "the first answer is the block");
-    jit.accept(&mut host.bus, done);
-    assert_eq!(jit.stats.async_installs, 1, "the block is installed");
-    assert_eq!(jit.stats.region_installs, 0);
-    assert_eq!(jit.stats.regions_formed, 1, "then one region is planned");
-    assert_eq!(jit.regions_in_flight, 1);
-    jit.wait_pending(&mut host.bus);
-    assert_eq!(jit.stats.region_installs, 2, "both regions are installed in the end");
-    assert_eq!(jit.pending_count(), 0);
-    assert!(jit.lookup(&mut host.bus, 0x0001_2000, key).is_some());
-}
-
-/// A job for the worker built from the code at `pc` on `bus`: a block, or the region formed there.
-fn worker_job(bus: &mut TestBus, id: u64, pc: u32, is_region: bool) -> Job {
-    let key = Key::of(sr::MD, 0);
-    let region =
-        if is_region { Region::form(bus, pc, key).expect("a region") } else { Region::single(pc, key, crate::discover(bus, pc, key)) };
-    Job { id, region, is_region, hot: None, profile: false, block_timing: false }
-}
-
-/// A compile thread takes everything in its channel before compiling, and compiles the blocks
-/// first; a reset answers the jobs queued before it as dropped and compiles the ones after it.
-#[test]
-fn worker_compiles_queued_blocks_before_regions() {
-    let mut bus = TestBus::new();
-    for (addr, code) in two_page_loop_and_a_block() {
-        bus.load(addr, &code);
-    }
-    let mut worker = Worker::spawn(1).expect("a compile thread");
-    let hold = worker.hold();
-    worker.submit(worker_job(&mut bus, 1, 0x0001_0F00, true));
-    worker.submit(worker_job(&mut bus, 2, 0x0001_2000, false));
-    worker.submit(worker_job(&mut bus, 3, 0x0001_1000, true));
-    worker.submit(worker_job(&mut bus, 4, 0x0001_0F00, false));
-    drop(hold);
-    let order: Vec<u64> = (0..4).map(|_| worker.recv_blocking().expect("an answer").id).collect();
-    assert_eq!(order, vec![2, 4, 1, 3], "blocks first, each kind in order");
-
-    let hold = worker.hold();
-    worker.submit(worker_job(&mut bus, 5, 0x0001_0F00, true));
-    worker.submit(worker_job(&mut bus, 6, 0x0001_2000, false));
-    worker.reset();
-    worker.submit(worker_job(&mut bus, 7, 0x0001_1000, true));
-    worker.submit(worker_job(&mut bus, 8, 0x0001_2000, false));
-    drop(hold);
-    let answers: Vec<(u64, bool)> = (0..4)
-        .map(|_| {
-            let done = worker.recv_blocking().expect("an answer");
-            (done.id, done.result.is_ok())
-        })
-        .collect();
-    assert_eq!(answers, vec![(6, false), (5, false), (8, true), (7, true)], "dropped by the reset, then blocks first");
 }
 
 #[test]

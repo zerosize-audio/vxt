@@ -271,7 +271,6 @@ pub(crate) fn resume(m: &mut Machine, opts: &Options) -> Result<(), String> {
     if opts.jit {
         m.set_jit_async(opts.jit_async)?;
         m.set_block_timing(opts.jit_block_timing);
-        crate::warm::set_region_hot(m, opts);
     }
     m.board.dsp_enabled = true;
     m.board.dsp.set_engine(opts.dsp_engine);

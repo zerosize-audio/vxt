@@ -156,18 +156,12 @@ pub struct Stats {
     pub block_entries: u64,
     /// Nanoseconds spent generating and finalizing code.
     pub compile_nanos: u64,
-    /// Regions formed: plans of more than one block, compiled at once (synchronous mode) or queued
-    /// for the worker (async mode).
+    /// Regions formed (compiled functions of more than one block).
     pub regions_formed: u64,
     /// Units (blocks) in the regions formed.
     pub region_units: u64,
     /// Regions that could not be compiled (they are not tried again; the entry block runs).
     pub region_failures: u64,
-    /// Regions installed (in synchronous mode every region formed is installed at once).
-    pub region_installs: u64,
-    /// Regions discarded after they were installed (a page they lie on was written, the cache was
-    /// flushed or cleared), or dropped before install (cancelled, or the guest code changed).
-    pub region_dropped: u64,
     /// Compile requests handed to the worker (async mode).
     pub async_requests: u64,
     /// Results installed from the worker.
@@ -200,12 +194,6 @@ const EMPTY: u32 = u32::MAX;
 /// Chain attempts into a block before it is turned into a region (0 turns regions off, the default:
 /// region compilation does not pay yet, see docs/jit.md). Set `SH4_JIT_REGION_HOT` to change it.
 const REGION_HOT: u64 = 0;
-/// Emulated cycles between two halvings of every chain counter (`Link::hits`), so that the region
-/// threshold is a rate: a block becomes a region when it is entered about `region_hot / 4` times
-/// per period, not when its lifetime count gets there. 2^29 cycles is 2.24 s at 240 MHz. Without
-/// it, code entered a few dozen times a second crossed the threshold 3 to 30 s after it was
-/// compiled, so regions kept forming in every round of a steady session (see docs/jit.md).
-const REGION_DECAY_CYCLES: u64 = 1 << 29;
 
 struct Entry {
     pc: u32,
@@ -222,10 +210,6 @@ struct Entry {
     region: bool,
     /// Region formation was tried from this block and failed, so it is not tried again.
     no_region: bool,
-    /// The units of a region, `(pc, key)` of each, entry first; empty for a block.
-    units: Box<[(u32, Key)]>,
-    /// When the entry was installed (profiling only, for the region diagnostics).
-    born: Option<std::time::Instant>,
     /// Profile counters of a region (see `codegen::SITE_*`); empty unless profiling.
     counters: Box<[Cell<u64>]>,
     /// The kind of each counter.
@@ -266,8 +250,6 @@ pub struct Jit {
     seq: u64,
     /// Chain attempts before a block becomes a region (0: no regions).
     region_hot: u64,
-    /// The machine cycle at which the chain counters are halved next (see [`REGION_DECAY_CYCLES`]).
-    next_decay: u64,
     /// Regions count their units and edges (set by `SH4_JIT_PROFILE`).
     profile: bool,
     /// Loop-stop + hook-stop bitmap read by compiled code (see [`runtime::BlockCtx::stops`]).
@@ -289,16 +271,6 @@ pub struct Jit {
     worker: Option<Worker>,
     /// Requests in flight, by entry (async mode).
     pending: HashMap<(u32, Key), Pending>,
-    /// Region requests in flight, by entry (async mode). Same ids and cancel rules as `pending`;
-    /// their PCs are not covered (the blocks they are formed from keep running meanwhile).
-    region_pending: HashMap<(u32, Key), Pending>,
-    /// Region heads waiting to be planned (async mode), in order, without duplicates (`deferred_set`).
-    /// A region is planned and sent only while no block request is pending and no region job is
-    /// with the workers (see [`Jit::feed_regions`]), so region compiles never delay block compiles.
-    deferred: std::collections::VecDeque<(u32, Key)>,
-    deferred_set: std::collections::HashSet<(u32, Key)>,
-    /// Region jobs sent to the workers whose results have not been received (cancelled ones included).
-    regions_in_flight: usize,
     /// Entries whose compile failed. They are interpreted until the cache is flushed.
     failed: std::collections::HashSet<(u32, Key)>,
     /// The id the next request gets. Ids are never reused, so a late result cannot match a later request.
@@ -320,64 +292,8 @@ pub struct Jit {
     /// The timing mode of the generated code: block timing when set, exact otherwise (see
     /// [`Jit::set_block_timing`]).
     block_timing: bool,
-    /// Region formation diagnostics (`SH4_JIT_PROFILE` only).
-    diag: Option<Box<RegionDiag>>,
     /// Counters.
     pub stats: Stats,
-}
-
-/// Region formation diagnostics, kept only with `SH4_JIT_PROFILE` (see [`Jit::region_diag`]).
-#[derive(Default)]
-struct RegionDiag {
-    /// Times each head `(pc, key)` was formed.
-    heads: HashMap<(u32, Key), u32>,
-    /// Formations of a head that was formed before.
-    repeat: u64,
-    /// Formations whose head is a unit (not the entry) of a live region.
-    head_in_live: u64,
-    /// Formations whose units are all units of one live region.
-    covered: u64,
-    /// Formations by units: 2, 3-4, 5-8, 9-16, 17-32, 33-64.
-    sizes: [u64; 6],
-    /// Runs of the head's block (as the dispatcher's entry) before formation: 0, 1-3, 4-15, ...,
-    /// by powers of 4.
-    runs: [u64; 8],
-    /// Seconds from the head block's install to formation: <0.1, <0.3, <1, <3, <10, <30, more.
-    age: [u64; 7],
-    /// Per head: whether it was inside a live region at formation, whether all its units were, and
-    /// its age bucket.
-    class: HashMap<(u32, Key), (bool, bool, usize)>,
-    /// Regions discarded by a page write, by `invalidate_all`, by a flush or clear.
-    dropped_page: u64,
-    dropped_all: u64,
-    dropped_flush: u64,
-    /// Plans tried (on the emulation thread), the time they took, and the steps of the plans formed.
-    plans: u64,
-    plan_nanos: u64,
-    plan_steps: u64,
-}
-
-impl RegionDiag {
-    /// The counters as one line, for reports.
-    #[allow(clippy::cast_precision_loss, reason = "diagnostic averages")]
-    fn line(&self) -> String {
-        format!(
-            "heads {} (formed again {}), head inside a live region {}, all units in one live region {}, units 2/3-4/5-8/9-16/17-32/33-64 {:?}, head runs 0/1-3/4-15/16-63/64-255/256-1023/1024-4095/more {:?}, head age s <0.1/<0.3/<1/<3/<10/<30/more {:?}, dropped page {} all {} flush {}, plans {} ({} steps, {:.1} us each)",
-            self.heads.len(),
-            self.repeat,
-            self.head_in_live,
-            self.covered,
-            self.sizes,
-            self.runs,
-            self.age,
-            self.dropped_page,
-            self.dropped_all,
-            self.dropped_flush,
-            self.plans,
-            self.plan_steps,
-            self.plan_nanos as f64 / 1e3 / self.plans.max(1) as f64
-        )
-    }
 }
 
 /// A compile request in flight: its id, the physical pages the block lies on, and its step PCs.
@@ -419,7 +335,6 @@ impl Jit {
             live: 0,
             seq: 0,
             region_hot,
-            next_decay: REGION_DECAY_CYCLES,
             profile: std::env::var_os("SH4_JIT_PROFILE").is_some(),
             stops: vec![0; runtime::STOP_BYTES].into_boxed_slice(),
             base_stops: vec![0; runtime::STOP_BYTES].into_boxed_slice(),
@@ -430,10 +345,6 @@ impl Jit {
             cold: HashMap::new(),
             worker: None,
             pending: HashMap::new(),
-            region_pending: HashMap::new(),
-            deferred: std::collections::VecDeque::new(),
-            deferred_set: std::collections::HashSet::new(),
-            regions_in_flight: 0,
             failed: std::collections::HashSet::new(),
             next_req: 0,
             in_flight: 0,
@@ -442,7 +353,6 @@ impl Jit {
             ran: false,
             workers: std::env::var("SH4_JIT_WORKERS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(2),
             block_timing: false,
-            diag: std::env::var_os("SH4_JIT_PROFILE").is_some().then(Box::default),
             stats: Stats::default(),
         })
     }
@@ -531,9 +441,8 @@ impl Jit {
     /// With the worker, the first lookup of an entry queues its compile and returns `None`, so the
     /// host interprets that entry until a later lookup finds the installed code. The worker runs the
     /// same generator on the same region, so the code is the code the synchronous path makes; only
-    /// when it appears changes. A block that reaches the region threshold has its region planned on
-    /// this thread and compiled by the worker; the block runs until the region is installed.
-    /// Changing the mode clears the cache.
+    /// when it appears changes. Regions are not formed in this mode. Changing the mode clears the
+    /// cache.
     ///
     /// # Errors
     /// Fails if the worker thread cannot start or Cranelift cannot target this host.
@@ -543,7 +452,6 @@ impl Jit {
         }
         self.clear();
         self.in_flight = 0;
-        self.regions_in_flight = 0;
         self.worker = if on { Some(Worker::spawn(self.workers)?) } else { None };
         Ok(())
     }
@@ -590,62 +498,23 @@ impl Jit {
         self.worker.is_some()
     }
 
-    /// Compile requests queued or in flight (async mode): blocks, regions, and region heads waiting
-    /// to be planned.
+    /// Compile requests queued or in flight (async mode).
     #[must_use]
     pub fn pending_count(&self) -> usize {
-        self.pending.len() + self.region_pending.len() + self.deferred.len()
+        self.pending.len()
     }
 
     /// Set the chain attempts before a block becomes a region (0 turns regions off). Blocks
     /// compiled earlier keep their chain counting; the threshold they were compiled with applies.
-    /// The counts are halved every [`REGION_DECAY_CYCLES`] emulated cycles, so the threshold is a
-    /// rate. The default is `SH4_JIT_REGION_HOT` from the environment, or 0.
     pub fn set_region_hot(&mut self, hot: u64) {
         self.region_hot = hot;
     }
 
-    /// The chain attempts before a block becomes a region (0: regions are off).
-    #[must_use]
-    pub fn region_hot(&self) -> u64 {
-        self.region_hot
-    }
-
     /// Entry points (PC and key) of every compiled block, for warming another cache with the same
-    /// code. Regions are not listed; they form from the blocks that run hot (see
-    /// [`Jit::region_keys`]).
+    /// code. Regions are not listed; they form from the blocks that run hot.
     #[must_use]
     pub fn block_keys(&self) -> Vec<(u32, Key)> {
         self.index.keys().copied().collect()
-    }
-
-    /// Entry points (PC and key) of the live regions, for planning the same regions in another
-    /// cache (see [`Jit::queue_region`]).
-    #[must_use]
-    pub fn region_keys(&self) -> Vec<(u32, Key)> {
-        self.regions.keys().copied().collect()
-    }
-
-    /// Ask for the region whose entry is `(pc, key)`, as a block reaching the region threshold
-    /// would. In async mode the head joins the deferred queue (see [`Jit::feed_regions`]): it is
-    /// planned from guest memory when the workers have no block to compile, and installed by a
-    /// later lookup after the same checks as a block's result. Synchronously it is planned and
-    /// compiled at once. Returns whether the request was taken (async: queued; sync: a region
-    /// was formed): not when regions are off, when there is already one at that entry, one is
-    /// pending or queued, or (sync) when fewer than two units are reachable. A plan is only a
-    /// plan: what is installed is checked against guest memory then, so a stale entry (code that
-    /// moved since the list was saved) costs a plan and a compile, never a wrong result.
-    pub fn queue_region<B: Bus>(&mut self, bus: &mut B, pc: u32, key: Key) -> bool {
-        if self.region_hot == 0 || self.regions.contains_key(&(pc, key)) || self.region_pending.contains_key(&(pc, key)) {
-            return false;
-        }
-        if self.worker.is_some() {
-            self.defer_region((pc, key))
-        } else {
-            let formed = self.stats.regions_formed;
-            let _ = self.form_region(bus, pc, key);
-            self.stats.regions_formed > formed
-        }
     }
 
     /// Static facts about a live block.
@@ -665,16 +534,6 @@ impl Jit {
     /// # Panics
     /// Never, unless the cache's own bookkeeping is broken (an indexed entry is not live).
     pub fn lookup<B: Bus>(&mut self, bus: &mut B, pc: u32, key: Key) -> Option<BlockId> {
-        let found = self.lookup_entry(bus, pc, key);
-        if self.worker.is_some() {
-            self.feed_regions(bus);
-        }
-        found
-    }
-
-    /// [`Jit::lookup`] without feeding the deferred regions, which the caller does afterwards (so a
-    /// block this lookup requests is sent before any region).
-    fn lookup_entry<B: Bus>(&mut self, bus: &mut B, pc: u32, key: Key) -> Option<BlockId> {
         let from_run = std::mem::take(&mut self.ran);
         if self.worker.is_some() {
             self.install_ready(bus);
@@ -697,18 +556,10 @@ impl Jit {
         let link = self.links[slot];
         let hits = if link.pc == pc && link.key == u32::from(key.0) { link.hits + 1 } else { 1 };
         let entry = self.entries[id as usize].as_ref().expect("live entry");
-        if self.region_hot > 0 && hits >= self.region_hot && !entry.region && !entry.no_region {
-            if self.worker.is_some() {
-                // Queue the head; it is planned and compiled on the worker when no block waits,
-                // and the block runs meanwhile.
-                if !self.region_pending.contains_key(&(pc, key)) {
-                    self.defer_region((pc, key));
-                }
-            } else {
-                match self.form_region(bus, pc, key) {
-                    Some(region) => id = region,
-                    None => self.entries[id as usize].as_mut().expect("live entry").no_region = true,
-                }
+        if self.region_hot > 0 && self.worker.is_none() && hits >= self.region_hot && !entry.region && !entry.no_region {
+            match self.form_region(bus, pc, key) {
+                Some(region) => id = region,
+                None => self.entries[id as usize].as_mut().expect("live entry").no_region = true,
             }
         }
         let entry = self.entries[id as usize].as_ref().expect("live entry");
@@ -776,105 +627,9 @@ impl Jit {
         }
         self.pending.insert((pc, key), Pending { id, pages, pcs });
         self.stats.async_requests += 1;
-        let hot = self.hot();
         if let Some(worker) = self.worker.as_mut() {
-            worker.submit(Job { id, region, is_region: false, hot, profile: self.profile, block_timing: self.block_timing });
+            worker.submit(Job { id, region, profile: self.profile, block_timing: self.block_timing });
             self.in_flight += 1;
-        }
-    }
-
-    /// The chain threshold compiled into new code: `Some` while regions are on.
-    fn hot(&self) -> Option<u64> {
-        (self.region_hot > 0).then_some(self.region_hot)
-    }
-
-    /// Plan the region whose entry is `(pc, key)` from guest memory (the formation of the
-    /// synchronous path, without its compile). `None` when the cache is full or fewer than two
-    /// units are reachable.
-    fn plan_region<B: Bus>(&mut self, bus: &mut B, pc: u32, key: Key) -> Option<Region> {
-        if self.live >= MAX_LIVE {
-            return None;
-        }
-        let started = self.diag.is_some().then(std::time::Instant::now);
-        let region = Region::form_with_stops(bus, pc, key, &self.extra_stops);
-        if let (Some(diag), Some(started)) = (self.diag.as_deref_mut(), started) {
-            diag.plans += 1;
-            diag.plan_nanos += u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
-            diag.plan_steps += region.as_ref().map_or(0, |r| r.units.iter().map(|u| u.steps.len() as u64).sum());
-        }
-        let region = region?;
-        self.note_formation(&region);
-        self.stats.regions_formed += 1;
-        self.stats.region_units += region.units.len() as u64;
-        Some(region)
-    }
-
-    /// Add `head` to the deferred region queue unless it is there already. Returns whether it was added.
-    fn defer_region(&mut self, head: (u32, Key)) -> bool {
-        if !self.deferred_set.insert(head) {
-            return false;
-        }
-        self.deferred.push_back(head);
-        true
-    }
-
-    /// Send deferred regions to the workers while they have nothing better to do: while no block
-    /// request is pending and no region job is with them, take the oldest head, skip it when its
-    /// region exists or is pending, else plan it from guest memory now and submit it. A head whose
-    /// plan reaches fewer than two units marks its block (if live) as not a region head.
-    fn feed_regions<B: Bus>(&mut self, bus: &mut B) {
-        while self.pending.is_empty() && self.regions_in_flight == 0 {
-            let Some(head) = self.deferred.pop_front() else {
-                return;
-            };
-            self.deferred_set.remove(&head);
-            if self.region_hot == 0 || self.regions.contains_key(&head) || self.region_pending.contains_key(&head) {
-                continue;
-            }
-            match self.plan_region(bus, head.0, head.1) {
-                Some(region) => self.submit_region(bus, region),
-                None => {
-                    if let Some(entry) = self.index.get(&head).and_then(|&id| self.entries[id as usize].as_mut()) {
-                        entry.no_region = true;
-                    }
-                }
-            }
-        }
-    }
-
-    /// Drop every deferred region head (the cache was cleared or flash changed).
-    fn clear_deferred(&mut self) {
-        self.deferred.clear();
-        self.deferred_set.clear();
-    }
-
-    /// Queue the compile of `region` on the worker, as [`Jit::request_async`] does for a block:
-    /// its pages become code pages at once, so a write to any of them cancels the request.
-    fn submit_region<B: Bus>(&mut self, bus: &mut B, region: Region) {
-        let pages = region_pages(&region);
-        for &page in &pages {
-            bus.mark_code_page(page << 12);
-        }
-        let id = self.next_req;
-        self.next_req += 1;
-        let head = (region.units[0].pc, region.units[0].key);
-        self.region_pending.insert(head, Pending { id, pages, pcs: Vec::new() });
-        let hot = self.hot();
-        if let Some(worker) = self.worker.as_mut() {
-            worker.submit(Job { id, region, is_region: true, hot, profile: self.profile, block_timing: self.block_timing });
-            self.in_flight += 1;
-            self.regions_in_flight += 1;
-        }
-    }
-
-    /// A region request or result for `head` was dropped: count it, and restart the chain count of
-    /// its entry, so the region is planned again only when the entry is hot again.
-    fn drop_region_request(&mut self, head: (u32, Key)) {
-        self.stats.region_dropped += 1;
-        let slot = direct_slot(head.0, head.1);
-        let link = &mut self.links[slot];
-        if link.pc == head.0 && link.key == u32::from(head.1.0) {
-            link.hits = 0;
         }
     }
 
@@ -891,31 +646,17 @@ impl Jit {
     /// or drop it when it was cancelled, as in [`Jit::lookup`]). With the synchronous mode this does
     /// nothing. Warm-up and tests use it; the emulation thread never needs to.
     pub fn wait_pending<B: Bus>(&mut self, bus: &mut B) {
-        if self.worker.is_some() {
-            self.feed_regions(bus);
-        }
         while self.in_flight > 0 {
             let Some(done) = self.worker.as_ref().and_then(Worker::recv_blocking) else { break };
             self.accept(bus, done);
         }
     }
 
-    /// Handle one finished request (see [`Jit::accept_one`]), then feed the deferred regions.
-    fn accept<B: Bus>(&mut self, bus: &mut B, done: worker::Done) {
-        self.accept_one(bus, done);
-        self.feed_regions(bus);
-    }
-
     /// Handle one finished request: install it, or drop it when it was cancelled or superseded.
-    fn accept_one<B: Bus>(&mut self, bus: &mut B, done: worker::Done) {
+    fn accept<B: Bus>(&mut self, bus: &mut B, done: worker::Done) {
         self.in_flight = self.in_flight.saturating_sub(1);
         let head = &done.region.units[0];
         let key = (head.pc, head.key);
-        if done.is_region {
-            self.regions_in_flight = self.regions_in_flight.saturating_sub(1);
-            self.accept_region(bus, key, done);
-            return;
-        }
         if self.pending.get(&key).is_none_or(|p| p.id != done.id) {
             // Cancelled (a page was written, or the cache was cleared) or superseded: drop it.
             return;
@@ -941,59 +682,12 @@ impl Jit {
         }
     }
 
-    /// Handle a finished region request for entry `key`, as [`Jit::accept`] does for a block: drop
-    /// it when it was cancelled or superseded, or when any unit no longer reads as it was planned;
-    /// otherwise install it and point the entry's front-cache slot and link at it, as the
-    /// synchronous path's lookup does.
-    fn accept_region<B: Bus>(&mut self, bus: &mut B, key: (u32, Key), done: worker::Done) {
-        if self.region_pending.get(&key).is_none_or(|p| p.id != done.id) {
-            return;
-        }
-        self.region_pending.remove(&key);
-        match done.result {
-            Err(e) => {
-                eprintln!("jit: region {:08x} not compiled: {e}", key.0);
-                self.stats.region_failures += 1;
-                if let Some(entry) = self.index.get(&key).and_then(|&id| self.entries[id as usize].as_mut()) {
-                    entry.no_region = true;
-                }
-            }
-            Ok(built) => {
-                if !steps_match(bus, &done.region) {
-                    self.stats.async_stale += 1;
-                    self.drop_region_request(key);
-                    return;
-                }
-                if self.regions.contains_key(&key) {
-                    // Not reached (a region is planned only when its entry has none), but never
-                    // install two regions under one entry.
-                    self.stats.region_dropped += 1;
-                    return;
-                }
-                self.stats.compile_nanos += built.nanos;
-                let id = self.install(bus, &done.region, true, built);
-                let entry = self.entries[id as usize].as_ref().expect("installed above");
-                let slot = direct_slot(key.0, key.1);
-                self.direct[slot] = Direct { pc: key.0, key: key.1, id };
-                let link = self.links[slot];
-                let hits = if link.pc == key.0 && link.key == u32::from(key.1.0) { link.hits } else { 0 };
-                self.links[slot] =
-                    Link { pc: key.0, key: u32::from(key.1.0), func: entry.func as usize, steps: u64::from(entry.info.steps), hits };
-            }
-        }
-    }
-
     /// Discard every block on the RAM pages whose physical base addresses are `dirty`.
     pub fn invalidate_pages(&mut self, dirty: &[u32]) {
         for &base in dirty {
             let page = base >> 12;
             while let Some(&id) = self.by_page.get(&page).and_then(|ids| ids.last()) {
-                if self.remove(id) {
-                    self.stats.region_dropped += 1;
-                    if let Some(d) = self.diag.as_deref_mut() {
-                        d.dropped_page += 1;
-                    }
-                }
+                self.remove(id);
                 self.stats.invalidated += 1;
             }
             if !self.pending.is_empty() {
@@ -1006,15 +700,6 @@ impl Jit {
                     }
                 }
             }
-            if !self.region_pending.is_empty() {
-                let cancelled: Vec<(u32, Key)> =
-                    self.region_pending.iter().filter(|(_, p)| p.pages.contains(&page)).map(|(k, _)| *k).collect();
-                for key in cancelled {
-                    self.region_pending.remove(&key);
-                    self.stats.async_cancelled += 1;
-                    self.drop_region_request(key);
-                }
-            }
         }
     }
 
@@ -1023,24 +708,13 @@ impl Jit {
     pub fn invalidate_all(&mut self) {
         for id in 0..self.entries.len() {
             if self.entries[id].is_some() {
-                if self.remove(id as u32) {
-                    self.stats.region_dropped += 1;
-                    if let Some(d) = self.diag.as_deref_mut() {
-                        d.dropped_all += 1;
-                    }
-                }
+                self.remove(id as u32);
                 self.stats.invalidated += 1;
             }
         }
         self.stats.async_cancelled += self.pending.len() as u64;
         self.pending.clear();
         self.covered.clear();
-        let heads: Vec<(u32, Key)> = self.region_pending.drain().map(|(k, _)| k).collect();
-        for head in heads {
-            self.stats.async_cancelled += 1;
-            self.drop_region_request(head);
-        }
-        self.clear_deferred();
     }
 
     /// Run block `id` on `cpu`, advancing devices through `host` as the steps require.
@@ -1049,9 +723,6 @@ impl Jit {
     /// If `id` has been invalidated since it was returned by [`Jit::lookup`].
     pub fn run<H: JitHost>(&mut self, id: BlockId, cpu: &mut Cpu, host: &mut H, start: Start, chain: Chain) -> RunOutcome {
         let func = self.entries[id.0 as usize].as_ref().expect("block id is live").func;
-        if self.region_hot > 0 && (start.cycles >= self.next_decay || start.cycles + REGION_DECAY_CYCLES < self.next_decay) {
-            self.decay_hits(start.cycles);
-        }
         // The RAM map follows the banks the bus has now; it is rebuilt only when they change (the
         // banks keep their size and host memory for the life of the bus, so this is a compare).
         let regions = host.bus().ram_regions();
@@ -1084,15 +755,6 @@ impl Jit {
         outcome
     }
 
-    /// Halve every chain counter, and schedule the next halving one period after `now` (see
-    /// [`REGION_DECAY_CYCLES`]). Only when regions form.
-    fn decay_hits(&mut self, now: u64) {
-        for link in &mut self.links {
-            link.hits >>= 1;
-        }
-        self.next_decay = now.saturating_add(REGION_DECAY_CYCLES);
-    }
-
     /// Compile the block at `pc` under `key` (a region of one unit).
     fn compile<B: Bus>(&mut self, bus: &mut B, pc: u32, key: Key) -> Option<u32> {
         let steps = discover::discover_with_stops(bus, pc, key, &self.extra_stops);
@@ -1108,69 +770,15 @@ impl Jit {
 
     /// Form the region whose entry is `(pc, key)`. `None` when it cannot be formed or compiled.
     fn form_region<B: Bus>(&mut self, bus: &mut B, pc: u32, key: Key) -> Option<u32> {
-        let region = self.plan_region(bus, pc, key)?;
+        if self.live >= MAX_LIVE {
+            return None;
+        }
+        let region = Region::form_with_stops(bus, pc, key, &self.extra_stops)?;
         let id = self.define(bus, &region, true);
         if id.is_none() {
             self.stats.region_failures += 1;
         }
         id
-    }
-
-    /// Count a region formation in the diagnostics (profiling only).
-    fn note_formation(&mut self, region: &Region) {
-        let Some(diag) = self.diag.as_deref_mut() else {
-            return;
-        };
-        let head = (region.units[0].pc, region.units[0].key);
-        let n = diag.heads.entry(head).or_default();
-        *n += 1;
-        if *n > 1 {
-            diag.repeat += 1;
-        }
-        let live: Vec<&Entry> = self.entries.iter().flatten().filter(|e| e.region).collect();
-        let inside = live.iter().any(|e| e.units[1..].contains(&head));
-        if inside {
-            diag.head_in_live += 1;
-        }
-        let covered = live.iter().any(|e| region.units.iter().all(|u| e.units.contains(&(u.pc, u.key))));
-        if covered {
-            diag.covered += 1;
-        }
-        let mut age_bucket = 7;
-        let units = region.units.len();
-        diag.sizes[match units {
-            0..=2 => 0,
-            3..=4 => 1,
-            5..=8 => 2,
-            9..=16 => 3,
-            17..=32 => 4,
-            _ => 5,
-        }] += 1;
-        if let Some(e) = self.index.get(&head).and_then(|&id| self.entries[id as usize].as_ref()) {
-            let mut bucket = 0;
-            let mut runs = e.runs;
-            if runs > 0 {
-                bucket = 1;
-                while runs >= 4 && bucket < 7 {
-                    runs /= 4;
-                    bucket += 1;
-                }
-            }
-            diag.runs[bucket] += 1;
-            if let Some(born) = e.born {
-                let s = born.elapsed().as_secs_f64();
-                let limits = [0.1, 0.3, 1.0, 3.0, 10.0, 30.0];
-                age_bucket = limits.iter().position(|&l| s < l).unwrap_or(6);
-                diag.age[age_bucket] += 1;
-            }
-        }
-        diag.class.insert(head, (inside, covered, age_bucket));
-    }
-
-    /// The region formation diagnostics as one line, or `None` unless `SH4_JIT_PROFILE` is set.
-    #[must_use]
-    pub fn region_diag(&self) -> Option<String> {
-        self.diag.as_ref().map(|d| d.line())
     }
 
     /// Compile `region` on this thread, then install it (the synchronous path). `None` when the code
@@ -1179,7 +787,7 @@ impl Jit {
         let pc = region.units[0].pc;
         let name = format!("sh4_{}_{}", if is_region { "region" } else { "block" }, self.seq);
         self.seq += 1;
-        let hot = self.hot();
+        let hot = (self.region_hot > 0).then_some(self.region_hot);
         let built = match worker::build(&mut self.module, self.helper, &name, region, hot, self.profile, self.block_timing) {
             Ok(built) => built,
             Err(e) => {
@@ -1227,8 +835,6 @@ impl Jit {
             steps,
             region: is_region,
             no_region: false,
-            units: if is_region { region.units.iter().map(|u| (u.pc, u.key)).collect() } else { Box::new([]) },
-            born: self.diag.is_some().then(std::time::Instant::now),
             counters: built.counters,
             kinds: built.kinds,
             runs: 0,
@@ -1243,7 +849,8 @@ impl Jit {
         };
         if is_region {
             self.regions.insert((pc, key), id);
-            self.stats.region_installs += 1;
+            self.stats.regions_formed += 1;
+            self.stats.region_units += region.units.len() as u64;
         } else {
             self.index.insert((pc, key), id);
             self.stats.compiled += 1;
@@ -1255,10 +862,9 @@ impl Jit {
         id
     }
 
-    /// Discard entry `id`. Returns whether it was a region.
-    fn remove(&mut self, id: u32) -> bool {
+    fn remove(&mut self, id: u32) {
         let Some(entry) = self.entries[id as usize].take() else {
-            return false;
+            return;
         };
         let key = (entry.pc, entry.key);
         for st in entry.steps.iter().skip(1) {
@@ -1290,7 +896,6 @@ impl Jit {
         }
         self.free.push(id);
         self.live -= 1;
-        entry.region
     }
 
     /// Forget the coverage of a request that is no longer pending.
@@ -1307,54 +912,18 @@ impl Jit {
 
     /// Drop every block, region and request (the code stays in its module until a flush).
     fn clear(&mut self) {
-        let regions = (self.regions.len() + self.region_pending.len()) as u64;
-        self.stats.region_dropped += regions;
-        if let Some(d) = self.diag.as_deref_mut() {
-            d.dropped_flush += regions;
-        }
         self.entries.clear();
         self.free.clear();
         self.index.clear();
         self.regions.clear();
         self.by_page.clear();
         self.pending.clear();
-        self.region_pending.clear();
-        self.clear_deferred();
         self.covered.clear();
         self.interior.clear();
         self.failed.clear();
         self.direct.fill(Direct { pc: 0, key: Key(0), id: EMPTY });
         self.links.fill(Link::default());
         self.live = 0;
-    }
-
-    /// With `SH4_JIT_PROFILE`, print the live regions by how they were formed (a new head, a head
-    /// inside a live region, every unit inside one; and the age bucket of the head's block): regions,
-    /// units, edges taken and unit entries (diagnostics only).
-    fn print_region_classes(&self) {
-        let Some(diag) = self.diag.as_deref() else {
-            return;
-        };
-        // Per class: regions, units, edges taken, unit entries.
-        let mut by: std::collections::BTreeMap<String, [u64; 4]> = std::collections::BTreeMap::new();
-        for e in self.entries.iter().flatten().filter(|e| e.region) {
-            let Some(&(inside, covered, age)) = diag.class.get(&(e.pc, e.key)) else { continue };
-            let edges: u64 = e.counters.iter().zip(&e.kinds).filter(|(_, k)| **k == codegen::SITE_EDGE).map(|(c, _)| c.get()).sum();
-            let unit_entries: u64 = e.counters.iter().take(e.units.len()).map(Cell::get).sum();
-            let class = format!(
-                "{} age{}",
-                if covered { "covered" } else if inside { "head-inside" } else { "new" },
-                age
-            );
-            let row = by.entry(class).or_default();
-            row[0] += 1;
-            row[1] += e.units.len() as u64;
-            row[2] += edges;
-            row[3] += unit_entries;
-        }
-        for (class, [n, units, edges, entries]) in by {
-            eprintln!("jit profile: regions {class}: {n} regions, {units} units, {edges} edges taken, {entries} unit entries");
-        }
     }
 
     /// Drop every block and start a new module, which releases the generated code.
@@ -1460,10 +1029,6 @@ impl Drop for Jit {
             edges,
             exits
         );
-        if let Some(line) = self.region_diag() {
-            eprintln!("jit profile: region formation: {line}");
-        }
-        self.print_region_classes();
         // Steps the inline emitter does not handle (one helper call each), by opcode.
         let mut helper: std::collections::BTreeMap<String, u64> = std::collections::BTreeMap::new();
         for e in &live {

@@ -78,12 +78,6 @@ pub struct Options {
     /// are never wrong, every instruction computes exactly, but the output is no longer the
     /// interpreter's bit for bit; exact timing (off) matches the interpreter bit for bit.
     pub jit_block_timing: bool,
-    /// Chain attempts (per about 2 s of emulated time) before a hot block of the JIT becomes a
-    /// region, one compiled function over up to 64 blocks (see `sh4_jit::Jit::set_region_hot`).
-    /// 0, the default, leaves regions off unless the environment variable `SH4_JIT_REGION_HOT`
-    /// turns them on. With regions on, the region heads a session forms are saved next to the
-    /// learned list and planned again at the next start (see `warm`).
-    pub jit_region_hot: u64,
 }
 
 impl Default for Options {
@@ -103,7 +97,6 @@ impl Default for Options {
             jit_hot_after: 1,
             jit_async: true,
             jit_block_timing: true,
-            jit_region_hot: 0,
         }
     }
 }

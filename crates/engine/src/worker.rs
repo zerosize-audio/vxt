@@ -137,7 +137,7 @@ pub(crate) fn run(
             return Ok(());
         }
         let learner = (config.card == CardMode::VSynth && config.options.warm_jit)
-            .then(|| Learner::new(&config.cache_dir, &hash, &m));
+            .then(|| Learner::new(crate::warm::learned_path(&config.cache_dir, &hash), &m));
         // Publish static catalog (512 patches + PCM waveforms), initial live synth state, and an
         // initial 320×240 LCD frame before reporting Ready so frame 1 is instantaneous in both skins.
         let mut synth_sync = SynthSync::init(&m, shared, &config.framebuffer);
@@ -336,7 +336,6 @@ fn prepare(m: &mut Machine, opts: &Options) -> Result<()> {
     if opts.jit {
         m.set_jit_async(opts.jit_async).map_err(|e| anyhow::anyhow!("the JIT compile thread: {e}"))?;
         m.set_block_timing(opts.jit_block_timing);
-        crate::warm::set_region_hot(m, opts);
     }
     m.board.dsp_enabled = true;
     m.board.dsp.set_engine(opts.dsp_engine);
@@ -499,30 +498,18 @@ impl SynthSync {
 /// since the last save; once more when the engine stops.
 const LEARN_EVERY: Duration = Duration::from_mins(1);
 
-/// Saves the live JIT's entry points, and the heads of its regions, for the next start's warm-up
-/// (`warm::save_learned`, `warm::save_regions`).
+/// Saves the live JIT's entry points for the next start's warm-up (`warm::save_learned`).
 struct Learner {
     path: PathBuf,
-    regions_path: PathBuf,
     last: Instant,
-    compiled: u64, // jit.stats.compiled + jit.stats.region_installs at the last save
+    compiled: u64, // jit.stats.compiled at the last save
     writer: Option<std::thread::JoinHandle<()>>,
 }
 
-/// What the learner saves when it changes: blocks compiled and regions installed.
-fn learned_count(m: &Machine) -> u64 {
-    m.jit.as_ref().map_or(0, |jit| jit.stats.compiled + jit.stats.region_installs)
-}
-
 impl Learner {
-    fn new(cache_dir: &Path, hash: &str, m: &Machine) -> Self {
-        Self {
-            path: crate::warm::learned_path(cache_dir, hash),
-            regions_path: crate::warm::regions_path(cache_dir, hash),
-            last: Instant::now(),
-            compiled: learned_count(m),
-            writer: None,
-        }
+    fn new(path: PathBuf, m: &Machine) -> Self {
+        let compiled = m.jit.as_ref().map_or(0, |jit| jit.stats.compiled);
+        Self { path, last: Instant::now(), compiled, writer: None }
     }
 
     /// Start a save in the background if it is due and the JIT has compiled since the last one.
@@ -537,17 +524,15 @@ impl Learner {
         let Some(jit) = m.jit.as_ref() else {
             return;
         };
-        if learned_count(m) == self.compiled {
+        if jit.stats.compiled == self.compiled {
             return;
         }
         let keys = jit.block_keys();
-        let regions = jit.region_keys();
-        self.compiled = learned_count(m);
-        let (path, regions_path) = (self.path.clone(), self.regions_path.clone());
+        self.compiled = jit.stats.compiled;
+        let path = self.path.clone();
         // A failed save only means the next start compiles those blocks live.
         let spawned = std::thread::Builder::new().name("vxt-learn".into()).spawn(move || {
             let _ = crate::warm::save_learned(&path, keys);
-            let _ = crate::warm::save_regions(&regions_path, regions);
         });
         if let Ok(handle) = spawned {
             self.writer = Some(handle);
@@ -562,9 +547,8 @@ impl Learner {
         let Some(jit) = m.jit.as_ref() else {
             return;
         };
-        if learned_count(m) != self.compiled {
+        if jit.stats.compiled != self.compiled {
             let _ = crate::warm::save_learned(&self.path, jit.block_keys());
-            let _ = crate::warm::save_regions(&self.regions_path, jit.region_keys());
         }
     }
 }

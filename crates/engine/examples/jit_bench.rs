@@ -12,13 +12,7 @@
 //! printed names the timing mode. A warm-up of `seconds` emulated seconds compiles the code; then
 //! `reps` (default 5) timed rounds of `seconds` (default 4) each run as fast as the host allows.
 //! Prints each round and the fastest, in host milliseconds per emulated second. The fastest round
-//! is the least disturbed by other processes. Each round line also gives the round's compile time
-//! (`JitStats::compile_nanos`) and its region counters (formed, installed, dropped).
-//!
-//! With `JIT_BENCH_ASYNC` set, the JIT compiles on its worker threads, as the engine does, and the
-//! warm-up ends by waiting for every pending compile (`Jit::wait_pending`), so the timed rounds
-//! start with the warm-up's code installed. With `SH4_JIT_PROFILE` set, each round also prints the
-//! region formation diagnostics (`Jit::region_diag`).
+//! is the least disturbed by other processes.
 #![allow(clippy::cast_precision_loss, reason = "bench arithmetic")]
 
 use std::path::Path;
@@ -45,14 +39,10 @@ fn main() {
     m.idle_profile = false;
     m.idle_skip = true;
     let exact = std::env::var_os("JIT_BENCH_EXACT").is_some();
-    let asynchronous = std::env::var_os("JIT_BENCH_ASYNC").is_some();
     println!("timing: {}", if exact { "exact (JIT_BENCH_EXACT)" } else { "block (as the engine)" });
-    if asynchronous {
-        println!("compile: worker threads (JIT_BENCH_ASYNC)");
-    }
     m.set_block_timing(!exact);
     m.enable_jit().expect("JIT");
-    m.set_jit_async(asynchronous).expect("JIT compile mode");
+    m.set_jit_async(false).expect("JIT on this thread");
     m.board.dsp_enabled = true;
     m.board.dsp.set_engine(DspEngine::Native);
     m.board.irl_sources.clear();
@@ -61,14 +51,10 @@ fn main() {
     let mut chord = 0;
     let t = Instant::now();
     play(&mut m, secs, &mut chord);
-    if asynchronous {
-        let Machine { jit, board, .. } = &mut m;
-        if let Some(jit) = jit.as_deref_mut() {
-            jit.wait_pending(board);
-        }
-    }
     println!("warm-up: {secs} s emulated in {:.0} ms", t.elapsed().as_secs_f64() * 1e3);
 
+    #[cfg(feature = "profiling")]
+    let (units0, lazy0) = (m.dispatch_stats().units, m.dispatch_stats().lazy);
     let mut best = f64::MAX;
     for rep in 1..=reps {
         let before = m.jit_stats().unwrap_or_default();
@@ -78,20 +64,34 @@ fn main() {
         let after = m.jit_stats().unwrap_or_default();
         best = best.min(ms);
         println!(
-            "round {rep}: {ms:.1} ms per emulated s  (block steps {}, fallback steps {}, compiled +{}, compile {:.0} ms, regions formed +{} installed +{} dropped +{})",
+            "round {rep}: {ms:.1} ms per emulated s  (block steps {}, fallback steps {}, compiled +{})",
             (after.block_steps - before.block_steps) / secs,
             (after.fallback_steps - before.fallback_steps) / secs,
             after.compiled - before.compiled,
-            (after.compile_nanos - before.compile_nanos) as f64 / 1e6,
-            after.regions_formed - before.regions_formed,
-            after.region_installs - before.region_installs,
-            after.region_dropped - before.region_dropped,
         );
-        if let Some(line) = m.jit.as_ref().and_then(|j| j.region_diag()) {
-            println!("  regions so far: {line}");
-        }
     }
     println!("fastest: {best:.1} ms per emulated s");
+    #[cfg(feature = "profiling")]
+    {
+        // Per emulated second of the timed rounds.
+        let timed = secs * reps as u64;
+        let stats = m.dispatch_stats();
+        let (d, l) = (stats, stats.lazy);
+        let per = |a: u64, b: u64| (a - b) / timed;
+        println!(
+            "per emulated s: units {}; device advances: lagged {}, lagged after a due recompute {}, full {}; lag flushes {}; \
+             pending interrupt cached {} computed {}; event cap cached {} computed {}",
+            per(d.units, units0),
+            per(l.lagged, lazy0.lagged),
+            per(l.lagged_after_due, lazy0.lagged_after_due),
+            per(l.full, lazy0.full),
+            per(l.flushes, lazy0.flushes),
+            per(l.pending_hits, lazy0.pending_hits),
+            per(l.pending_misses, lazy0.pending_misses),
+            per(l.cap_hits, lazy0.cap_hits),
+            per(l.cap_misses, lazy0.cap_misses),
+        );
+    }
 }
 
 /// Play the chord pattern for `secs` emulated seconds, in slices of 1/50 s.

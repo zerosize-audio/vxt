@@ -3,13 +3,12 @@
 //! compilation*).
 //!
 //! A job carries a [`Region`] (plain data: the steps and keys read from guest memory on the
-//! emulation thread; one unit for a block, several for a region) and gets back the function's address, its profile counters and the region
+//! emulation thread) and gets back the function's address, its profile counters and the region
 //! itself. The module lives on the worker thread only, so it never has to be `Send`. Code is
 //! never called from the worker. The emulation thread installs a result after checking that the
 //! guest bytes it was compiled from are still there (see `Jit::accept`).
 
 use std::cell::Cell;
-use std::collections::VecDeque;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -59,13 +58,8 @@ pub(crate) fn build(
 pub(crate) struct Job {
     /// Request id, unique over the life of the cache (see `Jit::pending`).
     pub id: u64,
-    /// The block to compile (one unit), or the region (`is_region`).
+    /// The block to compile (one unit).
     pub region: Region,
-    /// Whether the job is a region (installed as one, see `Jit::regions`) rather than a block.
-    pub is_region: bool,
-    /// The chain threshold to compile in (see `codegen::compile_region`), as the synchronous path
-    /// does: `Some` while regions are on.
-    pub hot: Option<u64>,
     /// Whether to add profile counters.
     pub profile: bool,
     /// The timing mode to generate code for (see `Jit::set_block_timing`).
@@ -78,8 +72,6 @@ pub(crate) struct Done {
     pub id: u64,
     /// The region that was compiled.
     pub region: Region,
-    /// Whether the job was a region (see [`Job::is_region`]).
-    pub is_region: bool,
     /// The code, or why it could not be made.
     pub result: Result<Built, String>,
 }
@@ -88,9 +80,6 @@ enum Msg {
     Job(Job),
     /// The cache was flushed: start a new module (dropping the old code).
     Reset,
-    /// Tests: stop taking messages until the sender is used or dropped.
-    #[cfg(test)]
-    Hold(Receiver<()>),
 }
 
 /// Handle to the compile threads. Each thread owns its own module; jobs are dealt to them in turn.
@@ -165,20 +154,6 @@ impl Worker {
         self.rx.try_recv().ok()
     }
 
-    /// Tests: make every thread stop taking messages until the returned senders are used or
-    /// dropped, so that jobs submitted meanwhile are all in the channel when a thread resumes.
-    #[cfg(test)]
-    pub(crate) fn hold(&self) -> Vec<Sender<()>> {
-        self.jobs
-            .iter()
-            .map(|tx| {
-                let (release, wait) = channel();
-                let _ = tx.send(Msg::Hold(wait));
-                release
-            })
-            .collect()
-    }
-
     /// Block until the next finished request arrives.
     pub(crate) fn recv_blocking(&self) -> Option<Done> {
         self.rx.recv().ok()
@@ -198,92 +173,36 @@ impl Drop for Worker {
 }
 
 /// A thread's body: serve jobs until the handle is dropped.
-///
-/// Before each compile the thread takes every message already in its channel: jobs go to two local
-/// queues, and block jobs are compiled before region jobs (a region takes tens of milliseconds, and
-/// a block waiting behind it runs interpreted meanwhile). A reset applies in channel order: the jobs
-/// queued before it belong to the flushed cache, so they are answered as dropped without being
-/// compiled (their ids are no longer pending, so the cache drops them anyway; answering keeps its
-/// count of jobs in flight right). Only the order of compiles changes, never their code.
 fn serve(jobs: &Receiver<Msg>, done: &Sender<Done>, stop: &AtomicBool) {
     let mut module = codegen::new_module().ok();
     let mut seq = 0u64;
-    let mut queues = Queues::default();
-    loop {
-        if queues.is_empty() {
-            let Ok(msg) = jobs.recv() else { break };
-            if !queues.take(msg, &mut module, done) {
-                break;
-            }
-        }
-        while let Ok(msg) = jobs.try_recv() {
-            if !queues.take(msg, &mut module, done) {
-                return;
-            }
-        }
+    while let Ok(msg) = jobs.recv() {
         if stop.load(Ordering::Acquire) {
             break;
         }
-        let Some(job) = queues.next() else { continue };
-        let result = match module.as_mut() {
-            Some((m, helper)) => {
-                seq += 1;
-                let name = format!("sh4_async_{seq}");
-                let helper = *helper;
-                let region = &job.region;
-                // A panic in code generation must not take the thread down: the request
-                // fails and its block stays interpreted.
-                match catch_unwind(AssertUnwindSafe(|| build(m, helper, &name, region, job.hot, job.profile, job.block_timing))) {
-                    Ok(r) => r,
-                    Err(_) => Err("code generation panicked".to_string()),
-                }
-            }
-            None => Err("no code generator on the compile thread".to_string()),
-        };
-        if done.send(Done { id: job.id, region: job.region, is_region: job.is_region, result }).is_err() {
-            break;
-        }
-    }
-}
-
-/// The jobs a compile thread has taken from its channel and not compiled yet.
-#[derive(Default)]
-struct Queues {
-    blocks: VecDeque<Job>,
-    regions: VecDeque<Job>,
-}
-
-impl Queues {
-    fn is_empty(&self) -> bool {
-        self.blocks.is_empty() && self.regions.is_empty()
-    }
-
-    /// The next job to compile: the oldest block, else the oldest region.
-    fn next(&mut self) -> Option<Job> {
-        self.blocks.pop_front().or_else(|| self.regions.pop_front())
-    }
-
-    /// Take one message. A reset answers every queued job as dropped and starts a new module.
-    /// Returns false when the cache has gone (the answer channel is closed).
-    fn take(&mut self, msg: Msg, module: &mut Option<(JITModule, FuncId)>, done: &Sender<Done>) -> bool {
         match msg {
-            Msg::Job(job) if job.is_region => self.regions.push_back(job),
-            Msg::Job(job) => self.blocks.push_back(job),
-            Msg::Reset => {
-                for job in self.blocks.drain(..).chain(self.regions.drain(..)) {
-                    let result = Err("dropped by a cache flush".to_string());
-                    if done.send(Done { id: job.id, region: job.region, is_region: job.is_region, result }).is_err() {
-                        return false;
+            Msg::Reset => module = codegen::new_module().ok(),
+            Msg::Job(job) => {
+                let result = match module.as_mut() {
+                    Some((m, helper)) => {
+                        seq += 1;
+                        let name = format!("sh4_async_{seq}");
+                        let helper = *helper;
+                        let region = &job.region;
+                        // A panic in code generation must not take the thread down: the request
+                        // fails and its block stays interpreted.
+                        match catch_unwind(AssertUnwindSafe(|| build(m, helper, &name, region, None, job.profile, job.block_timing))) {
+                            Ok(r) => r,
+                            Err(_) => Err("code generation panicked".to_string()),
+                        }
                     }
+                    None => Err("no code generator on the compile thread".to_string()),
+                };
+                if done.send(Done { id: job.id, region: job.region, result }).is_err() {
+                    break;
                 }
-                *module = codegen::new_module().ok();
-            }
-            #[cfg(test)]
-            Msg::Hold(release) => {
-                let _ = release.recv();
             }
         }
-        true
     }
 }
 

@@ -21,6 +21,9 @@ crc32fast = "1.5"
 [features]
 # Dispatch counters for the cpu-profile CI workflow; off by default and never enabled for releases.
 profiling = []
+# Compare the lazy device paths with an eagerly advanced shadow at every use, as debug builds do,
+# in an optimized build (for checking long firmware runs). Never enabled for releases.
+lazy-check = []
 
 [dev-dependencies]
 ssfdc.workspace = true

@@ -290,6 +290,10 @@ pub struct Board {
     /// Set by any flash write; the JIT discards its flash blocks when it sees it. Transient.
     #[serde(skip)]
     flash_written: bool,
+    /// Lazy device advancing: the lag and the cached device decisions (see [`crate::lazy`]).
+    /// Transient: a board is encoded only between run calls, with no lag.
+    #[serde(skip)]
+    pub(crate) lazy: crate::lazy::Lazy,
 }
 
 impl Board {
@@ -332,6 +336,7 @@ impl Board {
             code_any: false,
             dirty_code: Vec::new(),
             flash_written: false,
+            lazy: crate::lazy::Lazy::default(),
         }
     }
 
@@ -808,6 +813,10 @@ impl Board {
         if let Some(i) = self.xt_ram_index(addr) {
             return ram_read(&self.xt_ram, i, size);
         }
+        // Everything but RAM and the flash array is a device (see `crate::lazy`).
+        if addr >= 0x0400_0000 {
+            self.device_access();
+        }
         if self.is_nand_port(addr) {
             self.impure_ops += 1;
             return self.nand_read(addr, size);
@@ -849,6 +858,8 @@ impl Board {
             self.ram_written(addr);
             return;
         }
+        // Every write but a RAM write is a device access (see `crate::lazy`).
+        self.device_access();
         if self.is_nand_port(addr) {
             self.nand_write(addr, size, v);
             return;
@@ -878,6 +889,50 @@ impl Board {
                 }
             }
             _ => self.io_write(addr, size, v),
+        }
+    }
+}
+
+impl Board {
+    /// The highest-priority interrupt the board requests now: the on-chip one, the UART's IRQ2 line
+    /// or a pending IRL source. [`sh4::Bus::pending_interrupt`] answers it from a cache.
+    pub(crate) fn pending_now(&mut self) -> Option<(u8, u32)> {
+        let soc = self.soc.pending();
+        // The UART's INT output is level-sensitive and wired to IRQ2 (INTEVT 0x300).
+        let uart = self.uart.irq_line();
+        if !uart && !self.irl_sources.iter().any(|s| s.pending) {
+            return soc;
+        }
+        // ICR.IRLM = 1: the IRL pins are independent IRQ0..3 (INTEVT 0x240/0x2A0/0x300/0x360)
+        // whose priorities come from IPRD [15:12], [11:8], [7:4], [3:0] instead of the encoded level.
+        let irlm = self.soc.read(0xFFD0_0000, 2) & 0x80 != 0;
+        let iprd = if irlm { self.soc.read(0xFFD0_0010, 2) } else { 0 };
+        let priority = |intevt: u32, level: u8| -> u8 {
+            match (irlm, intevt) {
+                (true, 0x240 | 0x2A0 | 0x300 | 0x360) => {
+                    let shift = 12 - 4 * ((intevt - 0x240) / 0x60);
+                    ((iprd >> shift) & 0xF) as u8
+                }
+                _ => level,
+            }
+        };
+        // First pending IRL source of the highest priority; an equal-level SoC request wins.
+        let irl = self
+            .irl_sources
+            .iter()
+            .filter(|s| s.pending && (1..=15).contains(&s.level))
+            .map(|s| (priority(s.intevt(), s.level), s.intevt()))
+            // The UART is encoded as level 7 (INTEVT 0x300) when the IRL pins are encoded.
+            .chain(uart.then_some((priority(IRQ2_INTEVT, 7), IRQ2_INTEVT)))
+            .filter(|&(p, _)| p > 0)
+            .fold(None, |best: Option<(u8, u32)>, cand| match best {
+                Some((l, _)) if l >= cand.0 => best,
+                _ => Some(cand),
+            });
+        match (soc, irl) {
+            (Some(s), Some(i)) if i.0 > s.0 => Some(i),
+            (Some(s), _) => Some(s),
+            (None, i) => i,
         }
     }
 }
@@ -1031,45 +1086,10 @@ impl sh4::Bus for Board {
         &self.code_pages
     }
     fn pending_interrupt(&mut self) -> Option<(u8, u32)> {
-        let soc = self.soc.pending();
-        // The UART's INT output is level-sensitive and wired to IRQ2 (INTEVT 0x300).
-        let uart = self.uart.irq_line();
-        if !uart && !self.irl_sources.iter().any(|s| s.pending) {
-            return soc;
-        }
-        // ICR.IRLM = 1: the IRL pins are independent IRQ0..3 (INTEVT 0x240/0x2A0/0x300/0x360)
-        // whose priorities come from IPRD [15:12], [11:8], [7:4], [3:0] instead of the encoded level.
-        let irlm = self.soc.read(0xFFD0_0000, 2) & 0x80 != 0;
-        let iprd = if irlm { self.soc.read(0xFFD0_0010, 2) } else { 0 };
-        let priority = |intevt: u32, level: u8| -> u8 {
-            match (irlm, intevt) {
-                (true, 0x240 | 0x2A0 | 0x300 | 0x360) => {
-                    let shift = 12 - 4 * ((intevt - 0x240) / 0x60);
-                    ((iprd >> shift) & 0xF) as u8
-                }
-                _ => level,
-            }
-        };
-        // First pending IRL source of the highest priority; an equal-level SoC request wins.
-        let irl = self
-            .irl_sources
-            .iter()
-            .filter(|s| s.pending && (1..=15).contains(&s.level))
-            .map(|s| (priority(s.intevt(), s.level), s.intevt()))
-            // The UART is encoded as level 7 (INTEVT 0x300) when the IRL pins are encoded.
-            .chain(uart.then_some((priority(IRQ2_INTEVT, 7), IRQ2_INTEVT)))
-            .filter(|&(p, _)| p > 0)
-            .fold(None, |best: Option<(u8, u32)>, cand| match best {
-                Some((l, _)) if l >= cand.0 => best,
-                _ => Some(cand),
-            });
-        match (soc, irl) {
-            (Some(s), Some(i)) if i.0 > s.0 => Some(i),
-            (Some(s), _) => Some(s),
-            (None, i) => i,
-        }
+        self.pending_cached()
     }
     fn acknowledge_interrupt(&mut self, intevt: u32) {
+        self.devices_changed();
         *self.irq_counts.entry(intevt).or_default() += 1;
         if let Some(s) = self.irl_sources.iter_mut().find(|s| s.pending && s.intevt() == intevt) {
             s.pending = false;

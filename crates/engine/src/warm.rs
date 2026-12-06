@@ -18,13 +18,6 @@
 //! previous file and capped at `LEARNED_MAX` entries. The next start queues them after the scripted
 //! list.
 //!
-//! With regions on (`Options::jit_region_hot` or `SH4_JIT_REGION_HOT`), the heads of the regions
-//! the live JIT formed are saved the same way, next to the learned list (`REGIONS_MAX` at most),
-//! and the next start plans those regions again after the warm list is queued. A head is only a
-//! PC and a key: the plan is formed from the live machine's memory as a hot block's would be, and
-//! the JIT checks the result against guest memory at install, so a head whose code has changed
-//! costs a plan and a compile, never a wrong result.
-//!
 //! Compilation reads the live machine's own memory and state (the fork is only used to find the
 //! entry points), so every block is compiled from the bytes that the live machine executes. A
 //! block whose code later changes is dropped by the JIT's page invalidation, as usual.
@@ -46,9 +39,6 @@ const MAGIC: &[u8; 8] = b"VXTJIT03";
 /// Most entries kept in the learned list: half the JIT's live-block limit (`MAX_LIVE`, 65,536), so
 /// the list can never fill the cache.
 const LEARNED_MAX: usize = 32_768;
-/// Most region heads kept in the region list. A session forms a few hundred; each region is one
-/// live entry of the JIT, with up to 64 units.
-const REGIONS_MAX: usize = 2048;
 /// Numbers the temporary files of `write_keys`, so that writers never share one.
 static TMP_SEQ: AtomicU32 = AtomicU32::new(0);
 /// Executions a block needs during the session to enter the warm list. Blocks that run less are
@@ -205,68 +195,13 @@ pub(crate) fn learned_path(cache_dir: &Path, hash: &str) -> PathBuf {
 /// # Errors
 /// Fails if the file cannot be written. An unreadable existing file is ignored.
 pub(crate) fn save_learned(path: &Path, keys: Vec<(u32, Key)>) -> io::Result<()> {
-    save_merged(path, keys, LEARNED_MAX)
-}
-
-/// The region list's file for the package `hash`: the heads of the regions the live JIT formed.
-pub(crate) fn regions_path(cache_dir: &Path, hash: &str) -> PathBuf {
-    cache_dir.join(format!("{hash}-v{}-jit-regions.keys", machine::SNAPSHOT_VERSION))
-}
-
-/// Save `heads` (the live JIT's region heads, `Jit::region_keys`) as the region list at `path`,
-/// merged as [`save_learned`] does and capped at `REGIONS_MAX`. Nothing is written when there are
-/// no heads (regions off), so the file exists only once regions have formed.
-///
-/// # Errors
-/// Fails if the file cannot be written. An unreadable existing file is ignored.
-pub(crate) fn save_regions(path: &Path, heads: Vec<(u32, Key)>) -> io::Result<()> {
-    if heads.is_empty() {
-        return Ok(());
-    }
-    save_merged(path, heads, REGIONS_MAX)
-}
-
-/// Write `keys` to `path`, followed by the entries of the existing file that are not among them,
-/// at most `cap` in all.
-fn save_merged(path: &Path, keys: Vec<(u32, Key)>, cap: usize) -> io::Result<()> {
     let mut seen = HashSet::new();
     let mut merged: Vec<(u32, Key)> = keys.into_iter().filter(|e| seen.insert(*e)).collect();
     if let Ok(old) = read_keys(path) {
         merged.extend(old.into_iter().filter(|e| seen.insert(*e)));
     }
-    merged.truncate(cap);
+    merged.truncate(LEARNED_MAX);
     write_keys(path, &merged)
-}
-
-/// Apply `opts.jit_region_hot` to the machine's JIT when it is set; otherwise the JIT keeps the
-/// threshold it started with (`SH4_JIT_REGION_HOT`, or off).
-pub(crate) fn set_region_hot(m: &mut Machine, opts: &Options) {
-    if opts.jit_region_hot > 0
-        && let Some(jit) = m.jit.as_deref_mut()
-    {
-        jit.set_region_hot(opts.jit_region_hot);
-    }
-}
-
-/// Plan the regions at `heads` on the live machine's JIT and queue their compiles (see
-/// `sh4_jit::Jit::queue_region`), reading the live machine's memory. Returns how many were planned.
-/// Nothing when regions are off. Stops early when `stop` is set.
-pub(crate) fn queue_regions(m: &mut Machine, heads: &[(u32, Key)], stop: &AtomicBool) -> usize {
-    let Machine { board, jit, .. } = m;
-    let Some(jit) = jit.as_deref_mut() else {
-        return 0;
-    };
-    if jit.region_hot() == 0 {
-        return 0;
-    }
-    let mut planned = 0;
-    for &(pc, key) in heads {
-        if stop.load(Ordering::Relaxed) {
-            break;
-        }
-        planned += usize::from(jit.queue_region(board, pc, key));
-    }
-    planned
 }
 
 /// Set up the live machine's JIT for the worker: tiered at `opts.jit_hot_after`, and, when
@@ -297,21 +232,12 @@ pub(crate) fn warm_up(m: &mut Machine, opts: &Options, cache_dir: &Path, hash: &
     let added = keys.len() - scripted;
     let found = started.elapsed();
     let queued = precompile(m, &keys, hot, stop);
-    // After the warm list, so the workers take the blocks first.
-    let heads = if m.jit.as_ref().is_some_and(|j| j.region_hot() > 0) {
-        read_keys(&regions_path(cache_dir, hash)).unwrap_or_default()
-    } else {
-        Vec::new()
-    };
-    let regions = queue_regions(m, &heads, stop);
     if std::env::var_os("VXT_WARM_LOG").is_some() {
         eprintln!(
-            "warm-up: {} entry points ({} learned, {} queued or compiled), {} regions planned of {} saved, found in {:.2} s, handed over in {:.3} s",
+            "warm-up: {} entry points ({} learned, {} queued or compiled) found in {:.2} s, handed over in {:.3} s",
             keys.len(),
             added,
             queued,
-            regions,
-            heads.len(),
             found.as_secs_f64(),
             started.elapsed().saturating_sub(found).as_secs_f64()
         );
@@ -352,22 +278,6 @@ mod tests {
         let back = read_keys(&path).expect("read back");
         assert_eq!(back.len(), LEARNED_MAX);
         assert_eq!(back[0], given[0]);
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn save_regions_merges_caps_and_skips_an_empty_list() {
-        let dir = scratch("regions");
-        let path = dir.join("regions.keys");
-        let k = Key::from_bits(0);
-        save_regions(&path, Vec::new()).expect("empty save");
-        assert!(!path.exists(), "no heads, no file");
-        save_regions(&path, vec![(0x100, k), (0x200, k)]).expect("first save");
-        save_regions(&path, vec![(0x200, k), (0x300, k)]).expect("second save");
-        assert_eq!(read_keys(&path).expect("read back"), vec![(0x200, k), (0x300, k), (0x100, k)]);
-        let many: Vec<(u32, Key)> = (0..REGIONS_MAX as u32 + 10).map(|i| (0x1000 + 4 * i, k)).collect();
-        save_regions(&path, many).expect("capped save");
-        assert_eq!(read_keys(&path).expect("read back").len(), REGIONS_MAX);
         let _ = fs::remove_dir_all(&dir);
     }
 

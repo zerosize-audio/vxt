@@ -10,6 +10,7 @@ pub mod esp;
 pub mod flash;
 pub mod hd_gfx;
 pub mod idle;
+mod lazy;
 pub mod nand;
 pub mod panel;
 pub mod sh7750;
@@ -18,9 +19,14 @@ pub mod uart16550;
 pub mod delta;
 pub mod video;
 #[cfg(test)]
+mod lazy_tests;
+#[cfg(test)]
 mod xt_check;
 
 pub use board::Board;
+/// Counters of the lazy device paths (profiling builds only).
+#[cfg(feature = "profiling")]
+pub use lazy::LazyStats;
 /// Snapshot format version; a cached snapshot is only valid for the version it was written with.
 pub use snapshot::VERSION as SNAPSHOT_VERSION;
 pub use sh4::Cpu;
@@ -125,6 +131,8 @@ pub struct DispatchStats {
     /// Fallback units because the block's first step would reach the next event (exact timing), or
     /// because the clock had reached it (block timing).
     pub interp_event_cap: u64,
+    /// How the lazy device paths were taken (see [`LazyStats`]).
+    pub lazy: LazyStats,
 }
 
 /// Why `next_block` chose the interpreter for a unit.
@@ -288,13 +296,14 @@ impl Machine {
     #[cfg(feature = "profiling")]
     #[must_use]
     pub fn dispatch_stats(&self) -> DispatchStats {
-        self.dispatch
+        DispatchStats { lazy: self.board.lazy.stats, ..self.dispatch }
     }
 
     /// The machine state as the bytes of its snapshot encoding (uncompressed). Two machines in the
     /// same state give the same bytes; transient fields are not part of it.
     #[must_use]
     pub fn state_bytes(&self) -> Vec<u8> {
+        self.assert_flushed();
         bincode::serde::encode_to_vec(self, bincode::config::standard()).unwrap_or_default()
     }
 
@@ -304,6 +313,7 @@ impl Machine {
         fn enc<T: serde::Serialize>(v: &T) -> Vec<u8> {
             bincode::serde::encode_to_vec(v, bincode::config::standard()).unwrap_or_default()
         }
+        self.assert_flushed();
         vec![
             ("cpu", enc(&self.cpu)),
             ("steps/cycles", enc(&(self.steps, self.cycles))),
@@ -338,6 +348,7 @@ impl Machine {
     /// # Errors
     /// Fails if the state cannot be encoded or decoded.
     pub fn fork(&self) -> Result<Machine, String> {
+        self.assert_flushed();
         let bytes = bincode::serde::encode_to_vec(self, bincode::config::standard()).map_err(|e| e.to_string())?;
         let (mut m, _): (Machine, usize) =
             bincode::serde::decode_from_slice(&bytes, bincode::config::standard()).map_err(|e| e.to_string())?;
@@ -363,6 +374,7 @@ impl Machine {
     /// # Errors
     /// Fails if the file cannot be created or written, or if the state cannot be encoded.
     pub fn save_state(&self, path: &std::path::Path) -> std::io::Result<()> {
+        self.assert_flushed();
         snapshot::save(self, path)
     }
 
@@ -414,8 +426,35 @@ impl Machine {
     }
 
     pub fn step(&mut self) {
+        self.enter();
         self.observe_hd_gfx();
         self.step_inner();
+        self.leave();
+    }
+
+    /// Start of a public run call. The caller may have changed anything since the last one, so
+    /// every cached device decision is dropped, and the devices are at the clock (see [`lazy`]).
+    fn enter(&mut self) {
+        let lazy = &mut self.board.lazy;
+        debug_assert_eq!(lazy.from, lazy.to, "a run call started with lagging devices");
+        lazy.active = !lazy.eager;
+        lazy.from = self.cycles;
+        lazy.to = self.cycles;
+        lazy.epoch += 1;
+    }
+
+    /// End of a public run call: the devices catch up with the clock, and nothing stays cached for
+    /// the caller to invalidate.
+    fn leave(&mut self) {
+        self.board.flush_lag();
+        let lazy = &mut self.board.lazy;
+        lazy.active = false;
+        lazy.epoch += 1;
+    }
+
+    /// The board is not lagging (true between run calls).
+    fn assert_flushed(&self) {
+        debug_assert_eq!(self.board.lazy.from, self.board.lazy.to, "the board is encoded with lagging devices");
     }
 
     fn step_inner(&mut self) {
@@ -437,6 +476,13 @@ impl Machine {
     /// Execute one CPU step like [`Machine::step`] but without the idle check, logging its bus
     /// accesses into `obs`. The machine ends in the same state as after `step`.
     pub fn step_recorded(&mut self, obs: &mut idle::Observation) {
+        self.enter();
+        self.step_recorded_inner(obs);
+        self.leave();
+    }
+
+    /// [`Machine::step_recorded`] inside a run call.
+    fn step_recorded_inner(&mut self, obs: &mut idle::Observation) {
         self.observe_hd_gfx();
         self.sample();
         let from = self.cpu.pc;
@@ -470,9 +516,11 @@ impl Machine {
     /// the clock may end up to one compiled unit after `target`.
     pub fn run_cycles(&mut self, target: u64) {
         self.stop_at = target;
+        self.enter();
         while self.cycles < target {
-            self.run_unit(u64::MAX);
+            self.unit(u64::MAX);
         }
+        self.leave();
     }
 
     /// Advance every time-based device from cycle `prev` to `now` (see [`advance_devices`]).
@@ -518,7 +566,7 @@ impl Machine {
                 break None;
             }
             pcs.push(self.cpu.pc);
-            self.step_recorded(&mut obs);
+            self.step_recorded_inner(&mut obs);
             ends.push(self.cycles - c0);
             if self.cpu.pc == head {
                 break Some(if !self.cpu.same_architectural_state(&start) {
@@ -602,6 +650,8 @@ impl Machine {
     /// `Board::quiet_horizon` and [`Machine::jump_proven`]).
     fn skip_proven(&mut self, pcs: &[u32], ends: &[u64], fp: &idle::Footprint, (n, len, instructions): (u64, u64, u64)) {
         let now = self.cycles;
+        // The horizon reads the devices at the clock.
+        self.board.flush_lag();
         let cap = self.board.quiet_horizon(fp, event_cap_base(&self.board, self.panel_seen, self.stop_at, now));
         if cap == u64::MAX || n == 0 || len == 0 {
             return;
@@ -662,8 +712,8 @@ impl Machine {
 
     /// The earliest cycle after `now` at which a device or the caller could change what the CPU
     /// sees (see [`event_cap`]).
-    fn event_cap(&self, now: u64) -> u64 {
-        event_cap(&self.board, self.panel_seen, self.stop_at, now)
+    fn event_cap(&mut self, now: u64) -> u64 {
+        event_cap_cached(&mut self.board, self.panel_seen, self.stop_at, now)
     }
 
     /// Move the clock to `target` without executing instructions. The caller guarantees that no
@@ -719,6 +769,14 @@ impl Machine {
     /// skipping on, a unit is at most [`IDLE_UNIT`] steps, and a unit that starts at a candidate
     /// loop head is an observed iteration (see [`Machine::observe_and_skip`]).
     pub fn run_unit(&mut self, max_steps: u64) -> u64 {
+        self.enter();
+        let steps = self.unit(max_steps);
+        self.leave();
+        steps
+    }
+
+    /// [`Machine::run_unit`] inside a run call.
+    fn unit(&mut self, max_steps: u64) -> u64 {
         let max_steps = max_steps.min(self.step_limit.saturating_sub(self.steps));
         if max_steps == 0 {
             return 0;
@@ -847,10 +905,70 @@ impl Machine {
     }
 }
 
+/// Advance every time-based device from cycle `prev` to `now`, lazily (see [`lazy`]): before the
+/// devices' next due cycle this only records the lag; at or past it the devices catch up to `prev`
+/// and [`advance_now`] does the whole advance `prev..now`, events included.
+#[inline]
+fn advance_devices(board: &mut Board, panel_seen: &mut usize, prev: u64, now: u64) {
+    if now == prev {
+        return;
+    }
+    let lazy = &board.lazy;
+    if lazy.due_epoch == lazy.epoch && now < lazy.due {
+        lag(board, *panel_seen, prev, now);
+        return;
+    }
+    advance_slow(board, panel_seen, prev, now);
+}
+
+/// Record that the devices lag up to `now`; the advance `prev..now` holds no event.
+#[inline]
+fn lag(board: &mut Board, panel_seen: usize, prev: u64, now: u64) {
+    if lazy::CHECK {
+        board.check_lag(panel_seen, prev, now);
+    }
+    #[cfg(feature = "profiling")]
+    {
+        board.lazy.stats.lagged += 1;
+    }
+    board.lazy.to = now;
+}
+
+/// [`advance_devices`] without a valid due cycle, or with an event due by `now`.
+#[inline(never)]
+fn advance_slow(board: &mut Board, panel_seen: &mut usize, prev: u64, now: u64) {
+    if board.lazy.active {
+        if board.lazy.due_epoch != board.lazy.epoch {
+            // The devices are at `from`; their due cycle is absolute (see `lazy`).
+            board.lazy.due = lazy::due(board, *panel_seen, board.lazy.from);
+            board.lazy.due_epoch = board.lazy.epoch;
+            if now < board.lazy.due {
+                #[cfg(feature = "profiling")]
+                {
+                    board.lazy.stats.lagged_after_due += 1;
+                }
+                lag(board, *panel_seen, prev, now);
+                return;
+            }
+        }
+        debug_assert_eq!(board.lazy.to, prev, "an advance does not start where the last ended");
+        board.flush_lag();
+    }
+    #[cfg(feature = "profiling")]
+    {
+        board.lazy.stats.full += 1;
+    }
+    advance_now(board, panel_seen, prev, now);
+    let lazy = &mut board.lazy;
+    lazy.from = now;
+    lazy.to = now;
+    lazy.epoch += 1;
+}
+
 /// Advance every time-based device from cycle `prev` to `now`, in the order the machine has
 /// always used: on-chip timers, DMA completion, a new job-mode DMA job, the DSP frames due by `now`
 /// (each with its DREQ-paced units, see [`Board::run_audio_frames`]), IRL raises, panel poll.
-fn advance_devices(board: &mut Board, panel_seen: &mut usize, prev: u64, now: u64) {
+fn advance_now(board: &mut Board, panel_seen: &mut usize, prev: u64, now: u64) {
     let delta = now - prev;
     if delta == 0 {
         return;
@@ -870,12 +988,55 @@ fn advance_devices(board: &mut Board, panel_seen: &mut usize, prev: u64, now: u6
     }
 }
 
+/// [`event_cap`] from the cache while nothing changed since it was computed. The value without
+/// `stop_at` is the same at every cycle of the lag (see [`lazy`]), and is computed from the lagging
+/// devices with their device-relative event times counted from the cycle they are at.
+#[inline]
+fn event_cap_cached(board: &mut Board, panel_seen: usize, stop_at: u64, now: u64) -> u64 {
+    let lazy = &board.lazy;
+    let cap = if lazy.cap_epoch == lazy.epoch {
+        #[cfg(feature = "profiling")]
+        {
+            board.lazy.stats.cap_hits += 1;
+        }
+        board.lazy.cap
+    } else {
+        event_cap_miss(board, panel_seen, now)
+    }
+    .min(stop_at);
+    if lazy::CHECK {
+        let fresh = board.with_eager(|b| event_cap(b, panel_seen, stop_at, now));
+        assert_eq!(cap, fresh, "lazy devices: the event cap differs from the eager one");
+    }
+    cap
+}
+
+#[inline(never)]
+fn event_cap_miss(board: &mut Board, panel_seen: usize, now: u64) -> u64 {
+    #[cfg(feature = "profiling")]
+    {
+        board.lazy.stats.cap_misses += 1;
+    }
+    let at = if board.lazy.active { board.lazy.from } else { now };
+    let cap = event_cap_at(board, panel_seen, u64::MAX, at, now);
+    if board.lazy.active {
+        board.lazy.cap = cap;
+        board.lazy.cap_epoch = board.lazy.epoch;
+    }
+    cap
+}
+
 /// The earliest cycle after `now` at which a device or the caller could change what the CPU
 /// sees: a timer underflow or overflow, an IRL raise, a DMA completion, the next DSP frame while
 /// a DREQ-paced channel is armed, a pending panel reply, or `stop_at`. `u64::MAX` when none is
 /// scheduled.
 fn event_cap(board: &Board, panel_seen: usize, stop_at: u64, now: u64) -> u64 {
-    let mut cap = event_cap_base(board, panel_seen, stop_at, now);
+    event_cap_at(board, panel_seen, stop_at, now, now)
+}
+
+/// [`event_cap`] at `now` for devices advanced to `at` (`at <= now`, no event in between).
+fn event_cap_at(board: &Board, panel_seen: usize, stop_at: u64, at: u64, now: u64) -> u64 {
+    let mut cap = event_cap_base_at(board, panel_seen, stop_at, at, now);
     if board.dreq_pending() {
         // A DREQ-paced unit moves at a frame boundary: no skip, and no block in exact timing, may
         // run past it. A block in block timing may; the frame then runs late, in the device
@@ -888,18 +1049,24 @@ fn event_cap(board: &Board, panel_seen: usize, stop_at: u64, now: u64) -> u64 {
 /// [`event_cap`] without the DSP frame boundaries: the events that end a proven idle loop's skip
 /// whatever the DMA does. Frames are bounded separately (see `Board::quiet_horizon`).
 fn event_cap_base(board: &Board, panel_seen: usize, stop_at: u64, now: u64) -> u64 {
+    event_cap_base_at(board, panel_seen, stop_at, now, now)
+}
+
+/// [`event_cap_base`] at `now` for devices advanced to `at`: the device-relative event times count
+/// from `at`.
+fn event_cap_base_at(board: &Board, panel_seen: usize, stop_at: u64, at: u64, now: u64) -> u64 {
     let mut cap = stop_at;
     if let Some(c) = board.soc.cycles_to_timer_event() {
-        cap = cap.min(now + c);
+        cap = cap.min(at + c);
     }
     if let Some(r) = board.next_irl_raise(now) {
         cap = cap.min(r);
     }
     if let Some(d) = board.soc.dmac.cycles_to_event() {
-        cap = cap.min(now + d);
+        cap = cap.min(at + d);
     }
     if let Some(u) = board.uart.cycles_to_event() {
-        cap = cap.min(now + u);
+        cap = cap.min(at + u);
     }
     if board.soc.scif_out.len() > panel_seen {
         cap = cap.min((now / PANEL_POLL_CYCLES + 1) * PANEL_POLL_CYCLES);
@@ -970,7 +1137,7 @@ fn next_block(
     if u64::from(jit.info(id).steps) > max_steps {
         return Err(Fallback::StepsCap);
     }
-    let cap = event_cap(board, panel_seen, stop_at, now);
+    let cap = event_cap_cached(board, panel_seen, stop_at, now);
     let enters = if jit.block_timing() {
         // Block timing: the run may start while the clock is before the next event, and its last
         // unit may end past it (the devices catch up at the end of the run, see `exec_block`).

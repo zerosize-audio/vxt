@@ -96,20 +96,22 @@ jobs:
           target/release/examples/cpu_soak "$RUNNER_TEMP/os/VSYNTHXTv202.zip" "$RUNNER_TEMP/cache" "$SECONDS_PER_CASE" \
             | tee "$RUNNER_TEMP/out/report-${{ runner.os }}.txt"
 
-      - name: Measure with regions
-        working-directory: crates/plugin
+      - name: Measure main
+        # The same soak built from main (e0ac7cf), for a same-runner comparison.
         env:
           SECONDS_PER_CASE: ${{ inputs.seconds || '60' }}
-          SH4_JIT_REGION_HOT: "1024"
         run: |
           set -euo pipefail
-          target/release/examples/cpu_soak "$RUNNER_TEMP/os/VSYNTHXTv202.zip" "$RUNNER_TEMP/cache" "$SECONDS_PER_CASE" \
-            | tee "$RUNNER_TEMP/out/report-regions-${{ runner.os }}.txt"
+          EXE=""; if [ "$RUNNER_OS" = Windows ]; then EXE=".exe"; fi
+          git worktree add -q --detach "$RUNNER_TEMP/src-soak-main" e0ac7cf
+          (cd "$RUNNER_TEMP/src-soak-main/crates/plugin" && CARGO_TARGET_DIR="$RUNNER_TEMP/t-soak-main" cargo build --release -q --features profiling --example cpu_soak)
+          "$RUNNER_TEMP/t-soak-main/release/examples/cpu_soak$EXE" "$RUNNER_TEMP/os/VSYNTHXTv202.zip" "$RUNNER_TEMP/cache" "$SECONDS_PER_CASE" \
+            | tee "$RUNNER_TEMP/out/report-main-${{ runner.os }}.txt"
 
       - name: JIT bench
-        # Same-runner A/B, alternated so the runner's speed is the same for every case: main (regions
-        # off), this branch with regions off and at 1024 on the compile workers, and the same two built
-        # with fat LTO and one codegen unit (the plugin's release profile).
+        # Same-runner A/B, alternated so the runner's speed is the same for every case: main and this
+        # branch, each with the default release profile and with fat LTO and one codegen unit (the
+        # plugin's release profile).
         continue-on-error: true
         run: |
           set -euo pipefail
@@ -122,16 +124,12 @@ jobs:
           }
           build main e0ac7cf
           build branch HEAD
-          build lto HEAD CARGO_PROFILE_RELEASE_LTO=fat CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1
+          build main-lto e0ac7cf CARGO_PROFILE_RELEASE_LTO=fat CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1
+          build branch-lto HEAD CARGO_PROFILE_RELEASE_LTO=fat CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1
           for i in 1 2 3; do
-            for c in main:0 branch:0 branch:1024 lto:0 lto:1024; do
-              v=${c%%:*}; h=${c##*:}
-              printf '%s regions=%s ' "$v" "$h"
-              if [ "$v" = main ]; then
-                SH4_JIT_REGION_HOT=0 "$RUNNER_TEMP/jb-$v$EXE" "$RUNNER_TEMP/os/VSYNTHXTv202.zip" "$RUNNER_TEMP/cache" 5 4 | grep fastest
-              else
-                JIT_BENCH_ASYNC=1 SH4_JIT_REGION_HOT=$h "$RUNNER_TEMP/jb-$v$EXE" "$RUNNER_TEMP/os/VSYNTHXTv202.zip" "$RUNNER_TEMP/cache" 5 4 | grep fastest
-              fi
+            for v in main branch main-lto branch-lto; do
+              printf '%s ' "$v"
+              "$RUNNER_TEMP/jb-$v$EXE" "$RUNNER_TEMP/os/VSYNTHXTv202.zip" "$RUNNER_TEMP/cache" 5 4 | grep fastest
             done
           done | tee "$RUNNER_TEMP/out/bench-${{ runner.os }}.txt"
 

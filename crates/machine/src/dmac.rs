@@ -333,6 +333,12 @@ impl Dmac {
         }
     }
 
+    /// Whether a channel waits in the queue: the next [`Dmac::take_job_except`] takes or drops it.
+    #[must_use]
+    pub fn has_queued(&self) -> bool {
+        !self.queue.is_empty()
+    }
+
     /// Cycles from now until the next pending TE is set, if one is counting down.
     #[must_use]
     pub fn cycles_to_event(&self) -> Option<u64> {
