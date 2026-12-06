@@ -71,6 +71,8 @@ pub(crate) struct Shared {
     pub dsp_native: AtomicU64,
     pub dsp_compiles: AtomicU64,
     pub dsp_failed: AtomicU64,
+    /// Program and erase commands the machine sent to its flash.
+    pub storage_writes: AtomicU64,
     pub dsp_gate: Mutex<String>,
     /// Latest published framebuffer, `0x00RRGGBB` pixels.
     pub framebuffer: Mutex<Vec<u32>>,
@@ -127,6 +129,7 @@ impl Shared {
             dsp_native: AtomicU64::new(0),
             dsp_compiles: AtomicU64::new(0),
             dsp_failed: AtomicU64::new(0),
+            storage_writes: AtomicU64::new(0),
             dsp_gate: Mutex::new(String::new()),
             framebuffer: Mutex::new(vec![0; pixels]),
             hd_framebuffer: Mutex::new(HdBuffer::default()),

@@ -978,6 +978,14 @@ fn setup_contents(ui: &mut egui::Ui, state: &mut State, snap: &Snapshot) {
         if let Some(note) = state.hub.restore_note() {
             ui.add_space(6.0);
             ui.label(RichText::new(note).font(theme::font_ui(ui.painter(), 11.0)).color(theme::INK_SEC));
+        } else if let n @ 1.. = state.hub.saved.unused_kept() {
+            let note = format!(
+                "{n} earlier saved state{} the engine could not use {} kept in the project file.",
+                if n == 1 { "" } else { "s" },
+                if n == 1 { "is" } else { "are" }
+            );
+            ui.add_space(6.0);
+            ui.label(RichText::new(note).font(theme::font_ui(ui.painter(), 11.0)).color(theme::INK_SEC));
         }
         rule(ui);
 
@@ -1323,6 +1331,7 @@ mod tests {
             card: crate::state::CardField::new(Arc::clone(&hub)),
             editor_state: nih_plug_egui::EguiState::from_size(crate::EDITOR_SIZE.0, crate::EDITOR_SIZE.1),
             machine_state: crate::state::MachineState::new(Arc::clone(&hub)),
+            machine_state_kept: crate::state::KeptStates::new(Arc::clone(&hub)),
         };
         State::new(hub, Arc::new(params))
     }
@@ -1364,6 +1373,7 @@ mod tests {
             card: crate::state::CardField::new(Arc::clone(&hub)),
             editor_state: nih_plug_egui::EguiState::from_size(size.0, size.1),
             machine_state: crate::state::MachineState::new(Arc::clone(&hub)),
+            machine_state_kept: crate::state::KeptStates::new(Arc::clone(&hub)),
         });
         let inner = ReportsState(Arc::clone(&params.editor_state));
         Monitor::new(Box::new(inner), hub, params)
@@ -1442,6 +1452,7 @@ mod tests {
             card,
             editor_state: nih_plug_egui::EguiState::from_size(crate::EDITOR_SIZE.0, crate::EDITOR_SIZE.1),
             machine_state: crate::state::MachineState::new(Arc::clone(&hub)),
+            machine_state_kept: crate::state::KeptStates::new(Arc::clone(&hub)),
         };
         let s = State::new(hub, Arc::new(params));
         assert_eq!(s.backlight, Backlight::Green);
@@ -1487,13 +1498,14 @@ mod tests {
 
     #[test]
     fn pill_text_for_a_missing_package_and_errors() {
-        let none = Snapshot { package: None, status: None, error: None, stats: None };
+        let none = Snapshot { package: None, status: None, error: None, stats: None, old_state_kept: false };
         assert_eq!(status_pill(&none).0, "No package");
         let failed = Snapshot {
             package: None,
             status: Some(Status::Failed("bad zip".into())),
             error: None,
             stats: None,
+            old_state_kept: false,
         };
         assert_eq!(status_pill(&failed).0, "Error: bad zip");
         let booting = Snapshot {
@@ -1501,6 +1513,7 @@ mod tests {
             status: Some(Status::Booting { percent: 42.4 }),
             error: None,
             stats: None,
+            old_state_kept: false,
         };
         assert_eq!(status_pill(&booting).0, "Booting 42%");
     }
@@ -1523,6 +1536,7 @@ mod tests {
             status: Some(Status::Ready { from_cache: true, elapsed: Duration::from_millis(900) }),
             error: None,
             stats: None,
+            old_state_kept: false,
         };
         let mut state = state();
         state.setup_open = true;

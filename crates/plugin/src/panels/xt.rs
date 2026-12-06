@@ -283,6 +283,7 @@ mod tests {
             card: crate::state::CardField::new(std::sync::Arc::clone(&hub)),
             editor_state: nih_plug_egui::EguiState::from_size(XT_SIZE.0, XT_SIZE.1),
             machine_state: crate::state::MachineState::new(std::sync::Arc::clone(&hub)),
+            machine_state_kept: crate::state::KeptStates::new(std::sync::Arc::clone(&hub)),
         };
         State::new(hub, std::sync::Arc::new(params))
     }

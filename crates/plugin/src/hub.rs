@@ -74,6 +74,9 @@ pub struct Snapshot {
     pub error: Option<String>,
     /// Counters since the engine started.
     pub stats: Option<Stats>,
+    /// The engine could not use the project's saved state; it is kept in the project (see
+    /// `state::KeptStates`).
+    pub old_state_kept: bool,
 }
 
 /// Shared engine state. Created once per plugin instance and cloned into the editor.
@@ -180,8 +183,10 @@ impl Hub {
             }
         };
         if let Some(package) = pkg {
-            // Do not apply a saved delta from a different card OS onto the newly chosen card.
-            self.set_package_and_card(&package, card, true);
+            // A card's state never runs on another card's OS: the running card's state is kept,
+            // and the chosen card starts from its own kept state, or fresh.
+            self.swap_card_states(card);
+            self.set_package_and_card(&package, card, false);
         }
     }
 
@@ -320,10 +325,10 @@ impl Hub {
     }
 
     /// A requester for the engine, if it is ready. The slot lock is released before any waiting.
-    pub(crate) fn ready_requester(&self) -> Option<StateRequester> {
+    pub(crate) fn ready_requester(&self) -> Option<(StateRequester, CardMode)> {
         let slot = self.lock_slot();
         let engine = slot.engine.as_ref()?;
-        matches!(engine.status(), Status::Ready { .. }).then(|| engine.state_requester())
+        matches!(engine.status(), Status::Ready { .. }).then(|| (engine.state_requester(), slot.engine_card))
     }
 
     /// Why the engine did or did not use its saved state, once it is ready.
@@ -565,6 +570,9 @@ impl Hub {
             status: slot.engine.as_ref().map(EngineHandle::status),
             error: slot.error.clone(),
             stats: slot.engine.as_ref().map(EngineHandle::stats),
+            old_state_kept: slot.engine.as_ref().is_some_and(|e| {
+                matches!(e.status(), Status::Ready { .. }) && matches!(e.restore_report(), RestoreReport::Fresh(_))
+            }),
         }
     }
 
@@ -663,7 +671,28 @@ mod tests {
             card: crate::state::CardField::new(Arc::clone(hub)),
             editor_state: nih_plug_egui::EguiState::from_size(crate::EDITOR_SIZE.0, crate::EDITOR_SIZE.1),
             machine_state: crate::state::MachineState::new(Arc::clone(hub)),
+            machine_state_kept: crate::state::KeptStates::new(Arc::clone(hub)),
         }
+    }
+
+    /// Switching the V-Card keeps the running card's state in the project, and switching back
+    /// restores it: a card switch never throws a state away.
+    #[test]
+    fn a_card_switch_keeps_the_state_and_switching_back_restores_it() {
+        let hub = Arc::new(Hub::new());
+        hub.set_package(Path::new(MISSING));
+        hub.offer_restore(&[1, 2, 3]);
+        let state = crate::state::encode_base64(&[1, 2, 3]);
+        assert_eq!(*hub.saved.text(), state);
+
+        hub.set_card(CardMode::Vc1);
+        assert!(hub.saved.text().is_empty(), "the VC-1 starts fresh");
+        assert_eq!(*hub.saved.kept_text(), format!("vsynth {state}\n"), "the V-Synth state is kept");
+
+        hub.set_card(CardMode::VSynth);
+        assert_eq!(*hub.saved.text(), state, "the V-Synth state is back as the state to save");
+        assert!(hub.saved.kept_text().is_empty());
+        hub.stop();
     }
 
     #[test]

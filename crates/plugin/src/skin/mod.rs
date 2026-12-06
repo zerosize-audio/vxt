@@ -288,6 +288,7 @@ mod tests {
             status,
             error: error.map(Into::into),
             stats: None,
+            old_state_kept: false,
         };
         let ready = || Status::Ready { from_cache: true, elapsed: std::time::Duration::ZERO };
         assert_eq!(loading_of(&snap(None, None, None), false), Some(Loading::NoPackage));
