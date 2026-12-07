@@ -35,7 +35,7 @@ jobs:
         # Linux x86_64 tells an x86 cost apart from a Windows one.
         os: [windows-latest, macos-latest, ubuntu-22.04]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 60
+    timeout-minutes: 150
     steps:
       - uses: actions/checkout@v4
         with:
@@ -107,6 +107,16 @@ jobs:
           (cd "$RUNNER_TEMP/src-soak-main/crates/plugin" && CARGO_TARGET_DIR="$RUNNER_TEMP/t-soak-main" cargo build --release -q --features profiling --example cpu_soak)
           "$RUNNER_TEMP/t-soak-main/release/examples/cpu_soak$EXE" "$RUNNER_TEMP/os/VSYNTHXTv202.zip" "$RUNNER_TEMP/cache" "$SECONDS_PER_CASE" \
             | tee "$RUNNER_TEMP/out/report-main-${{ runner.os }}.txt"
+
+      - name: Measure again
+        # This branch once more, now from the snapshot like main, so the two soaks start alike.
+        working-directory: crates/plugin
+        env:
+          SECONDS_PER_CASE: ${{ inputs.seconds || '60' }}
+        run: |
+          set -euo pipefail
+          target/release/examples/cpu_soak "$RUNNER_TEMP/os/VSYNTHXTv202.zip" "$RUNNER_TEMP/cache" "$SECONDS_PER_CASE" \
+            | tee "$RUNNER_TEMP/out/report-again-${{ runner.os }}.txt"
 
       - name: JIT bench
         # Same-runner A/B, alternated so the runner's speed is the same for every case: main and this
