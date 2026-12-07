@@ -1,9 +1,29 @@
 name: cpu-profile
 
-# Proof for issues #2 and #3 on each OS: the new tests, and the unload smoke host (load the CLAP,
-# run an instance through its lifecycle, destroy it, unload the library, wait past the park grace)
-# against the 0.1.8 build (ea9ce8c) and against the fixed build. No OS package is used.
+# Issue #4 ("GUI becomes unresponsive", Maschine 2 / Windows 10): the UI stall probe
+# (crates/plugin/examples/ui_stall_probe.rs) hosts the CLAP build on Windows, opens its editor in a
+# Win32 window when the runner has OpenGL 3.2, drives it with synthetic input and measures how long
+# the host's UI thread could not answer, the main-thread plugin calls, the engine state and whether
+# input reaches the plugin. Cases: no package, a folder as the package (the reporter's earlier
+# mistake), the real OS with an empty cache (cold first boot) and again (warm).
+# The OS package is downloaded from Roland at run time and checked by SHA-256; it, the cache folders
+# and the boot snapshot built from it stay on the runner and are never cached or uploaded. Only the
+# probe's text output is uploaded.
 on:
+  workflow_dispatch:
+    inputs:
+      cold_seconds:
+        description: Seconds for the cold run (the boot must finish inside it)
+        default: "240"
+      warm_seconds:
+        description: Seconds for the warm run
+        default: "60"
+      mesa_url:
+        description: Optional URL of a pinned Mesa for Windows 7z (software OpenGL for the editor); empty = no Mesa
+        default: ""
+      mesa_sha256:
+        description: SHA-256 of that archive (required with mesa_url)
+        default: ""
   push:
     branches: [windows-cpu-profile]
 
@@ -14,27 +34,16 @@ defaults:
   run:
     shell: bash
 
+env:
+  OS_URL: https://static.roland.com/assets/media/zip/VSYNTHXTv202.zip
+  OS_SHA256: e994487fb12c5f96bce1eede9a545c9ff1702727d7eb70c0db94aa845baba32c
+
 jobs:
-  unload:
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [windows-latest, macos-latest, ubuntu-22.04]
-    runs-on: ${{ matrix.os }}
+  stall:
+    runs-on: windows-latest
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-
-      - name: Linux packages
-        if: runner.os == 'Linux'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            libasound2-dev libgl-dev libjack-dev \
-            libx11-xcb-dev libxcb1-dev libxcb-dri2-0-dev libxcb-icccm4-dev libxcursor-dev \
-            libxkbcommon-dev libxcb-shape0-dev libxcb-xfixes0-dev libwayland-dev
 
       - uses: dtolnay/rust-toolchain@stable
 
@@ -42,87 +51,110 @@ jobs:
         with:
           workspaces: crates/plugin -> target
 
-      - name: Plugin tests
-        id: plugin_tests
-        continue-on-error: true
+      - name: Download the V-Synth XT OS package
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/os" "$RUNNER_TEMP/cache"
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/os/VSYNTHXTv202.zip" "$OS_URL"
+          # Read through stdin: Git Bash's sha256sum prefixes the hash with "\" for a path with backslashes.
+          if command -v sha256sum > /dev/null; then
+            sum=$(sha256sum < "$RUNNER_TEMP/os/VSYNTHXTv202.zip" | cut -d' ' -f1)
+          else
+            sum=$(shasum -a 256 < "$RUNNER_TEMP/os/VSYNTHXTv202.zip" | cut -d' ' -f1)
+          fi
+          if [ "$sum" != "$OS_SHA256" ]; then
+            echo "SHA-256 mismatch: $sum"
+            exit 1
+          fi
+
+      - name: Build the bundle and the probe
         working-directory: crates/plugin
         run: |
           set -euo pipefail
-          mkdir -p "$RUNNER_TEMP/out"
-          cargo test --lib 2>&1 | tee "$RUNNER_TEMP/out/tests-plugin-${{ runner.os }}.txt" | grep -E '^test result|FAILED|panicked|took'
-
-      - name: Vendored baseview tests
-        id: baseview_tests
-        continue-on-error: true
-        # Not a member of the plugin workspace: tested from its own folder.
-        working-directory: crates/plugin/vendor/baseview
-        run: |
-          set -euo pipefail
-          mkdir -p "$RUNNER_TEMP/out"
-          cargo test --lib 2>&1 | tee "$RUNNER_TEMP/out/tests-baseview-${{ runner.os }}.txt" | grep -E '^test |^test result|FAILED|panicked'
-
-      - name: Engine tests
-        id: engine_tests
-        continue-on-error: true
-        run: |
-          set -euo pipefail
-          mkdir -p "$RUNNER_TEMP/out"
-          cargo test -p vxt-engine --lib 2>&1 | tee "$RUNNER_TEMP/out/tests-engine-${{ runner.os }}.txt" | grep -E '^test result|FAILED|panicked'
-
-      - name: Build the smoke host and the fixed bundle
-        working-directory: crates/plugin
-        run: |
-          set -euo pipefail
-          EXE=""; if [ "$RUNNER_OS" = Windows ]; then EXE=".exe"; fi
-          cargo build --release --example unload_smoke
-          cp "target/release/examples/unload_smoke$EXE" "$RUNNER_TEMP/unload_smoke$EXE"
           cargo xtask bundle vxt-plugin --release
-          mkdir -p "$RUNNER_TEMP/fix"
-          cp -R "target/bundled/VXT Emulator.clap" "$RUNNER_TEMP/fix/"
+          cargo build --release --example ui_stall_probe
+          mkdir -p "$RUNNER_TEMP/probe"
+          cp target/release/examples/ui_stall_probe.exe "$RUNNER_TEMP/probe/"
+          cp -R "target/bundled/VXT Emulator.clap" "$RUNNER_TEMP/probe/"
 
-      - name: Build the 0.1.8 bundle
+      - name: Software OpenGL (optional, pinned by input)
+        # The runner's display driver usually has no OpenGL 3.2, and baseview needs it for the editor;
+        # without it the probe runs without the editor and says so. A Mesa build (for example from
+        # pal1000/mesa-dist-win) next to the probe gives llvmpipe. Only with a URL and its SHA-256.
+        if: inputs.mesa_url != '' && inputs.mesa_sha256 != ''
+        env:
+          MESA_URL: ${{ inputs.mesa_url }}
+          MESA_SHA256: ${{ inputs.mesa_sha256 }}
         run: |
           set -euo pipefail
-          git worktree add -q --detach "$RUNNER_TEMP/src-main" ea9ce8c
-          cd "$RUNNER_TEMP/src-main/crates/plugin"
-          cargo xtask bundle vxt-plugin --release
-          mkdir -p "$RUNNER_TEMP/main"
-          cp -R "target/bundled/VXT Emulator.clap" "$RUNNER_TEMP/main/"
+          mkdir -p "$RUNNER_TEMP/mesa"
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/mesa/mesa.7z" "$MESA_URL"
+          sum=$(sha256sum < "$RUNNER_TEMP/mesa/mesa.7z" | cut -d' ' -f1)
+          if [ "$sum" != "$MESA_SHA256" ]; then
+            echo "SHA-256 mismatch: $sum"
+            exit 1
+          fi
+          7z x -y -o"$RUNNER_TEMP/mesa/x" "$RUNNER_TEMP/mesa/mesa.7z" > /dev/null
+          cp "$RUNNER_TEMP/mesa/x/x64/"*.dll "$RUNNER_TEMP/probe/"
+          echo "GALLIUM_DRIVER=llvmpipe" >> "$GITHUB_ENV"
 
-      - name: Unload smoke, 0.1.8 and fixed
+      - name: Probe
+        env:
+          COLD_SECONDS: ${{ inputs.cold_seconds || '240' }}
+          WARM_SECONDS: ${{ inputs.warm_seconds || '60' }}
         run: |
-          # A crash of the 0.1.8 build is the expected result there, so errors do not stop the loop.
+          # A stall is the expected result for the reproduction, so a failing case does not stop the
+          # later ones; the step fails at the end if any case failed to run at all.
           set +e
           set -uo pipefail
-          EXE=""; if [ "$RUNNER_OS" = Windows ]; then EXE=".exe"; fi
-          out="$RUNNER_TEMP/out/unload-${{ runner.os }}.txt"
-          fixed_failed=0
-          for round in 1 2 3; do
-            for build in main fix; do
-              for pkg in none missing; do
-                if [ "$pkg" = missing ]; then export VXT_PACKAGE=/nonexistent/vxt-smoke.package; else unset VXT_PACKAGE; fi
-                echo "== round $round build $build package $pkg" | tee -a "$out"
-                "$RUNNER_TEMP/unload_smoke$EXE" "$RUNNER_TEMP/$build/VXT Emulator.clap" >> "$out" 2>&1
-                code=$?
-                echo "RESULT round=$round build=$build package=$pkg exit=$code" | tee -a "$out"
-                if [ "$build" = fix ] && [ "$code" != 0 ]; then fixed_failed=1; fi
-              done
-            done
-          done
-          unset VXT_PACKAGE
-          exit $fixed_failed
-
-      - name: Fail if a test step failed
-        if: steps.plugin_tests.outcome == 'failure' || steps.baseview_tests.outcome == 'failure' || steps.engine_tests.outcome == 'failure'
-        run: |
-          echo "plugin ${{ steps.plugin_tests.outcome }}, baseview ${{ steps.baseview_tests.outcome }}, engine ${{ steps.engine_tests.outcome }}"
-          exit 1
+          out="$RUNNER_TEMP/out"
+          mkdir -p "$out"
+          probe="$RUNNER_TEMP/probe/ui_stall_probe.exe"
+          bundle="$(cygpath -w "$RUNNER_TEMP/probe/VXT Emulator.clap")"
+          zip="$(cygpath -w "$RUNNER_TEMP/os/VSYNTHXTv202.zip")"
+          # A fresh, empty APPDATA per cache: the plugin's cache is %APPDATA%\VXT Emulator\cache.
+          appdata() { mkdir -p "$RUNNER_TEMP/appdata-$1"; cygpath -w "$RUNNER_TEMP/appdata-$1"; }
+          # The reporter's mistake: a folder (here with the probe's files in it) as the package.
+          mkdir -p "$RUNNER_TEMP/folder-package"
+          cp "$probe" "$RUNNER_TEMP/folder-package/"
+          folder="$(cygpath -w "$RUNNER_TEMP/folder-package")"
+          broken=0
+          run() {
+            local name=$1; shift
+            echo "== $name: $*" | tee "$out/$name.txt"
+            # The probe ends itself; the timeout only catches a host that never comes back.
+            timeout 1200 "$@" >> "$out/$name.txt" 2>&1
+            local code=$?
+            echo "RESULT case=$name exit=$code" | tee -a "$out/$name.txt"
+            grep -E '^probe: (RESULT|ready|summary)|^phases: READY|stall' "$out/$name.txt" | tail -5
+            # 0 = no stall, 1 = stall, 3 = main thread never came back; anything else is a broken run.
+            case $code in 0|1|3) ;; *) broken=1 ;; esac
+          }
+          gpu() { powershell -NoProfile -Command "Get-CimInstance Win32_VideoController | Format-List Name,DriverVersion"; nproc; }
+          gpu > "$out/runner.txt" 2>&1
+          run nopkg env -u VXT_PACKAGE APPDATA="$(appdata nopkg)" "$probe" "$bundle" --seconds 30
+          run folder env VXT_PACKAGE="$folder" APPDATA="$(appdata folder)" "$probe" "$bundle" --seconds 30
+          cold="$(appdata cold)"
+          run cold env VXT_PACKAGE="$zip" APPDATA="$cold" "$probe" "$bundle" --seconds "$COLD_SECONDS"
+          run warm env VXT_PACKAGE="$zip" APPDATA="$cold" "$probe" "$bundle" --seconds "$WARM_SECONDS"
+          # Extra cases on the warm cache: mouse capture taken mid-drag, a host with large and varying
+          # blocks, 4096-frame blocks at 44.1 kHz (the latency restart loop: every block above ~3776
+          # frames at 44.1 kHz raises the latency after `initialize` reset it), and 1024-frame blocks.
+          run capture env VXT_PACKAGE="$zip" APPDATA="$cold" "$probe" "$bundle" --seconds 30 --capture-steal
+          run vary8192 env VXT_PACKAGE="$zip" APPDATA="$cold" "$probe" "$bundle" --seconds 45 --block vary --max-block 8192
+          run block4096-44k env VXT_PACKAGE="$zip" APPDATA="$cold" "$probe" "$bundle" --seconds 30 --block 4096 --rate 44100
+          run block1024 env VXT_PACKAGE="$zip" APPDATA="$cold" "$probe" "$bundle" --seconds 30 --block 1024
+          # Time to Ready without a host: the engine alone, cold then warm, in its own APPDATA.
+          phases="$(appdata phases)"
+          run phases-cold env VXT_PACKAGE="$zip" APPDATA="$phases" "$probe" "$bundle" --phases --seconds 900
+          run phases-warm env VXT_PACKAGE="$zip" APPDATA="$phases" "$probe" "$bundle" --phases --seconds 300
+          exit $broken
 
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: unload-${{ runner.os }}
-          # Only the logs.
+          name: ui-stall-probe
+          # Only the probe's text output: never the OS package, the APPDATA/cache folders or the snapshot.
           path: ${{ runner.temp }}/out/*.txt
           retention-days: 14
           if-no-files-found: warn

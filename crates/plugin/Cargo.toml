@@ -1,6 +1,6 @@
 [package]
 name = "vxt-plugin"
-version = "0.1.8"
+version = "0.1.9"
 description = "VXT Emulator: CLAP, VST3 and (macOS) AU instrument that runs the user's own V-Synth XT OS package through vxt-engine"
 edition = "2024"
 rust-version = "1.97"
@@ -76,6 +76,11 @@ clap-sys = { git = "https://github.com/micahrj/clap-sys.git", rev = "25d7f53fdb6
 [target.'cfg(unix)'.dev-dependencies]
 # The unload smoke host asks the loader whether the library is still mapped after the unload.
 libc = "0.2"
+
+[target.'cfg(windows)'.dev-dependencies]
+# The UI stall probe (examples/ui_stall_probe.rs): its Win32 host window, message loop, synthetic
+# mouse input and OpenGL check. Examples only; the plugin itself does not use these features.
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging", "Win32_UI_Input_KeyboardAndMouse", "Win32_System_LibraryLoader", "Win32_Graphics_Gdi", "Win32_Graphics_OpenGL"] }
 
 [lints.rust]
 unsafe_code = "allow"

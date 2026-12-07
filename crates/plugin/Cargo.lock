@@ -4183,7 +4183,7 @@ dependencies = [
 
 [[package]]
 name = "vxt-plugin"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "ab_glyph",
  "assert_no_alloc 1.1.2 (registry+https://github.com/rust-lang/crates.io-index)",
