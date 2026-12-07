@@ -140,6 +140,11 @@ jobs:
           cold="$(appdata cold)"
           run cold env VXT_PACKAGE="$zip" APPDATA="$cold" "$probe" "$bundle" --seconds "$COLD_SECONDS"
           run warm env VXT_PACKAGE="$zip" APPDATA="$cold" "$probe" "$bundle" --seconds "$WARM_SECONDS"
+          # The first runs' sequence, on purpose: the host window where Windows puts it and the
+          # host-band click sent even when another window is under its point. On the warm cache and
+          # with no package at all (no engine, no boot), to tell a runner artifact from the boot.
+          run warm-oldplace env VXT_PACKAGE="$zip" APPDATA="$cold" "$probe" "$bundle" --seconds "$WARM_SECONDS" --old-placement
+          run nopkg-oldplace env -u VXT_PACKAGE APPDATA="$(appdata nopkg-oldplace)" "$probe" "$bundle" --seconds 30 --old-placement
           # Extra cases on the warm cache: mouse capture taken mid-drag, a host with large and varying
           # blocks, 4096-frame blocks at 44.1 kHz (the latency restart loop: every block above ~3776
           # frames at 44.1 kHz raises the latency after `initialize` reset it), and 1024-frame blocks.

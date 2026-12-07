@@ -42,6 +42,8 @@
 //!   --no-input         no synthetic mouse input
 //!   --capture-steal    on the second drag, take the mouse capture away mid-drag (as a host that
 //!                      reacts to the click would) and send the button-up to the host window
+//!   --old-placement    leave the host window where Windows puts it and send the host-band click
+//!                      even when another window is under it (the first CI runs did this)
 //!   --phases           do not load the plugin: boot the engine directly with the plugin's cache
 //!                      folder and print its status changes with times (time to Ready)
 //! ```
@@ -146,6 +148,9 @@ struct Options {
     gui: bool,
     input: bool,
     capture_steal: bool,
+    /// The placement and click of the first CI runs: the host window where Windows puts it, and
+    /// the host-band click sent even when another window is under that point.
+    old_placement: bool,
     phases: bool,
 }
 
@@ -164,6 +169,7 @@ fn parse_options() -> Result<Options, String> {
         gui: cfg!(windows),
         input: true,
         capture_steal: false,
+        old_placement: false,
         phases: false,
     };
     let mut args = std::env::args_os().skip(1);
@@ -189,6 +195,7 @@ fn parse_options() -> Result<Options, String> {
             Some("--no-gui") => o.gui = false,
             Some("--no-input") => o.input = false,
             Some("--capture-steal") => o.capture_steal = true,
+            Some("--old-placement") => o.old_placement = true,
             Some("--phases") => o.phases = true,
             Some(s) if s.starts_with("--") => return Err(format!("unknown option {s}")),
             _ => o.bundle = PathBuf::from(arg),
@@ -807,6 +814,21 @@ struct PendingDrag {
     started: u64,
     events_before: u64,
     value_before: f64,
+    /// -1 drags up (louder), 1 down: away from the nearer end of the range, so a drag that
+    /// arrives always changes the value.
+    dir: i32,
+    /// What was under the ring's screen point when the drag started (`editor` when testable).
+    #[cfg(windows)]
+    ring_under: String,
+    /// The editor's mouse messages and the frames before the drag, and after its button-up.
+    #[cfg(windows)]
+    seen_before: win::Seen,
+    #[cfg(windows)]
+    seen_after: Option<win::Seen>,
+    #[cfg(windows)]
+    frames_before: u64,
+    #[cfg(windows)]
+    frames_after: u64,
 }
 
 #[derive(Default)]
@@ -814,6 +836,11 @@ struct InputStats {
     drags: u32,
     reached: u32,
     missed: u32,
+    /// Drags that could not be judged: the real cursor was not over the editor (another window in
+    /// front, or off screen), so Windows told the editor the mouse had left and egui dropped the
+    /// press. A runner artifact, not a plugin one.
+    blocked: u32,
+    host_clicks_blocked: u32,
     capture_kept: u32,
     host_clicks_sent: u32,
     host_clicks_missed: u32,
@@ -1038,7 +1065,7 @@ impl Probe {
 
     /// One step of a drag on the OUT ring: 0 hover, 1 press, 2-4 move, 5 release, 6 checks.
     #[cfg(windows)]
-    #[allow(clippy::cast_possible_truncation, clippy::cast_precision_loss, reason = "window pixels")]
+    #[allow(clippy::cast_possible_truncation, clippy::cast_precision_loss, clippy::too_many_lines, reason = "window pixels")]
     fn input_step(&mut self, attempt: u32, step: u32) {
         if self.editor.is_null() {
             return;
@@ -1046,16 +1073,27 @@ impl Probe {
         let (w, h) = win::client_size(self.editor);
         let x = (OUT_RING.0 / vxt_plugin::EDITOR_SIZE.0 as f32 * w as f32).round() as i32;
         let y0 = (OUT_RING.1 / vxt_plugin::EDITOR_SIZE.1 as f32 * h as f32).round() as i32;
-        // Up on odd drags (louder), down on even ones, so the level stays in range.
-        let dir = if attempt % 2 == 1 { -1 } else { 1 };
         let steal = self.options.capture_steal && attempt == 2;
+        let dir = self.input.pending.as_ref().map_or(-1, |p| p.dir);
         match step {
             0 => {
+                let value_before = self.param_value(self.output_id).unwrap_or(f64::NAN);
+                // Away from the nearer end, so the value always has room to move (the ring's
+                // drag is about 0.1 per 24 px).
+                let dir = if value_before > 0.5 { 1 } else { -1 };
+                let ring = win::screen_point(self.editor, x, y0);
+                let ring_under = win::describe(win::window_at(ring));
                 self.input.pending = Some(PendingDrag {
                     attempt,
                     started: now_ns(),
                     events_before: SHARED.watched_events.load(Ordering::Relaxed),
-                    value_before: self.param_value(self.output_id).unwrap_or(f64::NAN),
+                    value_before,
+                    dir,
+                    ring_under,
+                    seen_before: win::seen(),
+                    seen_after: None,
+                    frames_before: self.frames_now(),
+                    frames_after: 0,
                 });
                 self.input.drags += 1;
                 win::cursor_to(self.editor, x, y0);
@@ -1083,6 +1121,11 @@ impl Probe {
                 }
             }
             _ => {
+                let frames = self.frames_now();
+                if let Some(p) = self.input.pending.as_mut() {
+                    p.seen_after = Some(win::seen());
+                    p.frames_after = frames;
+                }
                 let holder = win::capture();
                 let held_by_editor = !holder.is_null() && holder == self.editor;
                 if held_by_editor {
@@ -1092,16 +1135,40 @@ impl Probe {
                         secs(now_ns())
                     );
                 }
+                println!("probe: t={:.1}s drag {attempt} after the button-up: {}", secs(now_ns()), win::state_line(self.editor, x, y0));
                 // A click on the host's own band, with real input: does the host get it?
-                if let Some(got) = win::click_host_band(self.host) {
-                    self.input.host_clicks_sent += 1;
-                    if !got {
-                        self.input.host_clicks_missed += 1;
-                        println!("probe: t={:.1}s a click on the host's band did not reach the host (drag {attempt})", secs(now_ns()));
+                match win::click_host_band(self.host, self.options.old_placement) {
+                    win::Click::NotSent(why) => println!("probe: t={:.1}s host-band click {attempt} not sent: {why}", secs(now_ns())),
+                    win::Click::Blocked(under) => {
+                        self.input.host_clicks_blocked += 1;
+                        println!("probe: t={:.1}s host-band click {attempt} not sent: {under} is under the band's point", secs(now_ns()));
+                    }
+                    win::Click::Sent { got, under, seen } => {
+                        self.input.host_clicks_sent += 1;
+                        if !got {
+                            self.input.host_clicks_missed += 1;
+                        }
+                        println!(
+                            "probe: t={:.1}s host-band click {attempt} {} (under the point: {under}; host got down {} up {}, editor got down {} up {} leave {}); then {}",
+                            secs(now_ns()),
+                            if got { "reached the host" } else { "did not reach the host" },
+                            seen.host_down,
+                            seen.host_up,
+                            seen.ed_down,
+                            seen.ed_up,
+                            seen.ed_leave,
+                            win::state_line(self.editor, x, y0)
+                        );
                     }
                 }
             }
         }
+    }
+
+    /// Editor frames so far, the current second included.
+    #[cfg(windows)]
+    fn frames_now(&self) -> u64 {
+        self.totals.frames + u64::from(self.second.frames)
     }
 
     fn check_drag(&mut self) {
@@ -1114,13 +1181,44 @@ impl Probe {
         let value = self.param_value(self.output_id).unwrap_or(f64::NAN);
         let changed = (value - pending.value_before).abs() > 1e-6;
         let attempt = pending.attempt;
+        #[cfg(windows)]
+        let (detail, blocked) = {
+            let after = pending.seen_after.unwrap_or_else(win::seen);
+            let d = after.since(pending.seen_before);
+            let frames = pending.frames_after.saturating_sub(pending.frames_before);
+            // The editor was told the mouse left (the real cursor is not over it) or the ring's
+            // point is not the editor's: egui then has no pointer and drops the press.
+            let blocked = d.ed_leave > 0 || pending.ring_under != "editor";
+            (
+                format!(
+                    "Output {:.2} -> {value:.2}, dir {}; under the ring: {}; editor got move {} down {} up {} leave {} capture-lost {} cancel-mode {}; editor frames during the drag {frames}",
+                    pending.value_before,
+                    if pending.dir < 0 { "up" } else { "down" },
+                    pending.ring_under,
+                    d.ed_move,
+                    d.ed_down,
+                    d.ed_up,
+                    d.ed_leave,
+                    d.ed_capture_lost,
+                    d.cancel_mode,
+                ),
+                blocked,
+            )
+        };
+        #[cfg(not(windows))]
+        let (detail, blocked) = (format!("Output {:.2} -> {value:.2}", pending.value_before), false);
         if events > 0 || changed {
             self.input.reached += 1;
             self.input.last = format!("ok#{attempt}");
+            println!("probe: t={:.1}s drag {attempt} reached the plugin ({events} Output events; {detail})", secs(now));
+        } else if blocked {
+            self.input.blocked += 1;
+            self.input.last = format!("blocked#{attempt}");
+            println!("probe: t={:.1}s drag {attempt} not judged: the editor had no pointer ({detail})", secs(now));
         } else {
             self.input.missed += 1;
             self.input.last = format!("MISSED#{attempt}");
-            println!("probe: t={:.1}s drag {attempt} on the OUT ring changed nothing (Output {value:.2})", secs(now));
+            println!("probe: t={:.1}s drag {attempt} on the OUT ring changed nothing ({detail})", secs(now));
         }
         self.input.pending = None;
     }
@@ -1241,13 +1339,15 @@ impl Probe {
             SHARED.gui_closed.load(Ordering::Relaxed),
         );
         println!(
-            "probe: input: drags {} reached {} missed {}; editor kept the capture after {} drags; host band clicks {} missed {}; host-set parameter arrived {} of {} (lost {}); plugin parameter events {} (gestures {})",
+            "probe: input: drags {} reached {} missed {} not judged {}; editor kept the capture after {} drags; host band clicks sent {} missed {} not sent {}; host-set parameter arrived {} of {} (lost {}); plugin parameter events {} (gestures {})",
             self.input.drags,
             self.input.reached,
             self.input.missed,
+            self.input.blocked,
             self.input.capture_kept,
             self.input.host_clicks_sent,
             self.input.host_clicks_missed,
+            self.input.host_clicks_blocked,
             self.host_param.arrived,
             self.host_param.sent,
             self.host_param.lost,
@@ -1256,13 +1356,15 @@ impl Probe {
         );
         let at = |t: Option<u64>| t.map_or_else(|| "never".to_owned(), |t| format!("{:.1}s", secs(t)));
         println!(
-            "probe: RESULT stall={} ready(state)={} audio={} input_missed={} capture_kept={} host_click_missed={}",
+            "probe: RESULT stall={} ready(state)={} audio={} input_missed={} input_not_judged={} capture_kept={} host_click_missed={} host_click_not_sent={}",
             if stalled { "yes" } else { "no" },
             at(self.state_ready_at),
             at(self.audio_at),
             self.input.missed,
+            self.input.blocked,
             self.input.capture_kept,
             self.input.host_clicks_missed,
+            self.input.host_clicks_blocked,
         );
         stalled
     }
@@ -1287,11 +1389,17 @@ mod win {
     };
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-        GetCapture, INPUT, INPUT_0, INPUT_MOUSE, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEINPUT, ReleaseCapture, SendInput,
+        GetCapture, GetFocus, INPUT, INPUT_0, INPUT_MOUSE, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEINPUT, ReleaseCapture, SendInput,
         SetCapture,
     };
     pub use windows_sys::Win32::UI::WindowsAndMessaging::{
         PostMessageW, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_TIMER,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        CWPSTRUCT, CallNextHookEx, GA_ROOT, GetAncestor, GetClassNameW, GetCursorPos, GetForegroundWindow, GetSystemMetrics,
+        GetWindowRect, GetWindowThreadProcessId, HHOOK, HWND_TOP, SM_CXSCREEN, SM_CYSCREEN, SPI_GETWORKAREA, SWP_NOSIZE,
+        SetWindowsHookExW, SystemParametersInfoW, UnhookWindowsHookEx, WH_CALLWNDPROC, WH_GETMESSAGE, WM_CANCELMODE,
+        WM_CAPTURECHANGED, WindowFromPoint,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         AdjustWindowRectEx, CS_OWNDC, CW_USEDEFAULT, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
@@ -1331,6 +1439,263 @@ mod win {
     }
 
     const CLASS: &str = "vxt-ui-stall-probe";
+    /// In the Controls headers of windows-sys, not in `WindowsAndMessaging`.
+    const WM_MOUSELEAVE: u32 = 0x02A3;
+
+    /// Mouse messages this thread retrieved for the editor (its window and any child of the host
+    /// that is not the host) and for the host, seen by the message hooks. Posted messages and
+    /// real input alike: what the window procedures were given, without changing the plugin.
+    #[derive(Clone, Copy, Debug, Default)]
+    pub struct Seen {
+        pub ed_move: u32,
+        pub ed_down: u32,
+        pub ed_up: u32,
+        /// `WM_MOUSELEAVE`: Windows found the real cursor outside the editor (baseview asks for it
+        /// with `TrackMouseEvent`); egui-baseview then drops the pointer and ignores presses.
+        pub ed_leave: u32,
+        /// `WM_CAPTURECHANGED` sent to the editor: it lost the mouse capture.
+        pub ed_capture_lost: u32,
+        /// `WM_CANCELMODE` sent to any window of this thread.
+        pub cancel_mode: u32,
+        pub host_down: u32,
+        pub host_up: u32,
+    }
+
+    impl Seen {
+        /// The messages since `before`.
+        #[must_use]
+        pub fn since(self, before: Self) -> Self {
+            Self {
+                ed_move: self.ed_move.wrapping_sub(before.ed_move),
+                ed_down: self.ed_down.wrapping_sub(before.ed_down),
+                ed_up: self.ed_up.wrapping_sub(before.ed_up),
+                ed_leave: self.ed_leave.wrapping_sub(before.ed_leave),
+                ed_capture_lost: self.ed_capture_lost.wrapping_sub(before.ed_capture_lost),
+                cancel_mode: self.cancel_mode.wrapping_sub(before.cancel_mode),
+                host_down: self.host_down.wrapping_sub(before.host_down),
+                host_up: self.host_up.wrapping_sub(before.host_up),
+            }
+        }
+    }
+
+    thread_local! {
+        static SEEN: std::cell::Cell<Seen> = std::cell::Cell::new(Seen::default());
+        /// The host window and the editor window the hooks and `describe` know by name.
+        static WATCH: std::cell::Cell<(HWND, HWND)> = const { std::cell::Cell::new((ptr::null_mut(), ptr::null_mut())) };
+        static HOOKS: std::cell::Cell<(HHOOK, HHOOK)> = const { std::cell::Cell::new((ptr::null_mut(), ptr::null_mut())) };
+    }
+
+    pub fn seen() -> Seen {
+        SEEN.with(std::cell::Cell::get)
+    }
+
+    /// Name `host` and `editor` for the hooks and for `describe`.
+    pub fn watch(host: HWND, editor: HWND) {
+        WATCH.with(|w| w.set((host, editor)));
+    }
+
+    /// Whether `hwnd` is the editor: a window under the host other than the host itself.
+    fn is_editor(hwnd: HWND) -> bool {
+        let (host, editor) = WATCH.with(std::cell::Cell::get);
+        if hwnd.is_null() || host.is_null() || hwnd == host {
+            return false;
+        }
+        // SAFETY: plain call; a stale handle just gives no ancestor.
+        hwnd == editor || unsafe { GetAncestor(hwnd, GA_ROOT) } == host
+    }
+
+    fn note_message(hwnd: HWND, message: u32) {
+        let host = WATCH.with(|w| w.get().0);
+        let editor = is_editor(hwnd);
+        let mut s = SEEN.with(std::cell::Cell::get);
+        match message {
+            WM_MOUSEMOVE if editor => s.ed_move += 1,
+            WM_LBUTTONDOWN if editor => s.ed_down += 1,
+            WM_LBUTTONUP if editor => s.ed_up += 1,
+            WM_MOUSELEAVE if editor => s.ed_leave += 1,
+            WM_LBUTTONDOWN if hwnd == host => s.host_down += 1,
+            WM_LBUTTONUP if hwnd == host => s.host_up += 1,
+            _ => return,
+        }
+        SEEN.with(|c| c.set(s));
+    }
+
+    /// `WH_GETMESSAGE`: every message this thread takes off its queue (posted and real input),
+    /// whoever's loop takes it.
+    unsafe extern "system" fn get_message_hook(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+        if code >= 0 && wparam == PM_REMOVE as usize {
+            // SAFETY: for WH_GETMESSAGE, lParam points at the MSG.
+            let msg = unsafe { &*(lparam as *const MSG) };
+            note_message(msg.hwnd, msg.message);
+        }
+        // SAFETY: passes the hook on, as required.
+        unsafe { CallNextHookEx(ptr::null_mut(), code, wparam, lparam) }
+    }
+
+    /// `WH_CALLWNDPROC`: messages sent to this thread's windows (capture changes, cancel mode).
+    unsafe extern "system" fn call_wnd_proc_hook(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+        if code >= 0 {
+            // SAFETY: for WH_CALLWNDPROC, lParam points at the CWPSTRUCT.
+            let cwp = unsafe { &*(lparam as *const CWPSTRUCT) };
+            let mut s = SEEN.with(std::cell::Cell::get);
+            match cwp.message {
+                WM_CAPTURECHANGED if is_editor(cwp.hwnd) => s.ed_capture_lost += 1,
+                WM_CANCELMODE => s.cancel_mode += 1,
+                _ => {}
+            }
+            SEEN.with(|c| c.set(s));
+        }
+        // SAFETY: passes the hook on, as required.
+        unsafe { CallNextHookEx(ptr::null_mut(), code, wparam, lparam) }
+    }
+
+    /// Hook this thread's messages (the host's UI thread, which is also the editor's).
+    pub fn install_hooks(host: HWND) -> Result<(), String> {
+        // SAFETY: thread hooks on this thread with procedures in this module.
+        unsafe {
+            let thread = GetWindowThreadProcessId(host, ptr::null_mut());
+            let get = SetWindowsHookExW(WH_GETMESSAGE, Some(get_message_hook), ptr::null_mut(), thread);
+            if get.is_null() {
+                return Err(failed("SetWindowsHookExW(WH_GETMESSAGE)"));
+            }
+            let call = SetWindowsHookExW(WH_CALLWNDPROC, Some(call_wnd_proc_hook), ptr::null_mut(), thread);
+            if call.is_null() {
+                let e = failed("SetWindowsHookExW(WH_CALLWNDPROC)");
+                UnhookWindowsHookEx(get);
+                return Err(e);
+            }
+            HOOKS.with(|h| h.set((get, call)));
+        }
+        Ok(())
+    }
+
+    pub fn remove_hooks() {
+        let (get, call) = HOOKS.with(|h| h.replace((ptr::null_mut(), ptr::null_mut())));
+        // SAFETY: hooks this thread installed, or null.
+        unsafe {
+            if !get.is_null() {
+                UnhookWindowsHookEx(get);
+            }
+            if !call.is_null() {
+                UnhookWindowsHookEx(call);
+            }
+        }
+    }
+
+    fn class_name(hwnd: HWND) -> String {
+        let mut buf = [0u16; 128];
+        // SAFETY: a buffer of the length given.
+        let n = unsafe { GetClassNameW(hwnd, buf.as_mut_ptr(), 128) };
+        String::from_utf16_lossy(&buf[..usize::try_from(n).unwrap_or(0)])
+    }
+
+    /// `host`, `editor`, `none`, or the class and process of another window.
+    pub fn describe(hwnd: HWND) -> String {
+        if hwnd.is_null() {
+            return "none".into();
+        }
+        let (host, editor) = WATCH.with(std::cell::Cell::get);
+        if hwnd == host {
+            return "host".into();
+        }
+        if hwnd == editor {
+            return "editor".into();
+        }
+        if is_editor(hwnd) {
+            return format!("editor-child[{}]", class_name(hwnd));
+        }
+        let mut pid = 0u32;
+        // SAFETY: a window handle and a u32 to fill.
+        unsafe { GetWindowThreadProcessId(hwnd, &raw mut pid) };
+        let whose = if pid == std::process::id() { "ours" } else { "other" };
+        format!("{whose}[{} pid {pid}]", class_name(hwnd))
+    }
+
+    /// The screen point of client point (`x`, `y`) of `hwnd`.
+    pub fn screen_point(hwnd: HWND, x: i32, y: i32) -> POINT {
+        let mut p = POINT { x, y };
+        // SAFETY: a valid window and point.
+        unsafe { ClientToScreen(hwnd, &raw mut p) };
+        p
+    }
+
+    pub fn window_at(p: POINT) -> HWND {
+        // SAFETY: plain call.
+        unsafe { WindowFromPoint(p) }
+    }
+
+    /// Capture, foreground, focus, the real cursor and what is under the ring's point, in one
+    /// line, read on the main thread.
+    pub fn state_line(editor: HWND, ring_x: i32, ring_y: i32) -> String {
+        let mut cursor = POINT { x: 0, y: 0 };
+        // SAFETY: plain calls on this thread.
+        let (capture, foreground, focus) = unsafe {
+            GetCursorPos(&raw mut cursor);
+            (GetCapture(), GetForegroundWindow(), GetFocus())
+        };
+        let ring = screen_point(editor, ring_x, ring_y);
+        format!(
+            "capture={} foreground={} focus={} cursor=({},{}) under-cursor={} ring=({},{}) under-ring={}",
+            describe(capture),
+            describe(foreground),
+            describe(focus),
+            cursor.x,
+            cursor.y,
+            describe(window_at(cursor)),
+            ring.x,
+            ring.y,
+            describe(window_at(ring)),
+        )
+    }
+
+    fn rect_of(hwnd: HWND) -> RECT {
+        let mut r = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+        // SAFETY: a window and a RECT to fill.
+        unsafe { GetWindowRect(hwnd, &raw mut r) };
+        r
+    }
+
+    fn work_area() -> RECT {
+        let mut wa = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+        // SAFETY: SPI_GETWORKAREA fills a RECT.
+        unsafe { SystemParametersInfoW(SPI_GETWORKAREA, 0, (&raw mut wa).cast(), 0) };
+        wa
+    }
+
+    /// Put the host window at the work area's top-left corner, on top, so its band and the editor
+    /// are on screen and not under the taskbar.
+    pub fn place(host: HWND) {
+        let wa = work_area();
+        // SAFETY: a window of this thread.
+        unsafe {
+            if SetWindowPos(host, HWND_TOP, wa.left, wa.top, 0, 0, SWP_NOSIZE) == 0 {
+                println!("probe: {}", failed("SetWindowPos (place)"));
+            }
+            if SetForegroundWindow(host) == 0 {
+                println!("probe: SetForegroundWindow refused (the window is not in front)");
+            }
+        }
+    }
+
+    /// Screen, work area and the windows' rectangles, for the log.
+    pub fn layout_line(host: HWND, editor: HWND) -> String {
+        // SAFETY: plain calls.
+        let (sw, sh) = unsafe { (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)) };
+        let wa = work_area();
+        let h = rect_of(host);
+        let c = screen_point(host, 0, 0);
+        let (cw, ch) = client_size(host);
+        let e = rect_of(editor);
+        let r = |r: RECT| format!("({},{})-({},{})", r.left, r.top, r.right, r.bottom);
+        format!(
+            "screen {sw}x{sh}, work area {}, host window {}, host client at ({},{}) {cw}x{ch}, editor {}",
+            r(wa),
+            r(h),
+            c.x,
+            c.y,
+            r(e)
+        )
+    }
 
     /// Register the probe's window class, once per process: the OpenGL check's window and the host
     /// window share it, and a second `RegisterClassW` fails with `ERROR_CLASS_ALREADY_EXISTS`.
@@ -1502,35 +1867,50 @@ mod win {
         unsafe { ReleaseCapture() };
     }
 
+    /// The host-band click's outcome.
+    pub enum Click {
+        /// No real input could be sent (`SendInput` refused).
+        NotSent(String),
+        /// Another window is under the band's point (named), so the click was not sent: it
+        /// would have clicked that window instead.
+        Blocked(String),
+        Sent { got: bool, under: String, seen: Seen },
+    }
+
     /// Click the middle of the host's band below the editor with real input (`SendInput`), pump the
-    /// queue for a moment, and say whether the host window got the click. `None` if no input could
-    /// be sent (no interactive desktop).
-    pub fn click_host_band(host: HWND) -> Option<bool> {
+    /// queue for a moment, and say whether the host window got the click. With `anyway`, the click
+    /// is sent even when another window is under the point (as the first CI runs did).
+    pub fn click_host_band(host: HWND, anyway: bool) -> Click {
         let (w, h) = client_size(host);
-        let mut p = POINT { x: w / 2, y: h - super::HOST_BAND / 2 };
-        let before = HOST_CLICKS.with(std::cell::Cell::get);
+        let p = screen_point(host, w / 2, h - super::HOST_BAND / 2);
+        let target = window_at(p);
+        let under = describe(target);
+        if target != host && !anyway {
+            return Click::Blocked(under);
+        }
+        let before_clicks = HOST_CLICKS.with(std::cell::Cell::get);
+        let before = seen();
         let button = |flags| INPUT {
             r#type: INPUT_MOUSE,
             Anonymous: INPUT_0 { mi: MOUSEINPUT { dx: 0, dy: 0, mouseData: 0, dwFlags: flags, time: 0, dwExtraInfo: 0 } },
         };
         let inputs = [button(MOUSEEVENTF_LEFTDOWN), button(MOUSEEVENTF_LEFTUP)];
-        // SAFETY: valid window, point and input array.
+        // SAFETY: a valid point and input array.
         let sent = unsafe {
-            ClientToScreen(host, &raw mut p);
             SetCursorPos(p.x, p.y);
             SendInput(2, inputs.as_ptr(), i32::try_from(std::mem::size_of::<INPUT>()).unwrap_or(0))
         };
         if sent != 2 {
-            println!("probe: SendInput sent {sent} of 2 (GetLastError {})", last_error());
-            return None;
+            return Click::NotSent(format!("SendInput sent {sent} of 2 (GetLastError {})", last_error()));
         }
-        // Let the input arrive: pump this thread's queue for up to 200 ms.
+        // Let the input arrive: pump this thread's queue for up to 200 ms, until the button-up.
         let until = Instant::now() + std::time::Duration::from_millis(200);
-        while Instant::now() < until && HOST_CLICKS.with(std::cell::Cell::get) == before {
+        while Instant::now() < until && seen().since(before).host_up == 0 && seen().since(before).ed_up == 0 {
             pump_once();
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
-        Some(HOST_CLICKS.with(std::cell::Cell::get) != before)
+        let got = HOST_CLICKS.with(std::cell::Cell::get) != before_clicks;
+        Click::Sent { got, under, seen: seen().since(before) }
     }
 
     /// Dispatch the messages waiting now, without blocking (used inside a handler, so the probe is
@@ -1796,7 +2176,16 @@ fn open_editor(probe: &mut Probe, g: &clap_plugin_gui, plugin: *const clap_plugi
         let parented = probe.gui_call("set_parent", || g.set_parent.is_some_and(|f| f(plugin, &raw const window)));
         let shown = probe.gui_call("show", || g.show.is_some_and(|f| f(plugin)));
         probe.editor = win::first_child(host);
-        println!("probe: editor parented={parented} shown={shown} hwnd={:?}", probe.editor);
+        // nih-plug's CLAP `gui.show` always returns false (the editor is shown by `set_parent`).
+        println!("probe: editor parented={parented} show returned {shown} hwnd={:?}", probe.editor);
+        win::watch(host, probe.editor);
+        if let Err(e) = win::install_hooks(host) {
+            println!("probe: no message hooks, the editor's mouse messages are not counted: {e}");
+        }
+        if !probe.options.old_placement {
+            win::place(host);
+        }
+        println!("probe: layout: {}", win::layout_line(host, probe.editor));
         parented
     }
 }
@@ -1993,6 +2382,7 @@ fn run(options: Options) -> Result<bool, String> {
     #[cfg(windows)]
     {
         SHARED.host_hwnd.store(0, Ordering::Release);
+        win::remove_hooks();
         win::destroy(host_hwnd);
     }
     drop(library);
