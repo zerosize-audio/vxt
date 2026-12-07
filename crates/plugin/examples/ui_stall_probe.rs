@@ -276,6 +276,11 @@ struct Shared {
     /// The host window (Windows) the messages are posted to, as an integer.
     #[cfg(windows)]
     host_hwnd: std::sync::atomic::AtomicIsize,
+    /// `PostMessageW` calls to the host window that failed, and the last error code (Windows).
+    #[cfg(windows)]
+    post_failures: AtomicU64,
+    #[cfg(windows)]
+    post_last_error: AtomicU32,
     #[cfg(not(windows))]
     queue: Mutex<Option<std::sync::mpsc::Sender<Msg>>>,
 }
@@ -312,6 +317,10 @@ impl Shared {
             quit_acked: AtomicBool::new(false),
             #[cfg(windows)]
             host_hwnd: std::sync::atomic::AtomicIsize::new(0),
+            #[cfg(windows)]
+            post_failures: AtomicU64::new(0),
+            #[cfg(windows)]
+            post_last_error: AtomicU32::new(0),
             #[cfg(not(windows))]
             queue: Mutex::new(None),
         }
@@ -354,6 +363,9 @@ fn post(msg: Msg) -> bool {
     // the post fails.
     let posted = unsafe { win::PostMessageW(hwnd as win::HWND, win::WM_PROBE, 0, raw as isize) } != 0;
     if !posted {
+        // For example ERROR_NOT_ENOUGH_QUOTA (1816): the queue holds 10,000 messages at most.
+        SHARED.post_last_error.store(win::last_error(), Ordering::Relaxed);
+        SHARED.post_failures.fetch_add(1, Ordering::Relaxed);
         // SAFETY: not posted, so still ours.
         drop(unsafe { Box::from_raw(raw) });
     }
@@ -1183,6 +1195,16 @@ impl Probe {
             || t.host_msg_max > nanos(self.options.stall)
             || t.plugin_msg_max > nanos(self.options.stall);
         println!("probe: ---- summary ----");
+        #[cfg(windows)]
+        {
+            let failures = SHARED.post_failures.load(Ordering::Relaxed);
+            if failures > 0 {
+                println!(
+                    "probe: PostMessageW to the host window failed {failures} times (last GetLastError {})",
+                    SHARED.post_last_error.load(Ordering::Relaxed)
+                );
+            }
+        }
         println!(
             "probe: main thread: longest ping delay {:.0} ms (at t={:.1}s), pings over {} ms: {} of {}; longest editor message {:.1} ms, longest host message {:.1} ms",
             ms(t.ping_late_max),
@@ -1256,7 +1278,7 @@ mod win {
     use std::time::Instant;
 
     pub use windows_sys::Win32::Foundation::HWND;
-    use windows_sys::Win32::Foundation::{LPARAM, LRESULT, POINT, RECT, WPARAM};
+    use windows_sys::Win32::Foundation::{ERROR_CLASS_ALREADY_EXISTS, GetLastError, LPARAM, LRESULT, POINT, RECT, WPARAM};
     use windows_sys::Win32::Graphics::Gdi::{ClientToScreen, GetDC, ReleaseDC};
     use windows_sys::Win32::Graphics::OpenGL::{
         ChoosePixelFormat, PFD_DOUBLEBUFFER, PFD_DRAW_TO_WINDOW, PFD_MAIN_PLANE, PFD_SUPPORT_OPENGL, PFD_TYPE_RGBA,
@@ -1297,6 +1319,52 @@ mod win {
         s.encode_utf16().chain(Some(0)).collect()
     }
 
+    /// The calling thread's last Win32 error code.
+    pub fn last_error() -> u32 {
+        // SAFETY: plain call.
+        unsafe { GetLastError() }
+    }
+
+    /// `what` failed, with the error code Windows gives for it.
+    fn failed(what: &str) -> String {
+        format!("{what} failed (GetLastError {})", last_error())
+    }
+
+    const CLASS: &str = "vxt-ui-stall-probe";
+
+    /// Register the probe's window class, once per process: the OpenGL check's window and the host
+    /// window share it, and a second `RegisterClassW` fails with `ERROR_CLASS_ALREADY_EXISTS`.
+    fn register_class() -> Result<(), String> {
+        static REGISTERED: std::sync::OnceLock<Result<(), String>> = std::sync::OnceLock::new();
+        REGISTERED
+            .get_or_init(|| {
+                let class = wide(CLASS);
+                // SAFETY: a valid class description; the name is copied by `RegisterClassW`.
+                unsafe {
+                    let wc = WNDCLASSW {
+                        style: CS_OWNDC,
+                        lpfnWndProc: Some(wnd_proc),
+                        cbClsExtra: 0,
+                        cbWndExtra: 0,
+                        hInstance: GetModuleHandleW(ptr::null()),
+                        hIcon: ptr::null_mut(),
+                        hCursor: ptr::null_mut(),
+                        hbrBackground: ptr::null_mut(),
+                        lpszMenuName: ptr::null(),
+                        lpszClassName: class.as_ptr(),
+                    };
+                    if RegisterClassW(&raw const wc) == 0 {
+                        let code = last_error();
+                        if code != ERROR_CLASS_ALREADY_EXISTS {
+                            return Err(format!("RegisterClassW failed (GetLastError {code})"));
+                        }
+                    }
+                }
+                Ok(())
+            })
+            .clone()
+    }
+
     unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
         match msg {
             WM_PROBE => {
@@ -1333,28 +1401,16 @@ mod win {
 
     /// Create the host's top-level window, shown, with a client area of `w` x `h`.
     pub fn create_host_window(w: i32, h: i32) -> Result<HWND, String> {
-        let class = wide("vxt-ui-stall-probe");
+        register_class()?;
+        let class = wide(CLASS);
         let title = wide("VXT UI stall probe");
         // SAFETY: plain Win32 calls with valid, NUL-terminated strings.
         unsafe {
             let instance = GetModuleHandleW(ptr::null());
-            let wc = WNDCLASSW {
-                style: CS_OWNDC,
-                lpfnWndProc: Some(wnd_proc),
-                cbClsExtra: 0,
-                cbWndExtra: 0,
-                hInstance: instance,
-                hIcon: ptr::null_mut(),
-                hCursor: ptr::null_mut(),
-                hbrBackground: ptr::null_mut(),
-                lpszMenuName: ptr::null(),
-                lpszClassName: class.as_ptr(),
-            };
-            if RegisterClassW(&raw const wc) == 0 {
-                return Err("RegisterClassW failed".into());
-            }
             let mut rect = RECT { left: 0, top: 0, right: w, bottom: h };
-            AdjustWindowRectEx(&raw mut rect, STYLE, 0, 0);
+            if AdjustWindowRectEx(&raw mut rect, STYLE, 0, 0) == 0 {
+                return Err(failed("AdjustWindowRectEx"));
+            }
             let hwnd = CreateWindowExW(
                 0,
                 class.as_ptr(),
@@ -1370,10 +1426,14 @@ mod win {
                 ptr::null(),
             );
             if hwnd.is_null() {
-                return Err("CreateWindowExW failed".into());
+                return Err(failed("CreateWindowExW"));
             }
             ShowWindow(hwnd, SW_SHOW);
-            SetForegroundWindow(hwnd);
+            // Refused when another process owns the foreground (a service session, for one): the
+            // probe goes on, but real input (`SendInput`) may then go elsewhere.
+            if SetForegroundWindow(hwnd) == 0 {
+                println!("probe: SetForegroundWindow refused (the window is not in front)");
+            }
             Ok(hwnd)
         }
     }
@@ -1383,7 +1443,9 @@ mod win {
         // SAFETY: a window of this thread.
         unsafe {
             AdjustWindowRectEx(&raw mut rect, STYLE, 0, 0);
-            SetWindowPos(hwnd, ptr::null_mut(), 0, 0, rect.right - rect.left, rect.bottom - rect.top, SWP_NOMOVE | SWP_NOZORDER);
+            if SetWindowPos(hwnd, ptr::null_mut(), 0, 0, rect.right - rect.left, rect.bottom - rect.top, SWP_NOMOVE | SWP_NOZORDER) == 0 {
+                println!("probe: {}", failed("SetWindowPos"));
+            }
         }
     }
 
@@ -1409,7 +1471,9 @@ mod win {
 
     pub fn post_mouse(hwnd: HWND, msg: u32, buttons: usize, x: i32, y: i32) {
         // SAFETY: a window of this process.
-        unsafe { PostMessageW(hwnd, msg, buttons, make_lparam(x, y)) };
+        if unsafe { PostMessageW(hwnd, msg, buttons, make_lparam(x, y)) } == 0 {
+            println!("probe: {}", failed("PostMessageW (mouse)"));
+        }
     }
 
     /// Put the real cursor over (`x`, `y`) of `hwnd`, so Windows does not report it leaving the
@@ -1457,6 +1521,7 @@ mod win {
             SendInput(2, inputs.as_ptr(), i32::try_from(std::mem::size_of::<INPUT>()).unwrap_or(0))
         };
         if sent != 2 {
+            println!("probe: SendInput sent {sent} of 2 (GetLastError {})", last_error());
             return None;
         }
         // Let the input arrive: pump this thread's queue for up to 200 ms.
@@ -1497,7 +1562,11 @@ mod win {
             let mut msg: MSG = std::mem::zeroed();
             loop {
                 let r = GetMessageW(&raw mut msg, ptr::null_mut(), 0, 0);
-                if r == 0 || r == -1 {
+                if r == -1 {
+                    println!("probe: {}", failed("GetMessageW"));
+                    break;
+                }
+                if r == 0 {
                     break;
                 }
                 let t0 = Instant::now();
@@ -1517,7 +1586,9 @@ mod win {
 
     pub fn destroy(hwnd: HWND) {
         // SAFETY: a window of this thread.
-        unsafe { DestroyWindow(hwnd) };
+        if unsafe { DestroyWindow(hwnd) } == 0 {
+            println!("probe: {}", failed("DestroyWindow"));
+        }
     }
 
     /// Whether an OpenGL 3.2 core context (what baseview asks for) can be made here, and the
@@ -1532,6 +1603,11 @@ mod win {
         // SAFETY: a fresh window of this thread; every object made here is released before return.
         let result = unsafe {
             let hdc = GetDC(hwnd);
+            if hdc.is_null() {
+                let e = failed("GetDC");
+                destroy(hwnd);
+                return Err(e);
+            }
             let pfd = PIXELFORMATDESCRIPTOR {
                 nSize: u16::try_from(std::mem::size_of::<PIXELFORMATDESCRIPTOR>()).unwrap_or(0),
                 nVersion: 1,
@@ -1545,14 +1621,19 @@ mod win {
                 ..std::mem::zeroed()
             };
             let format = ChoosePixelFormat(hdc, &raw const pfd);
-            let result = if format == 0 || SetPixelFormat(hdc, format, &raw const pfd) == 0 {
-                Err("no OpenGL pixel format".to_owned())
+            let result = if format == 0 {
+                Err(failed("ChoosePixelFormat"))
+            } else if SetPixelFormat(hdc, format, &raw const pfd) == 0 {
+                Err(failed("SetPixelFormat"))
             } else {
                 let legacy = wglCreateContext(hdc);
                 if legacy.is_null() {
-                    Err("wglCreateContext failed".to_owned())
+                    Err(failed("wglCreateContext"))
+                } else if wglMakeCurrent(hdc, legacy) == 0 {
+                    let e = failed("wglMakeCurrent");
+                    wglDeleteContext(legacy);
+                    Err(e)
                 } else {
-                    wglMakeCurrent(hdc, legacy);
                     let text = |name: u32| {
                         let s = glGetString(name);
                         if s.is_null() { String::from("?") } else { std::ffi::CStr::from_ptr(s.cast()).to_string_lossy().into_owned() }
@@ -1567,7 +1648,7 @@ mod win {
                             let attribs = [0x2091, 3, 0x2092, 2, 0x9126, 1, 0];
                             let core = f(hdc, ptr::null_mut(), attribs.as_ptr());
                             if core.is_null() {
-                                Err(format!("no OpenGL 3.2 core context (renderer {renderer})"))
+                                Err(format!("no OpenGL 3.2 core context (renderer {renderer}, GetLastError {})", last_error()))
                             } else {
                                 wglDeleteContext(core);
                                 Ok(renderer)
