@@ -91,6 +91,8 @@ jobs:
 
       - name: Unload smoke, 0.1.8 and fixed
         run: |
+          # A crash of the 0.1.8 build is the expected result there, so errors do not stop the loop.
+          set +e
           set -uo pipefail
           EXE=""; if [ "$RUNNER_OS" = Windows ]; then EXE=".exe"; fi
           out="$RUNNER_TEMP/out/unload-${{ runner.os }}.txt"
