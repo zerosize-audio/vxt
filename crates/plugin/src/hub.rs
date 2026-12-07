@@ -14,7 +14,8 @@
 //! Lifetime: the engine belongs to one plugin instance. It is stopped when the instance is dropped,
 //! and when the host deactivates the instance and does not activate it again within
 //! [`PARK_GRACE`] (see [`Hub::park`]). A parked engine is not logged. Its newest state is kept, so
-//! the next start restores it.
+//! the next start restores it. Every helper thread the instance starts is joined before its drop
+//! returns (see `helpers` and [`Hub::stop`]), because the host may unload the library right after.
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
@@ -28,6 +29,7 @@ use vxt_engine::{
 };
 
 use crate::config;
+use crate::helpers::Helpers;
 use crate::state::SavedState;
 
 /// How long a deactivated plugin keeps its engine before the engine is stopped. A host that
@@ -109,6 +111,9 @@ pub struct Hub {
     mute_begin_ns: AtomicU64,
     /// Set by the audio thread while the output is fully muted.
     mute_acknowledged: AtomicBool,
+    /// Every helper thread this instance starts (refresher, park, flush, perf log, engine stops),
+    /// joined by [`Hub::stop`]. See `helpers`.
+    pub(crate) helpers: Helpers,
 }
 
 impl Default for Hub {
@@ -140,6 +145,7 @@ impl Hub {
             mute_deadline_ns: AtomicU64::new(0),
             mute_begin_ns: AtomicU64::new(0),
             mute_acknowledged: AtomicBool::new(false),
+            helpers: Helpers::default(),
         }
     }
 
@@ -202,6 +208,10 @@ impl Hub {
     /// helper thread, because joining its worker can take a while. The audio thread switches to the
     /// new port at its next block, without losing MIDI on the way.
     fn set_package_and_card(&self, package: &Path, card: CardMode, discard_pending_restore: bool) {
+        // The plugin is being dropped: no engine is started any more.
+        if self.saved.is_stopping() {
+            return;
+        }
         self.unpark();
         let old = {
             let mut slot = self.lock_slot();
@@ -215,7 +225,7 @@ impl Hub {
         let retired = self.lock_handoff().retired.take();
         drop(retired);
         if let Some(old) = old {
-            stop_in_background(old);
+            self.stop_in_background(old);
         }
 
         let pending = self.saved.take_pending();
@@ -228,7 +238,7 @@ impl Hub {
                 let mut slot = self.lock_slot();
                 if self.saved.is_stopping() {
                     drop(slot);
-                    stop_in_background(handle);
+                    self.stop_in_background(handle);
                     return;
                 }
                 let displaced = slot.engine.replace(handle);
@@ -238,7 +248,7 @@ impl Hub {
                 }
                 drop(slot);
                 if let Some(displaced) = displaced {
-                    stop_in_background(displaced);
+                    self.stop_in_background(displaced);
                 }
             }
             Err(e) => {
@@ -261,15 +271,16 @@ impl Hub {
         self.parked.store(true, Ordering::Release);
         let generation = self.park_generation.fetch_add(1, Ordering::AcqRel) + 1;
         let weak = Arc::downgrade(self);
-        let spawned = std::thread::Builder::new().name("vxt-park".into()).spawn(move || {
-            std::thread::sleep(grace);
-            if let Some(hub) = weak.upgrade() {
+        let signal = self.helpers.signal();
+        // Refused once the hub has stopped: then there is no engine left to release.
+        let _ = self.helpers.spawn("vxt-park", move || {
+            // A stop wakes the wait at once: the plugin is being destroyed, nothing is released.
+            if signal.sleep(grace)
+                && let Some(hub) = weak.upgrade()
+            {
                 hub.release_if_parked(generation);
             }
         });
-        if let Err(e) = spawned {
-            log::warn!("VXT Emulator: the idle engine is not released: {e}");
-        }
     }
 
     /// Stop the engine if the park `generation` is still the current one. Runs on the park thread.
@@ -334,13 +345,25 @@ impl Hub {
         matches!(engine.status(), Status::Ready { .. }).then(|| engine.restore_report())
     }
 
-    /// Stop the engine now (used when the plugin is dropped), and free the cached snapshot payload.
+    /// Stop the engine now (used when the plugin is dropped), join every helper thread, and free
+    /// the cached snapshot payload. When this returns no thread of this instance is running, and
+    /// none starts later: the host may unload the library right after.
+    ///
+    /// Sleeping helpers (the refresher, a pending park, the perf logger) are woken at once. The
+    /// engine is stopped before the helpers are joined, so a refresh waiting on the engine fails at
+    /// once instead of waiting out its timeout; a delta already being computed, a flush or an
+    /// engine stop in progress is waited for.
     pub fn stop(&self) {
         self.saved.stop();
+        self.helpers.raise();
         let old = self.lock_slot().engine.take();
         let handoff = std::mem::take(&mut *self.lock_handoff());
         drop(handoff);
         drop(old);
+        self.helpers.close_and_join();
+        // An engine a racing thread started before it saw the stop (see `set_package_and_card`).
+        let late = self.lock_slot().engine.take();
+        drop(late);
         vxt_engine::release_snapshot_base();
     }
 
@@ -596,6 +619,14 @@ impl Hub {
         }
     }
 
+    /// Stop an engine on a helper thread: joining its worker can take a while. Once the hub has
+    /// stopped no helper starts, and the engine is stopped here, on the caller's thread.
+    fn stop_in_background(&self, engine: EngineHandle) {
+        if let Err(refused) = self.helpers.spawn("vxt-stop", move || drop(engine)) {
+            drop(refused.0);
+        }
+    }
+
     fn lock_slot(&self) -> MutexGuard<'_, Slot> {
         self.slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
     }
@@ -605,13 +636,8 @@ impl Hub {
     }
 }
 
-/// Stop an engine on a helper thread: joining its worker can take a while.
-fn stop_in_background(engine: EngineHandle) {
-    let _stopper = std::thread::Builder::new().name("vxt-stop".into()).spawn(move || drop(engine));
-}
-
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     #![allow(clippy::cast_possible_truncation, reason = "test indices are small")]
 
     use std::sync::atomic::AtomicBool;
@@ -620,7 +646,7 @@ mod tests {
 
     /// A package that does not exist: the engine starts, and its worker reports that it cannot
     /// load, so no emulator boots. Enough to exercise the engine's lifetime.
-    const MISSING: &str = "/nonexistent/vxt-lifetime-test.package";
+    pub(crate) const MISSING: &str = "/nonexistent/vxt-lifetime-test.package";
 
     fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
         let deadline = Instant::now() + Duration::from_secs(5);
@@ -642,6 +668,97 @@ mod tests {
         hub.stop();
         drop(hub);
         assert!(weak.upgrade().is_none(), "the hub is still alive after its plugin was dropped");
+    }
+
+    /// How long a stop may take with helper threads pending: far below [`PARK_GRACE`] and the
+    /// refresher's and perf logger's ticks, so none of them is waited out.
+    pub(crate) const STOP_BOUND: Duration = Duration::from_secs(1);
+
+    /// Stop `hub` and check that every helper thread it started has finished, and that the stop
+    /// did not wait for a tick or the park grace. Returns how long the stop took.
+    fn stop_and_check(hub: &Hub, what: &str) -> Duration {
+        let live = hub.helpers.live();
+        let started = Instant::now();
+        hub.stop();
+        let took = started.elapsed();
+        eprintln!("{what}: stop took {took:?}");
+        assert_eq!(live.load(Ordering::SeqCst), 0, "{what}: a helper thread outlived the stop");
+        assert!(took < STOP_BOUND, "{what}: the stop took {took:?}");
+        took
+    }
+
+    /// A deactivated plugin is destroyed within the grace period (hosts do that right after
+    /// deactivating): the pending park is woken and joined, not left to wake up later.
+    #[test]
+    fn stop_joins_a_pending_park_at_once() {
+        let hub = Arc::new(Hub::new());
+        hub.set_package(Path::new(MISSING));
+        hub.park();
+        assert_eq!(hub.helpers.live().load(Ordering::SeqCst), 1, "the park thread is pending");
+        stop_and_check(&hub, "pending park");
+        assert!(!hub.has_engine());
+    }
+
+    /// The refresher sleeps between ticks; a stop wakes it and joins it.
+    #[test]
+    fn stop_joins_the_refresher_at_once() {
+        let hub = Arc::new(Hub::new());
+        hub.start_refresher();
+        std::thread::sleep(Duration::from_millis(20));
+        assert_eq!(hub.helpers.live().load(Ordering::SeqCst), 1, "the refresher runs");
+        stop_and_check(&hub, "refresher");
+    }
+
+    /// A flush that is in the middle of a refresh is waited for: here it waits for the refresh
+    /// turn, which another thread holds for 200 ms, as a refresh in progress would.
+    #[test]
+    fn stop_waits_for_a_flush_in_progress() {
+        let hub = Arc::new(Hub::new());
+        hub.set_package(Path::new(MISSING));
+        let (held_tx, held_rx) = std::sync::mpsc::channel();
+        let holder = {
+            let hub = Arc::clone(&hub);
+            std::thread::Builder::new().name("vxt-test-turn".into()).spawn(move || {
+                let _turn = hub.saved.hold_turn();
+                held_tx.send(()).expect("signal");
+                std::thread::sleep(Duration::from_millis(200));
+            }).expect("spawn the turn holder")
+        };
+        held_rx.recv().expect("the refresh turn is held");
+        hub.saved.note_change();
+        hub.save_soon();
+        assert_eq!(hub.helpers.live().load(Ordering::SeqCst), 1, "the flush is in flight");
+        // Long enough for the flush to reach the refresh and wait for its turn.
+        std::thread::sleep(Duration::from_millis(50));
+        let took = stop_and_check(&hub, "flush in progress");
+        assert!(took >= Duration::from_millis(100), "the stop did not wait for the flush ({took:?})");
+        holder.join().expect("turn holder");
+    }
+
+    /// An engine replaced by another is stopped on a helper thread, which the stop joins.
+    #[test]
+    fn stop_joins_a_background_engine_stop() {
+        let hub = Arc::new(Hub::new());
+        hub.set_package(Path::new(MISSING));
+        hub.set_package(Path::new(MISSING));
+        hub.set_card(CardMode::Vc1);
+        stop_and_check(&hub, "background engine stop");
+    }
+
+    /// Once stopped, the hub starts no helper: a park, a flush or a refresher asked for afterwards
+    /// (an editor closed late, a late deactivate) is refused, and an engine started by a racing
+    /// thread is stopped on that thread.
+    #[test]
+    fn a_stopped_hub_starts_no_helper() {
+        let hub = Arc::new(Hub::new());
+        hub.stop();
+        hub.park();
+        hub.saved.note_change();
+        hub.save_soon();
+        hub.start_refresher();
+        hub.set_package(Path::new(MISSING));
+        assert_eq!(hub.helpers.live().load(Ordering::SeqCst), 0, "a helper started after the stop");
+        assert!(!hub.has_engine(), "an engine was kept after the stop");
     }
 
     /// The host deactivates the plugin and never activates it again: the engine is stopped once

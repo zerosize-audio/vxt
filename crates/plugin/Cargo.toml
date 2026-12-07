@@ -1,6 +1,6 @@
 [package]
 name = "vxt-plugin"
-version = "0.1.7"
+version = "0.1.8"
 description = "VXT Emulator: CLAP, VST3 and (macOS) AU instrument that runs the user's own V-Synth XT OS package through vxt-engine"
 edition = "2024"
 rust-version = "1.97"
@@ -44,7 +44,9 @@ audioadapter-buffers = "5.2"
 # The version epaint already uses; rasterises the chassis labels (src/skin/chassis.rs).
 ab_glyph = "0.2.32"
 # The daily check for a newer release on GitHub (src/update.rs). Default features: rustls, no OpenSSL.
-ureq = "3"
+# Held to 3.5: the check resolves host names through ureq's `unversioned` resolver API (so that no
+# lookup thread outlives the plugin), which may change in a minor release.
+ureq = "~3.5.2"
 # Reads the release JSON from GitHub and writes the update record (src/update.rs).
 serde_json = "1"
 
@@ -66,6 +68,14 @@ windows-sys = { version = "0.61", optional = true, features = ["Win32_Foundation
 assert_no_alloc = "1.1"
 # Writes the PNG previews of the unit tests and the ignored visual-check tests.
 png = "0.17"
+# The unload smoke host (examples/unload_smoke.rs): loads the built CLAP binary and unloads it. The
+# CLAP types at the revision nih-plug uses.
+libloading = "0.8"
+clap-sys = { git = "https://github.com/micahrj/clap-sys.git", rev = "25d7f53fdb6363ad63fbd80049cb7a42a97ac156" }
+
+[target.'cfg(unix)'.dev-dependencies]
+# The unload smoke host asks the loader whether the library is still mapped after the unload.
+libc = "0.2"
 
 [lints.rust]
 unsafe_code = "allow"

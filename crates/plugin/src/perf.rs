@@ -15,10 +15,12 @@
 use std::fmt::Write as _;
 use std::fs::OpenOptions;
 use std::io::Write;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use crate::helpers::Helpers;
 use crate::threads::{ThreadSampler, process_cpu};
 
 /// How often a line is written.
@@ -169,26 +171,31 @@ impl Perf {
         )
     }
 
-    /// Start the logger thread once. It holds the counters weakly and ends with the plugin.
-    #[allow(clippy::cast_precision_loss, reason = "CPU shares for a log line")]
-    pub fn start_logger(self: &Arc<Self>) {
+    /// Start the logger thread once, on `helpers`, which join it when the plugin is dropped.
+    pub fn start_logger(self: &Arc<Self>, helpers: &Helpers) {
         if std::env::var_os("VXT_PERF_LOG").is_some_and(|v| v == "0") {
-            return;
-        }
-        if self.logger_started.swap(true, Ordering::Relaxed) {
             return;
         }
         let Some(dir) = crate::config::app_support_dir() else {
             return;
         };
-        let path = dir.join("perf.log");
+        self.start_logger_to(dir.join("perf.log"), helpers);
+    }
+
+    /// [`Perf::start_logger`], writing to `path`.
+    #[allow(clippy::cast_precision_loss, reason = "CPU shares for a log line")]
+    pub(crate) fn start_logger_to(self: &Arc<Self>, path: PathBuf, helpers: &Helpers) {
+        if self.logger_started.swap(true, Ordering::Relaxed) {
+            return;
+        }
         let weak: Weak<Self> = Arc::downgrade(self);
-        let spawned = std::thread::Builder::new().name("vxt-perf".into()).spawn(move || {
+        let signal = helpers.signal();
+        let _ = helpers.spawn("vxt-perf", move || {
             let mut threads = ThreadSampler::default();
             let mut last_tick = Instant::now();
             let mut last_cpu = process_cpu();
-            loop {
-                std::thread::sleep(INTERVAL);
+            // The plugin's drop wakes the wait at once and joins this thread (see `helpers`).
+            while signal.sleep(INTERVAL) {
                 let Some(perf) = weak.upgrade() else { break };
                 let now = Instant::now();
                 let elapsed = now.duration_since(last_tick);
@@ -231,9 +238,6 @@ impl Perf {
                 }
             }
         });
-        if let Err(e) = spawned {
-            log::warn!("VXT Emulator: the perf logger did not start: {e}");
-        }
     }
 }
 
@@ -243,6 +247,25 @@ mod tests {
 
     fn sample(start_ns: u64, budget_ns: u64) -> Sample {
         Sample { start_ns, block: 128, budget_ns, total_ns: 1000, exchange_ns: 0, midi_ns: 0, render_ns: 0, events: 0 }
+    }
+
+    /// The logger sleeps two seconds between lines; dropping the plugin wakes it and joins it at
+    /// once, so it never wakes up in an unloaded library.
+    #[test]
+    fn the_logger_is_joined_at_once_when_its_helpers_close() {
+        let helpers = Helpers::default();
+        let perf = Arc::new(Perf::default());
+        let path = std::env::temp_dir().join(format!("vxt-perf-join-test-{}.log", std::process::id()));
+        perf.start_logger_to(path.clone(), &helpers);
+        let live = helpers.live();
+        assert_eq!(live.load(Ordering::SeqCst), 1, "the logger runs");
+        let started = Instant::now();
+        helpers.close_and_join();
+        let took = started.elapsed();
+        eprintln!("perf logger: close took {took:?}");
+        assert_eq!(live.load(Ordering::SeqCst), 0, "the logger outlived its helpers");
+        assert!(took < crate::hub::tests::STOP_BOUND, "the close took {took:?}");
+        let _ = std::fs::remove_file(path);
     }
 
     /// The first call is not a gap, gaps are start to start, and a pause over a second is ignored.

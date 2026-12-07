@@ -19,7 +19,7 @@ use winapi::um::winuser::{
     XBUTTON1, XBUTTON2,
 };
 
-use std::cell::{Cell, Ref, RefCell, RefMut};
+use std::cell::{Cell, Ref, RefCell};
 use std::collections::VecDeque;
 use std::ffi::{c_void, OsStr};
 use std::os::windows::ffi::OsStrExt;
@@ -34,8 +34,8 @@ use raw_window_handle::{
 const BV_WINDOW_MUST_CLOSE: UINT = WM_USER + 1;
 
 use crate::{
-    Event, MouseButton, MouseCursor, MouseEvent, PhyPoint, PhySize, ScrollDelta, Size, WindowEvent,
-    WindowHandler, WindowInfo, WindowOpenOptions, WindowScalePolicy,
+    Event, EventStatus, MouseButton, MouseCursor, MouseEvent, PhyPoint, PhySize, ScrollDelta, Size,
+    WindowEvent, WindowHandler, WindowInfo, WindowOpenOptions, WindowScalePolicy,
 };
 
 use super::cursor::cursor_to_lpcwstr;
@@ -150,7 +150,12 @@ unsafe extern "system" fn wnd_proc(
             RevokeDragDrop(hwnd);
             unregister_wnd_class((*window_state_ptr).window_class);
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
-            drop(Rc::from_raw(window_state_ptr));
+            // vxt-plugin (issue #2): if the window is destroyed from inside a handler call (a modal
+            // loop in `on_frame` dispatched the close), that call still uses this state, so it is
+            // leaked rather than freed under it.
+            if (*window_state_ptr).handler.try_borrow_mut().is_ok() {
+                drop(Rc::from_raw(window_state_ptr));
+            }
         }
 
         // The actual custom window proc has been moved to another function so we can always handle
@@ -170,10 +175,9 @@ unsafe fn wnd_proc_inner(
 ) -> Option<LRESULT> {
     match msg {
         WM_MOUSEMOVE => {
-            let mut window = crate::Window::new(window_state.create_window());
-
-            let mut mouse_was_outside_window = window_state.mouse_was_outside_window.borrow_mut();
-            if *mouse_was_outside_window {
+            // vxt-plugin: not borrowed across the handler call, so a re-entrant WM_MOUSEMOVE
+            // cannot find it borrowed.
+            if window_state.mouse_was_outside_window.replace(false) {
                 // this makes Windows track whether the mouse leaves the window.
                 // When the mouse leaves it results in a `WM_MOUSELEAVE` event.
                 let mut track_mouse = TRACKMOUSEEVENT {
@@ -185,15 +189,8 @@ unsafe fn wnd_proc_inner(
                 // Couldn't find a good way to track whether the mouse enters,
                 // but if `WM_MOUSEMOVE` happens, the mouse must have entered.
                 TrackMouseEvent(&mut track_mouse);
-                *mouse_was_outside_window = false;
 
-                let enter_event = Event::Mouse(MouseEvent::CursorEntered);
-                window_state
-                    .handler
-                    .borrow_mut()
-                    .as_mut()
-                    .unwrap()
-                    .on_event(&mut window, enter_event);
+                window_state.trigger_event(Event::Mouse(MouseEvent::CursorEntered));
             }
 
             let x = (lparam & 0xFFFF) as i16 as i32;
@@ -208,21 +205,17 @@ unsafe fn wnd_proc_inner(
                     .borrow()
                     .get_modifiers_from_mouse_wparam(wparam),
             });
-            window_state.handler.borrow_mut().as_mut().unwrap().on_event(&mut window, move_event);
+            window_state.trigger_event(move_event);
             Some(0)
         }
 
         WM_MOUSELEAVE => {
-            let mut window = crate::Window::new(window_state.create_window());
-            let event = Event::Mouse(MouseEvent::CursorLeft);
-            window_state.handler.borrow_mut().as_mut().unwrap().on_event(&mut window, event);
+            window_state.trigger_event(Event::Mouse(MouseEvent::CursorLeft));
 
             *window_state.mouse_was_outside_window.borrow_mut() = true;
             Some(0)
         }
         WM_MOUSEWHEEL | WM_MOUSEHWHEEL => {
-            let mut window = crate::Window::new(window_state.create_window());
-
             let value = (wparam >> 16) as i16;
             let value = value as i32;
             let value = value as f32 / WHEEL_DELTA as f32;
@@ -239,14 +232,12 @@ unsafe fn wnd_proc_inner(
                     .get_modifiers_from_mouse_wparam(wparam),
             });
 
-            window_state.handler.borrow_mut().as_mut().unwrap().on_event(&mut window, event);
+            window_state.trigger_event(event);
 
             Some(0)
         }
         WM_LBUTTONDOWN | WM_LBUTTONUP | WM_MBUTTONDOWN | WM_MBUTTONUP | WM_RBUTTONDOWN
         | WM_RBUTTONUP | WM_XBUTTONDOWN | WM_XBUTTONUP => {
-            let mut window = crate::Window::new(window_state.create_window());
-
             let mut mouse_button_counter = window_state.mouse_button_counter.get();
 
             let button = match msg {
@@ -297,37 +288,21 @@ unsafe fn wnd_proc_inner(
 
                 window_state.mouse_button_counter.set(mouse_button_counter);
 
-                window_state
-                    .handler
-                    .borrow_mut()
-                    .as_mut()
-                    .unwrap()
-                    .on_event(&mut window, Event::Mouse(event));
+                window_state.trigger_event(Event::Mouse(event));
             }
 
             None
         }
         WM_TIMER => {
-            let mut window = crate::Window::new(window_state.create_window());
-
             if wparam == WIN_FRAME_TIMER {
-                window_state.handler.borrow_mut().as_mut().unwrap().on_frame(&mut window);
+                window_state.trigger_frame();
             }
 
             Some(0)
         }
         WM_CLOSE => {
             // Make sure to release the borrow before the DefWindowProc call
-            {
-                let mut window = crate::Window::new(window_state.create_window());
-
-                window_state
-                    .handler
-                    .borrow_mut()
-                    .as_mut()
-                    .unwrap()
-                    .on_event(&mut window, Event::Window(WindowEvent::WillClose));
-            }
+            window_state.trigger_event(Event::Window(WindowEvent::WillClose));
 
             // DestroyWindow(hwnd);
             // Some(0)
@@ -335,18 +310,16 @@ unsafe fn wnd_proc_inner(
         }
         WM_CHAR | WM_SYSCHAR | WM_KEYDOWN | WM_SYSKEYDOWN | WM_KEYUP | WM_SYSKEYUP
         | WM_INPUTLANGCHANGE => {
-            let mut window = crate::Window::new(window_state.create_window());
-
-            let opt_event =
-                window_state.keyboard_state.borrow_mut().process_message(hwnd, msg, wparam, lparam);
+            // vxt-plugin (issue #2): `process_message` calls `PeekMessageW`, which can run this
+            // window procedure again for a sent message; that nested call skips the keyboard state
+            // instead of panicking on a second borrow.
+            let opt_event = match window_state.keyboard_state.try_borrow_mut() {
+                Ok(mut keyboard_state) => keyboard_state.process_message(hwnd, msg, wparam, lparam),
+                Err(_) => None,
+            };
 
             if let Some(event) = opt_event {
-                window_state
-                    .handler
-                    .borrow_mut()
-                    .as_mut()
-                    .unwrap()
-                    .on_event(&mut window, Event::Keyboard(event));
+                window_state.trigger_event(Event::Keyboard(event));
             }
 
             if msg != WM_SYSKEYDOWN {
@@ -356,8 +329,6 @@ unsafe fn wnd_proc_inner(
             }
         }
         WM_SIZE => {
-            let mut window = crate::Window::new(window_state.create_window());
-
             let width = (lparam & 0xFFFF) as u16 as u32;
             let height = ((lparam >> 16) & 0xFFFF) as u16 as u32;
 
@@ -376,12 +347,7 @@ unsafe fn wnd_proc_inner(
                 new_window_info
             };
 
-            window_state
-                .handler
-                .borrow_mut()
-                .as_mut()
-                .unwrap()
-                .on_event(&mut window, Event::Window(WindowEvent::Resized(new_window_info)));
+            window_state.trigger_event(Event::Window(WindowEvent::Resized(new_window_info)));
 
             None
         }
@@ -514,6 +480,10 @@ pub(super) struct WindowState {
     /// window state at the same time.
     pub deferred_tasks: RefCell<VecDeque<WindowTask>>,
 
+    /// Events that arrived while `handler` was borrowed, delivered when that borrow ends.
+    /// Patched in by vxt-plugin (see crates/plugin/README.md, issue #2).
+    deferred_events: RefCell<VecDeque<Event>>,
+
     #[cfg(feature = "opengl")]
     pub gl_context: Option<GlContext>,
 }
@@ -531,8 +501,41 @@ impl WindowState {
         self.keyboard_state.borrow()
     }
 
-    pub(super) fn handler_mut(&self) -> RefMut<Option<Box<dyn WindowHandler>>> {
-        self.handler.borrow_mut()
+    /// Deliver `event` to the handler and return its status. If the handler is already borrowed
+    /// (a message that re-enters `wnd_proc` from inside `on_frame` or another event, for example
+    /// from a modal loop), the event is queued, delivered when that borrow ends, and
+    /// `EventStatus::Ignored` is returned. Patched in by vxt-plugin (see crates/plugin/README.md,
+    /// issue #2): every call site used `borrow_mut`, and a panic in `wnd_proc` aborts the host.
+    pub(super) fn trigger_event(&self, event: Event) -> EventStatus {
+        crate::deferred::dispatch(&self.handler, &self.deferred_events, event, |handler, event| {
+            self.deliver(handler, event)
+        })
+        .unwrap_or(EventStatus::Ignored)
+    }
+
+    /// Run `on_frame`, then the events queued meanwhile. Skips the frame if the handler is already
+    /// borrowed (a modal loop inside a handler call can dispatch `WM_TIMER`). vxt-plugin, issue #2.
+    fn trigger_frame(&self) {
+        crate::deferred::with_handler(
+            &self.handler,
+            &self.deferred_events,
+            |handler| {
+                if let Some(handler) = handler {
+                    handler.on_frame(&mut crate::Window::new(self.create_window()));
+                }
+            },
+            |handler, event| {
+                self.deliver(handler, event);
+            },
+        );
+    }
+
+    /// The handler is `None` only while it is being built, before `wnd_proc` can see this state.
+    fn deliver(&self, handler: &mut Option<Box<dyn WindowHandler>>, event: Event) -> EventStatus {
+        match handler {
+            Some(handler) => handler.on_event(&mut crate::Window::new(self.create_window()), event),
+            None => EventStatus::Ignored,
+        }
     }
 
     /// Handle a deferred task as described in [`Self::deferred_tasks`].
@@ -715,6 +718,7 @@ impl Window<'_> {
                 dw_style: flags,
 
                 deferred_tasks: RefCell::new(VecDeque::with_capacity(4)),
+                deferred_events: RefCell::new(VecDeque::new()),
 
                 #[cfg(feature = "opengl")]
                 gl_context,

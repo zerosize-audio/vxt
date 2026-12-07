@@ -553,6 +553,15 @@ impl Learner {
     }
 }
 
+impl Drop for Learner {
+    /// A worker that unwinds past `finish` still waits for a save in progress.
+    fn drop(&mut self) {
+        if let Some(handle) = self.writer.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
 /// Keep the ring filled until stopped. Produces whole chunks until the ring reaches the target
 /// fill, then sleeps briefly; the audio side drains it at the sample rate.
 #[allow(clippy::too_many_arguments, reason = "internal worker loop state")]

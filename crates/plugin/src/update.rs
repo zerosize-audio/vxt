@@ -13,6 +13,7 @@ use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::thread::JoinHandle;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::config;
@@ -25,6 +26,8 @@ const CHECK_EVERY: Duration = Duration::from_hours(24);
 const FILE: &str = "update.txt";
 /// How long a check may take before it counts as failed.
 const TIMEOUT: Duration = Duration::from_secs(10);
+/// How long connecting to GitHub may take, within [`TIMEOUT`].
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// A published release of the plugin.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -264,25 +267,70 @@ fn settle(record: &Record) {
     }
 }
 
+/// Check threads that have not finished their last instruction yet (tests only).
+#[cfg(test)]
+static LIVE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// The last check started: its thread, and its agent, through which [`shutdown`] cuts the
+/// transfer short. Kept until the next check or the shutdown joins the thread.
+static CHECK: Mutex<Option<(JoinHandle<()>, ureq::Agent)>> = Mutex::new(None);
+
+/// Stop the check when the last plugin instance is dropped, before the host may unload the
+/// library: a check in flight has its connection shut down and is joined, so its thread never runs
+/// on in unloaded code. Returns at once when no check runs. A later instance in the same process
+/// checks again when its editor opens.
+pub(crate) fn shutdown() {
+    // Joined under the lock, so a second caller returns only once the check is gone too. The check
+    // thread never takes this lock.
+    let mut check = lock(&CHECK);
+    if let Some((thread, agent)) = check.take() {
+        agent.shutdown();
+        let _ = thread.join();
+    }
+    STARTED.store(false, Ordering::SeqCst);
+}
+
 /// Start the check thread, unless one is already running.
 fn begin_check() {
+    begin_check_at(LATEST_URL.to_owned());
+}
+
+fn begin_check_at(url: String) {
     if IN_FLIGHT.swap(true, Ordering::SeqCst) {
         return;
     }
     set_status(Status::Checking);
-    let spawned = std::thread::Builder::new().name("vxt-update".into()).spawn(check);
-    if let Err(e) = spawned {
-        log::warn!("VXT Emulator: could not start the update check: {e}");
-        set_status(Status::Failed);
-        IN_FLIGHT.store(false, Ordering::SeqCst);
+    let agent = agent();
+    let mut slot = lock(&CHECK);
+    // The previous check has finished (it cleared `IN_FLIGHT` as its last step): join it.
+    if let Some((previous, _)) = slot.take() {
+        let _ = previous.join();
+    }
+    #[cfg(test)]
+    LIVE.fetch_add(1, Ordering::SeqCst);
+    let for_thread = agent.clone();
+    let spawned = std::thread::Builder::new().name("vxt-update".into()).spawn(move || {
+        check(&for_thread, &url);
+        #[cfg(test)]
+        LIVE.fetch_sub(1, Ordering::SeqCst);
+    });
+    match spawned {
+        Ok(thread) => *slot = Some((thread, agent)),
+        Err(e) => {
+            #[cfg(test)]
+            LIVE.fetch_sub(1, Ordering::SeqCst);
+            log::warn!("VXT Emulator: could not start the update check: {e}");
+            set_status(Status::Failed);
+            IN_FLIGHT.store(false, Ordering::SeqCst);
+        }
     }
 }
 
 /// The check thread's work: fetch, then record the answer (a failed fetch leaves `checked` alone,
 /// so the next session tries again) and set the status. The record is read again after the fetch,
 /// so a change made meanwhile (the setting turned off) is kept.
-fn check() {
-    let answer = fetch();
+fn check(agent: &ureq::Agent, url: &str) {
+    let answer = fetch(agent, url);
     let record = {
         let _guard = lock(&FILE_LOCK);
         let mut record = read_record();
@@ -306,8 +354,8 @@ fn check() {
 
 /// The latest release from GitHub, or None when it cannot be reached or its answer is not a
 /// usable release. Errors are logged, never raised.
-fn fetch() -> Option<Release> {
-    match fetch_json() {
+fn fetch(agent: &ureq::Agent, url: &str) -> Option<Release> {
+    match fetch_json(agent, url) {
         Ok(json) => {
             let release = parse_release(&json);
             if release.is_none() {
@@ -322,14 +370,41 @@ fn fetch() -> Option<Release> {
     }
 }
 
-fn fetch_json() -> Result<String, ureq::Error> {
+fn fetch_json(agent: &ureq::Agent, url: &str) -> Result<String, ureq::Error> {
+    let mut response = agent.get(url).call()?;
+    response.body_mut().read_to_string()
+}
+
+/// The agent for one check: the whole check within [`TIMEOUT`], the connection within
+/// [`CONNECT_TIMEOUT`] (a connect in progress is the one step [`shutdown`] cannot cut short), and
+/// host names resolved on the check thread itself (see [`ResolveHere`]).
+fn agent() -> ureq::Agent {
     let config = ureq::Agent::config_builder()
         .timeout_global(Some(TIMEOUT))
+        .timeout_connect(Some(CONNECT_TIMEOUT))
         .user_agent(format!("VXT-Emulator/{}", env!("CARGO_PKG_VERSION")))
         .build();
-    let agent = ureq::Agent::new_with_config(config);
-    let mut response = agent.get(LATEST_URL).call()?;
-    response.body_mut().read_to_string()
+    ureq::Agent::with_parts(config, ureq::unversioned::transport::DefaultConnector::new(), ResolveHere::default())
+}
+
+/// Resolves host names on the calling thread. ureq's own resolver, when a timeout applies, looks
+/// the name up on a thread of its own that it never joins; that thread could still be inside the
+/// system resolver when the host unloads the plugin, and return into unmapped code. Here the
+/// lookup runs on the check thread, which [`shutdown`] joins. It is bounded by the system
+/// resolver's own timeout.
+#[derive(Debug, Default)]
+struct ResolveHere(ureq::unversioned::resolver::DefaultResolver);
+
+impl ureq::unversioned::resolver::Resolver for ResolveHere {
+    fn resolve(
+        &self,
+        uri: &ureq::http::Uri,
+        config: &ureq::config::Config,
+        _timeout: ureq::unversioned::transport::NextTimeout,
+    ) -> Result<ureq::unversioned::resolver::ResolvedSocketAddrs, ureq::Error> {
+        // With no timeout the default resolver looks the name up right here, on this thread.
+        self.0.resolve(uri, config, ureq::unversioned::transport::NextTimeout::default())
+    }
 }
 
 /// Set the status directly, for the editor's preview renders.
@@ -463,11 +538,55 @@ mod tests {
         assert_eq!(status_of(&unknown), Status::Idle);
     }
 
+    /// A check whose server accepts the connection and never answers is cut short and joined at
+    /// once by `shutdown` (the last plugin instance dropped), not left to its timeouts.
+    #[test]
+    fn shutdown_cancels_and_joins_a_check_in_flight() {
+        use std::io::Read as _;
+        use std::sync::atomic::Ordering;
+        use std::time::Instant;
+
+        // A live instance, so that another test dropping the last one does not shut this check
+        // down first.
+        let instance = crate::VxtEmulator::default();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind a local port");
+        let url = format!("http://{}/releases/latest", listener.local_addr().expect("local address"));
+        let (accepted_tx, accepted_rx) = std::sync::mpsc::channel();
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+        let server = std::thread::Builder::new()
+            .name("vxt-test-silent-server".into())
+            .spawn(move || {
+                let (mut conn, _) = listener.accept().expect("accept the check");
+                accepted_tx.send(()).expect("signal");
+                // Read the request and say nothing, until the test is done.
+                let mut request = [0u8; 1024];
+                let _ = conn.read(&mut request);
+                let _ = done_rx.recv_timeout(Duration::from_secs(30));
+            })
+            .expect("spawn the silent server");
+
+        begin_check_at(url);
+        accepted_rx.recv_timeout(Duration::from_secs(5)).expect("the check connected");
+        std::thread::sleep(Duration::from_millis(50));
+        assert_eq!(LIVE.load(Ordering::SeqCst), 1, "the check is waiting for its answer");
+
+        let started = Instant::now();
+        shutdown();
+        let took = started.elapsed();
+        eprintln!("update check: shutdown took {took:?}");
+        assert_eq!(LIVE.load(Ordering::SeqCst), 0, "the check thread outlived the shutdown");
+        assert!(took < Duration::from_secs(1), "the shutdown took {took:?}");
+        assert!(!IN_FLIGHT.load(Ordering::SeqCst));
+        done_tx.send(()).expect("release the server");
+        server.join().expect("server");
+        drop(instance);
+    }
+
     /// Real network access. Run by hand: `cargo test --lib live_check -- --ignored --nocapture`.
     #[test]
     #[ignore = "reaches GitHub: run by hand"]
     fn live_check_reads_the_latest_release() {
-        let json = fetch_json().expect("GitHub answers");
+        let json = fetch_json(&agent(), LATEST_URL).expect("GitHub answers");
         let release = parse_release(&json);
         println!("{release:?}");
         assert!(release.is_some());

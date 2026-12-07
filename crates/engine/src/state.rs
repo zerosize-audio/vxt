@@ -162,6 +162,59 @@ fn spare_lock(m: &Mutex<Option<Vec<u8>>>) -> MutexGuard<'_, Option<Vec<u8>>> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// The threads that compute state deltas off the worker (`vxt-delta`). A request that times out
+/// leaves its thread running; the thread is kept here and joined when the engine handle is dropped,
+/// so no delta thread outlives the engine, and none starts after it.
+#[derive(Default)]
+pub(crate) struct DeltaThreads {
+    threads: Mutex<(bool, Vec<std::thread::JoinHandle<()>>)>,
+}
+
+impl DeltaThreads {
+    fn lock(&self) -> MutexGuard<'_, (bool, Vec<std::thread::JoinHandle<()>>)> {
+        self.threads.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Start `f` on a `vxt-delta` thread, unless the engine has stopped.
+    fn spawn(&self, f: impl FnOnce() + Send + 'static) -> Result<(), String> {
+        let mut threads = self.lock();
+        let (closed, handles) = &mut *threads;
+        if *closed {
+            return Err("the engine stopped".to_string());
+        }
+        // Earlier requests' threads have normally finished: join those, so the list stays short.
+        let (done, running): (Vec<_>, Vec<_>) = handles.drain(..).partition(std::thread::JoinHandle::is_finished);
+        *handles = running;
+        for handle in done {
+            let _ = handle.join();
+        }
+        let handle = std::thread::Builder::new()
+            .name("vxt-delta".into())
+            .spawn(f)
+            .map_err(|e| format!("could not start the delta thread: {e}"))?;
+        handles.push(handle);
+        Ok(())
+    }
+
+    /// Refuse new delta threads and wait for the ones still computing.
+    pub(crate) fn close_and_join(&self) {
+        let handles = {
+            let mut threads = self.lock();
+            threads.0 = true;
+            std::mem::take(&mut threads.1)
+        };
+        for handle in handles {
+            let _ = handle.join();
+        }
+    }
+
+    /// Delta threads started and not yet joined.
+    #[cfg(test)]
+    fn pending(&self) -> usize {
+        self.lock().1.len()
+    }
+}
+
 /// Asks a running engine for its state. Cheap to clone; safe to use from any thread except the
 /// audio thread.
 #[derive(Clone)]
@@ -210,21 +263,18 @@ impl StateRequester {
         // waits for them only as long as the remaining time allows.
         let (done, result) = mpsc::channel();
         let shared = Arc::clone(&self.shared);
-        std::thread::Builder::new()
-            .name("vxt-delta".into())
-            .spawn(move || {
-                let _utility = crate::qos::set_utility();
-                let started = std::time::Instant::now();
-                let Captured { payload, package, snap, .. } = captured;
-                let outcome = base_with_crc(&snap)
-                    .map_err(|e| format!("reading the cached boot snapshot: {e}"))
-                    .map(|(base, crc)| delta::encode_delta_with_base_crc(&base, crc, &payload, &package));
-                let delta_time = started.elapsed();
-                // The payload buffer goes back for the next request, whatever the outcome.
-                *spare_lock(&shared.state_buffer) = Some(payload);
-                let _gone = done.send(outcome.map(|d| (d, delta_time)));
-            })
-            .map_err(|e| format!("could not start the delta thread: {e}"))?;
+        self.shared.delta_threads.spawn(move || {
+            let _utility = crate::qos::set_utility();
+            let started = std::time::Instant::now();
+            let Captured { payload, package, snap, .. } = captured;
+            let outcome = base_with_crc(&snap)
+                .map_err(|e| format!("reading the cached boot snapshot: {e}"))
+                .map(|(base, crc)| delta::encode_delta_with_base_crc(&base, crc, &payload, &package));
+            let delta_time = started.elapsed();
+            // The payload buffer goes back for the next request, whatever the outcome.
+            *spare_lock(&shared.state_buffer) = Some(payload);
+            let _gone = done.send(outcome.map(|d| (d, delta_time)));
+        })?;
         let remaining = deadline.saturating_duration_since(std::time::Instant::now());
         let (delta, delta_time) =
             result.recv_timeout(remaining).map_err(|_| "computing the state delta took too long".to_string())??;
@@ -285,5 +335,48 @@ pub(crate) fn release_held_notes(m: &mut Machine) {
     for channel in 0..16u8 {
         // Controller 123 is All Notes Off, on the MIDI port the worker feeds (serial port 1).
         m.board.soc.serial_rx_push(1, &[0xB0 | channel, 123, 0]);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Instant;
+
+    use super::*;
+
+    /// A delta still computing when the engine stops is waited for, and no delta thread starts
+    /// after the stop: none can run on after the library that holds its code is unloaded.
+    #[test]
+    fn delta_threads_are_joined_and_refused_after_the_stop() {
+        let threads = DeltaThreads::default();
+        let finished = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&finished);
+        threads
+            .spawn(move || {
+                std::thread::sleep(Duration::from_millis(200));
+                flag.store(true, Ordering::SeqCst);
+            })
+            .expect("start a delta thread");
+        assert_eq!(threads.pending(), 1);
+        let started = Instant::now();
+        threads.close_and_join();
+        assert!(finished.load(Ordering::SeqCst), "the stop returned while the delta was computing");
+        assert!(started.elapsed() >= Duration::from_millis(150));
+        assert_eq!(threads.pending(), 0);
+        assert!(threads.spawn(|| {}).is_err(), "a delta thread started after the stop");
+    }
+
+    /// Finished delta threads are joined by the next request, so a long-running engine keeps no
+    /// list of dead threads.
+    #[test]
+    fn finished_delta_threads_are_reaped() {
+        let threads = DeltaThreads::default();
+        for _ in 0..3 {
+            threads.spawn(|| {}).expect("start a delta thread");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(threads.pending(), 1, "only the newest thread is still listed");
+        threads.close_and_join();
     }
 }

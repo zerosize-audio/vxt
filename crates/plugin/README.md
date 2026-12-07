@@ -96,7 +96,7 @@ useful to check start-up and logging only.
   audio thread gives up is dropped on the lifecycle thread. The engine's MIDI queue holds 8192 messages.
 - Audio out: stereo. The host sample rate is converted from 44.1 kHz with `rubato` (cubic polynomial).
 
-## Vendored baseview and egui-baseview (macOS OpenGL fix)
+## Vendored baseview and egui-baseview (macOS OpenGL fix, re-entrant events)
 
 The editor's window comes from `baseview` and its egui backend `egui-baseview`. On macOS their OpenGL
 code made its own context current and then cleared the current context (`clearCurrentContext`) after
@@ -125,6 +125,17 @@ Changes (search for "Patched in by vxt-plugin" or "vxt-plugin" in `vendor/`):
 - `vendor/baseview/src/macos/window.rs` and `view.rs`: `WindowInner::close` now emits
   `WindowEvent::WillClose` to the handler before it tears the window down. Before this, only a close
   from the window's close button did. The handler is called only if it is not already borrowed.
+- `vendor/baseview/src/deferred.rs` (new), `src/macos/window.rs`, `src/win/window.rs`,
+  `src/win/drop_target.rs` (issue #2): a window event that arrives while the handler is borrowed (a
+  sheet or modal loop started inside `on_frame` makes the window resign key status or dispatches
+  messages to it) is queued and delivered, in order, when that borrow ends, and its status is
+  `EventStatus::Ignored`. Before, `borrow_mut` panicked inside the native callback, which aborts the
+  host. A frame that arrives while the handler is borrowed is skipped. On Windows the keyboard state
+  is no longer borrowed twice when `PeekMessageW` re-enters the window procedure, and a window
+  destroyed from inside a handler call leaks its state rather than freeing it under that call. The
+  X11 backend owns its handler outright and is never re-entered, so it is unchanged.
+  `vendor/baseview/examples/reenter_on_frame.rs` (macOS) makes the window lose key status from inside
+  `on_frame` and checks that nothing aborts.
 - `vendor/egui-baseview/src/window.rs`: handles `WillClose` by calling `Renderer::destroy`.
 - `vendor/egui-baseview/src/renderer/opengl/renderer.rs`: `Renderer::destroy` deletes the painter's GL
   objects while the window's own context is current, then restores the previous one. The painter is

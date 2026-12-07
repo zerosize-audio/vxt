@@ -634,10 +634,13 @@ impl EngineHandle {
 }
 
 impl Drop for EngineHandle {
+    /// Stops and joins the worker, then waits for any state delta still being computed: no thread
+    /// of this engine runs on once the handle is gone.
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
         if let Some(thread) = self.thread.take() {
             let _joined = thread.join();
         }
+        self.shared.delta_threads.close_and_join();
     }
 }

@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 use crate::Status;
 use crate::card_sysex::{CardImage, PatchNames};
 use crate::p00::PatchLoadResult;
-use crate::state::RestoreReport;
+use crate::state::{DeltaThreads, RestoreReport};
 use crate::synth_state::{SynthCatalog, SynthState};
 
 /// Latest published 4× HD vector framebuffer (`1280×960` RGBA) plus the most recent dirty sub-rect
@@ -112,6 +112,8 @@ pub(crate) struct Shared {
     pub file_queued: AtomicU64,
     /// Outcome of the last `LoadPatches` input, taken by the handle once it has been read.
     pub patch_load: Mutex<Option<PatchLoadResult>>,
+    /// The `vxt-delta` threads of state requests, joined when the engine handle is dropped.
+    pub delta_threads: DeltaThreads,
 }
 
 impl Shared {
@@ -156,6 +158,7 @@ impl Shared {
             fill_setting: AtomicUsize::new(fill),
             fill_live: AtomicUsize::new(fill),
             state_buffer: Mutex::new(None),
+            delta_threads: DeltaThreads::default(),
         }
     }
 

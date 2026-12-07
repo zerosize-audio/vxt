@@ -103,12 +103,13 @@ impl Worker {
         drop(probe);
         let (done_tx, rx) = channel::<Done>();
         let cancel = Arc::new(AtomicBool::new(false));
-        let mut jobs = Vec::new();
-        let mut handles = Vec::new();
+        // Built up in place, so a thread that cannot be started drops the handle, and the threads
+        // already started are stopped and joined rather than left running.
+        let mut worker = Self { jobs: Vec::new(), rx, cancel, handles: Vec::new(), next: 0, active: 1 };
         for i in 0..threads.max(1) {
             let (tx, job_rx) = channel::<Msg>();
             let done = done_tx.clone();
-            let stop = Arc::clone(&cancel);
+            let stop = Arc::clone(&worker.cancel);
             let handle = std::thread::Builder::new()
                 .name(format!("sh4-jit-compile-{i}"))
                 .spawn(move || {
@@ -116,11 +117,11 @@ impl Worker {
                     serve(&job_rx, &done, &stop);
                 })
                 .map_err(|e| e.to_string())?;
-            jobs.push(tx);
-            handles.push(handle);
+            worker.jobs.push(tx);
+            worker.handles.push(handle);
         }
-        let active = jobs.len();
-        Ok(Self { jobs, rx, cancel, handles, next: 0, active })
+        worker.active = worker.jobs.len();
+        Ok(worker)
     }
 
     /// Deal new requests to the first `n` threads (at least one, at most all). The others keep

@@ -313,6 +313,12 @@ impl SavedState {
         *Self::lock(&self.last_refresh) = Some(now);
     }
 
+    /// Hold the refresh turn, as a refresh in progress does (tests only).
+    #[cfg(test)]
+    pub(crate) fn hold_turn(&self) -> MutexGuard<'_, ()> {
+        Self::lock(&self.turn)
+    }
+
     /// Start the background refresher once; returns `false` if it already runs.
     fn claim_refresher(&self) -> bool {
         !self.refresher_started.swap(true, Ordering::Relaxed)
@@ -417,20 +423,21 @@ impl Hub {
 
     /// Take a delta now, on a helper thread, if the state changed since the newest one. Used when
     /// the editor closes and when the plugin is deactivated; neither waits for the refresh.
+    /// Refused once the plugin is being dropped: the state would not be saved any more.
     pub fn save_soon(self: &Arc<Self>) {
-        if !self.saved.is_dirty() {
+        if !self.saved.is_dirty() || self.saved.is_stopping() {
             return;
         }
-        let hub = Arc::clone(self);
-        let spawned = std::thread::Builder::new().name("vxt-flush".into()).spawn(move || {
+        let weak = Arc::downgrade(self);
+        let _ = self.helpers.spawn("vxt-flush", move || {
             let _utility = vxt_engine::qos::set_utility();
-            if hub.saved.is_dirty() {
+            if let Some(hub) = weak.upgrade()
+                && hub.saved.is_dirty()
+                && !hub.saved.is_stopping()
+            {
                 hub.run_refresh(Instant::now());
             }
         });
-        if let Err(e) = spawned {
-            log::warn!("VXT Emulator: the state was not saved on close: {e}");
-        }
     }
 
     /// The host gave the plugin a saved state: restore the engine from it now if it runs another
@@ -445,22 +452,22 @@ impl Hub {
         }
     }
 
-    /// Start the background refresher (once per plugin instance). It holds the hub weakly, so it
-    /// ends when the plugin is dropped.
+    /// Start the background refresher (once per plugin instance). It holds the hub weakly, and the
+    /// hub's stop wakes it from its tick and joins it, so it ends with the plugin.
     pub fn start_refresher(self: &Arc<Self>) {
-        if !self.saved.claim_refresher() {
+        if self.saved.is_stopping() || !self.saved.claim_refresher() {
             return;
         }
         // Nothing has been saved yet: the first delta is taken as soon as the engine is ready.
         self.saved.note_change();
         let weak = Arc::downgrade(self);
-        let spawned = std::thread::Builder::new().name("vxt-state".into()).spawn(move || {
+        let signal = self.helpers.signal();
+        let _ = self.helpers.spawn("vxt-state", move || {
             let _utility = vxt_engine::qos::set_utility();
             let mut ticks = 0u32;
             let mut last: Option<(vxt_engine::Stats, Instant)> = None;
             let mut last_gate = String::new();
-            loop {
-                std::thread::sleep(REFRESHER_TICK);
+            while signal.sleep(REFRESHER_TICK) {
                 let Some(hub) = weak.upgrade() else { break };
                 if hub.saved.is_stopping() {
                     break;
@@ -493,9 +500,6 @@ impl Hub {
                 }
             }
         });
-        if let Err(e) = spawned {
-            log::warn!("VXT Emulator: the state refresher did not start: {e}");
-        }
     }
 
     /// Why the saved state was not used, as a line for the editor; `None` when it was used or

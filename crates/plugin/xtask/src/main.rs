@@ -12,7 +12,7 @@
 //! its own Info.plist.
 
 use std::fmt::Write as _;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 const PACKAGE: &str = "vxt-plugin";
@@ -29,7 +29,7 @@ fn main() -> nih_plug_xtask::Result<()> {
     match command.as_str() {
         "bundle" => {
             nih_plug_xtask::build(&packages, &args)?;
-            nih_plug_xtask::bundle(Path::new("target"), PACKAGE, &args, false)?;
+            nih_plug_xtask::bundle(&target_dir(), PACKAGE, &args, false)?;
             component_on_macos()?;
         }
         "bundle-universal" => {
@@ -40,7 +40,7 @@ fn main() -> nih_plug_xtask::Result<()> {
                 slice_args.push(format!("--target={triple}"));
                 nih_plug_xtask::build(&packages, &slice_args)?;
             }
-            nih_plug_xtask::bundle(Path::new("target"), PACKAGE, &args, true)?;
+            nih_plug_xtask::bundle(&target_dir(), PACKAGE, &args, true)?;
             component_on_macos()?;
         }
         other => {
@@ -49,6 +49,11 @@ fn main() -> nih_plug_xtask::Result<()> {
         }
     }
     Ok(())
+}
+
+/// Where cargo builds: `CARGO_TARGET_DIR` when set, `target` otherwise (relative to crates/plugin).
+fn target_dir() -> PathBuf {
+    std::env::var_os("CARGO_TARGET_DIR").map_or_else(|| PathBuf::from("target"), PathBuf::from)
 }
 
 fn component_on_macos() -> std::io::Result<()> {
@@ -61,7 +66,8 @@ fn component_on_macos() -> std::io::Result<()> {
         .lines()
         .find_map(|l| l.strip_prefix("version = \"")?.strip_suffix('"'))
         .ok_or_else(|| std::io::Error::other("no version in Cargo.toml"))?;
-    let bundled = Path::new("target/bundled");
+    let bundled = target_dir().join("bundled");
+    let bundled = bundled.as_path();
     write_component(bundled, version)?;
     eprintln!("Created an AU bundle at '{}'", bundled.join(format!("{NAME}.component")).display());
     Ok(())

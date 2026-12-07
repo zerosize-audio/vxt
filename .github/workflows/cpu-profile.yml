@@ -1,16 +1,9 @@
 name: cpu-profile
 
-# Measures the engine's CPU use on Windows, with macOS and Linux x86_64 as baselines, and records a
-# samply profile.
-# The OS package is downloaded from Roland at run time and checked by SHA-256; it and the boot snapshot
-# built from it stay on the runner and are never cached or uploaded.
+# Proof for issues #2 and #3 on each OS: the new tests, and the unload smoke host (load the CLAP,
+# run an instance through its lifecycle, destroy it, unload the library, wait past the park grace)
+# against the 0.1.8 build (ea9ce8c) and against the fixed build. No OS package is used.
 on:
-  workflow_dispatch:
-    inputs:
-      seconds:
-        description: Seconds measured per case
-        default: "60"
-  # The Run workflow button only appears once this file is on the default branch.
   push:
     branches: [windows-cpu-profile]
 
@@ -21,25 +14,17 @@ defaults:
   run:
     shell: bash
 
-env:
-  OS_URL: https://static.roland.com/assets/media/zip/VSYNTHXTv202.zip
-  OS_SHA256: e994487fb12c5f96bce1eede9a545c9ff1702727d7eb70c0db94aa845baba32c
-  # Line tables give the profile function names and lines without changing the optimised code.
-  CARGO_PROFILE_RELEASE_DEBUG: line-tables-only
-
 jobs:
-  profile:
+  unload:
     strategy:
       fail-fast: false
       matrix:
-        # Linux x86_64 tells an x86 cost apart from a Windows one.
         os: [windows-latest, macos-latest, ubuntu-22.04]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 150
+    timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
         with:
-          # The bench builds main from the same checkout.
           fetch-depth: 0
 
       - name: Linux packages
@@ -50,8 +35,6 @@ jobs:
             libasound2-dev libgl-dev libjack-dev \
             libx11-xcb-dev libxcb1-dev libxcb-dri2-0-dev libxcb-icccm4-dev libxcursor-dev \
             libxkbcommon-dev libxcb-shape0-dev libxcb-xfixes0-dev libwayland-dev
-          # samply samples through perf events.
-          sudo sysctl kernel.perf_event_paranoid=1
 
       - uses: dtolnay/rust-toolchain@stable
 
@@ -59,123 +42,65 @@ jobs:
         with:
           workspaces: crates/plugin -> target
 
-      - name: Download the V-Synth XT OS package
-        run: |
-          set -euo pipefail
-          mkdir -p "$RUNNER_TEMP/os" "$RUNNER_TEMP/cache"
-          curl -fsSL --retry 3 -o "$RUNNER_TEMP/os/VSYNTHXTv202.zip" "$OS_URL"
-          # Read through stdin: Git Bash's sha256sum prefixes the hash with "\" for a path with backslashes.
-          if command -v sha256sum > /dev/null; then
-            sum=$(sha256sum < "$RUNNER_TEMP/os/VSYNTHXTv202.zip" | cut -d' ' -f1)
-          else
-            sum=$(shasum -a 256 < "$RUNNER_TEMP/os/VSYNTHXTv202.zip" | cut -d' ' -f1)
-          fi
-          if [ "$sum" != "$OS_SHA256" ]; then
-            echo "SHA-256 mismatch: $sum"
-            exit 1
-          fi
-
-      - name: Build the soak runner
+      - name: Plugin and baseview tests
         working-directory: crates/plugin
-        # The `profiling` feature holds the sampler and the example; release builds never enable it.
-        run: cargo build --release --features profiling --example cpu_soak
-
-      - name: JIT tests
-        # The JIT's differential tests on each runner, Windows x86_64 included, which no other
-        # workflow runs.
-        run: cargo test --release -p sh4-jit
-
-      - name: Measure
-        working-directory: crates/plugin
-        env:
-          SECONDS_PER_CASE: ${{ inputs.seconds || '60' }}
         run: |
           set -euo pipefail
           mkdir -p "$RUNNER_TEMP/out"
-          # The first start boots the OS and writes the snapshot; the cases run after it.
-          target/release/examples/cpu_soak "$RUNNER_TEMP/os/VSYNTHXTv202.zip" "$RUNNER_TEMP/cache" "$SECONDS_PER_CASE" \
-            | tee "$RUNNER_TEMP/out/report-${{ runner.os }}.txt"
+          cargo test --lib 2>&1 | tee "$RUNNER_TEMP/out/tests-plugin-${{ runner.os }}.txt" | grep -E '^test result|FAILED|panicked'
+          cargo test -p baseview --lib 2>&1 | tee "$RUNNER_TEMP/out/tests-baseview-${{ runner.os }}.txt" | grep -E '^test result|FAILED|panicked|deferred'
 
-      - name: Measure main
-        # The same soak built from main (e0ac7cf), for a same-runner comparison.
-        env:
-          SECONDS_PER_CASE: ${{ inputs.seconds || '60' }}
+      - name: Engine tests
         run: |
           set -euo pipefail
-          EXE=""; if [ "$RUNNER_OS" = Windows ]; then EXE=".exe"; fi
-          git worktree add -q --detach "$RUNNER_TEMP/src-soak-main" e0ac7cf
-          (cd "$RUNNER_TEMP/src-soak-main/crates/plugin" && CARGO_TARGET_DIR="$RUNNER_TEMP/t-soak-main" cargo build --release -q --features profiling --example cpu_soak)
-          "$RUNNER_TEMP/t-soak-main/release/examples/cpu_soak$EXE" "$RUNNER_TEMP/os/VSYNTHXTv202.zip" "$RUNNER_TEMP/cache" "$SECONDS_PER_CASE" \
-            | tee "$RUNNER_TEMP/out/report-main-${{ runner.os }}.txt"
+          cargo test -p vxt-engine --lib 2>&1 | tee "$RUNNER_TEMP/out/tests-engine-${{ runner.os }}.txt" | grep -E '^test result|FAILED|panicked'
 
-      - name: Measure again
-        # This branch once more, now from the snapshot like main, so the two soaks start alike.
+      - name: Build the smoke host and the fixed bundle
         working-directory: crates/plugin
-        env:
-          SECONDS_PER_CASE: ${{ inputs.seconds || '60' }}
-        run: |
-          set -euo pipefail
-          target/release/examples/cpu_soak "$RUNNER_TEMP/os/VSYNTHXTv202.zip" "$RUNNER_TEMP/cache" "$SECONDS_PER_CASE" \
-            | tee "$RUNNER_TEMP/out/report-again-${{ runner.os }}.txt"
-
-      - name: JIT bench
-        # Same-runner A/B, alternated so the runner's speed is the same for every case: main and this
-        # branch, each with the default release profile and with fat LTO and one codegen unit (the
-        # plugin's release profile).
-        continue-on-error: true
         run: |
           set -euo pipefail
           EXE=""; if [ "$RUNNER_OS" = Windows ]; then EXE=".exe"; fi
-          build() {
-            local name=$1 ref=$2; shift 2
-            git worktree add -q --detach "$RUNNER_TEMP/src-$name" "$ref"
-            (cd "$RUNNER_TEMP/src-$name" && env "$@" CARGO_TARGET_DIR="$RUNNER_TEMP/t-$name" cargo build --release -q -p vxt-engine --example jit_bench)
-            cp "$RUNNER_TEMP/t-$name/release/examples/jit_bench$EXE" "$RUNNER_TEMP/jb-$name$EXE"
-          }
-          build main e0ac7cf
-          build branch HEAD
-          build main-lto e0ac7cf CARGO_PROFILE_RELEASE_LTO=fat CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1
-          build branch-lto HEAD CARGO_PROFILE_RELEASE_LTO=fat CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1
-          for i in 1 2 3; do
-            for v in main branch main-lto branch-lto; do
-              printf '%s ' "$v"
-              "$RUNNER_TEMP/jb-$v$EXE" "$RUNNER_TEMP/os/VSYNTHXTv202.zip" "$RUNNER_TEMP/cache" 5 4 | grep fastest
+          cargo build --release --example unload_smoke
+          cp "target/release/examples/unload_smoke$EXE" "$RUNNER_TEMP/unload_smoke$EXE"
+          cargo xtask bundle vxt-plugin --release
+          mkdir -p "$RUNNER_TEMP/fix"
+          cp -R "target/bundled/VXT Emulator.clap" "$RUNNER_TEMP/fix/"
+
+      - name: Build the 0.1.8 bundle
+        run: |
+          set -euo pipefail
+          git worktree add -q --detach "$RUNNER_TEMP/src-main" ea9ce8c
+          cd "$RUNNER_TEMP/src-main/crates/plugin"
+          cargo xtask bundle vxt-plugin --release
+          mkdir -p "$RUNNER_TEMP/main"
+          cp -R "target/bundled/VXT Emulator.clap" "$RUNNER_TEMP/main/"
+
+      - name: Unload smoke, 0.1.8 and fixed
+        run: |
+          set -uo pipefail
+          EXE=""; if [ "$RUNNER_OS" = Windows ]; then EXE=".exe"; fi
+          out="$RUNNER_TEMP/out/unload-${{ runner.os }}.txt"
+          fixed_failed=0
+          for round in 1 2 3; do
+            for build in main fix; do
+              for pkg in none missing; do
+                if [ "$pkg" = missing ]; then export VXT_PACKAGE=/nonexistent/vxt-smoke.package; else unset VXT_PACKAGE; fi
+                echo "== round $round build $build package $pkg" | tee -a "$out"
+                "$RUNNER_TEMP/unload_smoke$EXE" "$RUNNER_TEMP/$build/VXT Emulator.clap" >> "$out" 2>&1
+                code=$?
+                echo "RESULT round=$round build=$build package=$pkg exit=$code" | tee -a "$out"
+                if [ "$build" = fix ] && [ "$code" != 0 ]; then fixed_failed=1; fi
+              done
             done
-          done | tee "$RUNNER_TEMP/out/bench-${{ runner.os }}.txt"
-
-      - name: Install samply
-        if: false
-        continue-on-error: true
-        run: cargo install samply --version 0.13.1 --locked
-
-      - name: Profile
-        if: false
-        continue-on-error: true
-        working-directory: crates/plugin
-        run: |
-          set -euo pipefail
-          if [ "$RUNNER_OS" = Windows ]; then
-            # samply records on Windows through ETW with xperf.
-            command -v xperf || ls "/c/Program Files (x86)/Windows Kits/10/Windows Performance Toolkit" || true
-          fi
-          # Starts from the snapshot the measure step wrote; the 30 s warm-up keeps the JIT's start-up
-          # compiles out of the cases.
-          # Its own summary section is not wanted, so GITHUB_STEP_SUMMARY is cleared for this run.
-          GITHUB_STEP_SUMMARY= samply record --save-only --unstable-presymbolicate \
-            -o "$RUNNER_TEMP/out/profile-${{ runner.os }}.json.gz" -- \
-            target/release/examples/cpu_soak "$RUNNER_TEMP/os/VSYNTHXTv202.zip" "$RUNNER_TEMP/cache" 20 30
+          done
+          unset VXT_PACKAGE
+          exit $fixed_failed
 
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: cpu-profile-${{ runner.os }}
-          # Only the reports and profiles: never the OS package or the cache built from it.
-          path: |
-            ${{ runner.temp }}/out/report-*.txt
-            ${{ runner.temp }}/out/bench-*.txt
-            ${{ runner.temp }}/out/profile-*
-            # The Windows binary and its PDB, to name functions when samply cannot.
-            crates/plugin/target/release/examples/cpu_soak.exe
-            crates/plugin/target/release/examples/cpu_soak.pdb
+          name: unload-${{ runner.os }}
+          # Only the logs.
+          path: ${{ runner.temp }}/out/*.txt
           retention-days: 14
           if-no-files-found: warn

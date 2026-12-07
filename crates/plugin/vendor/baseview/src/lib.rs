@@ -5,6 +5,11 @@ mod win;
 #[cfg(target_os = "linux")]
 mod x11;
 
+// Patched in by vxt-plugin (see crates/plugin/README.md): queues events that re-enter a busy handler.
+// The X11 backend owns its handler outright and is never re-entered, so it does not need it.
+#[cfg(any(target_os = "macos", target_os = "windows", test))]
+mod deferred;
+
 mod clipboard;
 mod event;
 mod keyboard;

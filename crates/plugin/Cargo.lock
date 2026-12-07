@@ -4183,14 +4183,16 @@ dependencies = [
 
 [[package]]
 name = "vxt-plugin"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "ab_glyph",
  "assert_no_alloc 1.1.2 (registry+https://github.com/rust-lang/crates.io-index)",
  "audioadapter-buffers",
+ "clap-sys",
  "clap-wrapper",
  "dispatch2",
  "libc",
+ "libloading 0.8.9",
  "log",
  "mach2 0.4.3",
  "nih_plug",

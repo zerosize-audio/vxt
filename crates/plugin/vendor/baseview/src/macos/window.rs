@@ -391,34 +391,36 @@ impl WindowState {
         state
     }
 
-    /// Trigger the event immediately and return the event status.
-    /// Will panic if `window_handler` is already borrowed (see `trigger_deferrable_event`).
+    /// Trigger the event immediately and return the event status. If `window_handler` is already
+    /// borrowed (a callback that re-enters the view during `on_frame` or another event), the event
+    /// is queued and delivered when that borrow ends, and `EventStatus::Ignored` is returned.
+    /// Patched in by vxt-plugin (see crates/plugin/README.md, issue #2): this used `borrow_mut`,
+    /// which panicked, and the panic in the `extern "C"` callback aborted the host.
     pub(super) fn trigger_event(&self, event: Event) -> EventStatus {
-        let mut window = crate::Window::new(Window { inner: &self.window_inner });
-        let mut window_handler = self.window_handler.borrow_mut();
-        let status = window_handler.on_event(&mut window, event);
-        self.send_deferred_events(window_handler.as_mut());
-        status
+        crate::deferred::dispatch(&self.window_handler, &self.deferred_events, event, |handler, event| {
+            handler.on_event(&mut crate::Window::new(Window { inner: &self.window_inner }), event)
+        })
+        .unwrap_or(EventStatus::Ignored)
     }
 
     /// Trigger the event immediately if `window_handler` can be borrowed mutably,
     /// otherwise add the event to a queue that will be cleared once `window_handler`'s mutable borrow ends.
     /// As this method might result in the event triggering asynchronously, it can't reliably return the event status.
     pub(super) fn trigger_deferrable_event(&self, event: Event) {
-        if let Ok(mut window_handler) = self.window_handler.try_borrow_mut() {
-            let mut window = crate::Window::new(Window { inner: &self.window_inner });
-            window_handler.on_event(&mut window, event);
-            self.send_deferred_events(window_handler.as_mut());
-        } else {
-            self.deferred_events.borrow_mut().push_back(event);
-        }
+        self.trigger_event(event);
     }
 
+    /// Run `on_frame`, then the events queued meanwhile. Skips the frame if `window_handler` is
+    /// already borrowed (vxt-plugin, issue #2: a nested run loop can fire the timer re-entrantly).
     pub(super) fn trigger_frame(&self) {
-        let mut window = crate::Window::new(Window { inner: &self.window_inner });
-        let mut window_handler = self.window_handler.borrow_mut();
-        window_handler.on_frame(&mut window);
-        self.send_deferred_events(window_handler.as_mut());
+        crate::deferred::with_handler(
+            &self.window_handler,
+            &self.deferred_events,
+            |handler| handler.on_frame(&mut crate::Window::new(Window { inner: &self.window_inner })),
+            |handler, event| {
+                handler.on_event(&mut crate::Window::new(Window { inner: &self.window_inner }), event);
+            },
+        );
     }
 
     pub(super) fn keyboard_state(&self) -> &KeyboardState {
@@ -451,18 +453,6 @@ impl WindowState {
         CFRunLoop::get_current().add_timer(&timer, kCFRunLoopDefaultMode);
 
         (*window_state_ptr).frame_timer.set(Some(timer));
-    }
-
-    fn send_deferred_events(&self, window_handler: &mut dyn WindowHandler) {
-        let mut window = crate::Window::new(Window { inner: &self.window_inner });
-        loop {
-            let next_event = self.deferred_events.borrow_mut().pop_front();
-            if let Some(event) = next_event {
-                window_handler.on_event(&mut window, event);
-            } else {
-                break;
-            }
-        }
     }
 }
 

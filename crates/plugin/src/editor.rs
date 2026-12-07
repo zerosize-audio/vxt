@@ -1270,6 +1270,11 @@ fn open_dialog<T: Send + 'static>(slot: &Arc<Mutex<Option<T>>>, make: impl FnOnc
 }
 
 /// Open a file dialog and put its future in `slot`, to be polled once per frame. See the macOS version.
+/// Here the future is made right away, inside the frame, because making it cannot re-enter the window:
+/// on Windows rfd builds and shows the dialog on a thread of its own, with no owner window (no
+/// `set_parent`), so no modal loop runs on this thread; on Linux the xdg-portal future does nothing until
+/// polled and then talks to the portal (or a zenity process) over D-Bus, and the X11 baseview owns its
+/// handler outright, so nothing can re-enter it.
 #[cfg(not(target_os = "macos"))]
 fn open_dialog<T: Send + 'static>(slot: &Arc<Mutex<Option<T>>>, make: impl FnOnce() -> T + Send + 'static) {
     let future = make();
@@ -1735,6 +1740,43 @@ mod tests {
             machine_state: crate::state::MachineState::new(Arc::clone(&hub)),
         };
         State::new(hub, Arc::new(params))
+    }
+
+    /// Issue #2: on macOS the dialog must not be created inside the frame (`make` would attach a sheet
+    /// or run `runModal` inside baseview's draw callback). `make` goes to the main queue and never runs
+    /// during `open_dialog`, so the slot is still empty when it returns.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn open_dialog_does_not_make_the_dialog_inside_the_frame_on_macos() {
+        use std::cell::Cell;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        thread_local! {
+            /// True on this thread while `open_dialog` runs.
+            static IN_CALL: Cell<bool> = const { Cell::new(false) };
+        }
+        let made_inside = Arc::new(AtomicBool::new(false));
+        let slot: Arc<Mutex<Option<u32>>> = Arc::default();
+        let flag = Arc::clone(&made_inside);
+        IN_CALL.set(true);
+        open_dialog(&slot, move || {
+            flag.store(IN_CALL.get(), Ordering::SeqCst);
+            1
+        });
+        IN_CALL.set(false);
+        assert!(!made_inside.load(Ordering::SeqCst), "make ran inside open_dialog");
+        // The test harness never runs the main queue, so the block is still waiting.
+        assert!(slot.lock().unwrap().is_none());
+    }
+
+    /// Off macOS, making the dialog cannot re-enter the window (see `open_dialog`), so it is made
+    /// right away and the slot is filled when `open_dialog` returns.
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn open_dialog_makes_the_dialog_right_away_off_macos() {
+        let slot: Arc<Mutex<Option<u32>>> = Arc::default();
+        open_dialog(&slot, || 1);
+        assert_eq!(*slot.lock().unwrap(), Some(1));
     }
 
     /// An inner editor that reports its state's size, as `nih_plug_egui` does with no resize pending.

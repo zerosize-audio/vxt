@@ -15,6 +15,7 @@ mod config;
 pub mod editor;
 mod controller;
 mod gain;
+mod helpers;
 mod hub;
 mod midi;
 mod mute;
@@ -33,6 +34,7 @@ mod update;
 pub mod window_scale;
 
 use std::num::NonZeroU32;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use nih_plug::prelude::*;
@@ -196,6 +198,7 @@ impl Default for VxtEmulator {
     #[allow(clippy::cast_possible_truncation, reason = "the engine rate, 44.1 kHz, is exact in f32")]
     fn default() -> Self {
         quiet_logging();
+        INSTANCES.fetch_add(1, Ordering::AcqRel);
         let hub = Arc::new(Hub::new());
         Self {
             params: Arc::new(VxtParams {
@@ -288,9 +291,19 @@ impl VxtEmulator {
     }
 }
 
+/// Live plugin instances in this process. When the last one is dropped the process-wide threads
+/// (the update check) are stopped too, since the host may unload the library right after.
+static INSTANCES: AtomicUsize = AtomicUsize::new(0);
+
+/// Joins every thread the instance started (see `helpers` and `Hub::stop`) before it returns, and
+/// the process-wide ones with the last instance: the host may unload the library right after, and a
+/// thread left running would then crash it.
 impl Drop for VxtEmulator {
     fn drop(&mut self) {
         self.hub.stop();
+        if INSTANCES.fetch_sub(1, Ordering::AcqRel) == 1 {
+            update::shutdown();
+        }
     }
 }
 
@@ -393,7 +406,7 @@ impl Plugin for VxtEmulator {
         self.hub.set_fill_floor(buffer::floor_frames(max_block.min(buffer::FIRST_BLOCK_GUESS), self.sample_rate));
         self.start_engine();
         self.hub.start_refresher();
-        self.perf.start_logger();
+        self.perf.start_logger(&self.hub.helpers);
         // Latency: the frames the engine keeps queued ahead of the audio side, plus the converter.
         self.report_latency(self.hub.fill_frames(), |samples| context.set_latency_samples(samples));
         true
@@ -608,6 +621,32 @@ mod tests {
         <Arc<EguiState> as PersistentField<'_, EguiState>>::set(&params.editor_state, saved);
         pin_editor_size(&params.editor_state, SkinMode::Hd);
         assert_eq!(params.editor_state.size(), scaled);
+    }
+
+    /// The host deactivates the plugin and destroys it at once, with every kind of helper thread
+    /// pending: the refresher, the perf logger, a park, a flush and a background engine stop. When
+    /// the drop returns none of them is running, and the drop did not wait out a tick or the grace.
+    #[test]
+    fn dropping_the_plugin_joins_every_helper_thread() {
+        let missing = std::path::Path::new(crate::hub::tests::MISSING);
+        let mut plugin = VxtEmulator::default();
+        plugin.hub.set_package(missing);
+        plugin.hub.start_refresher();
+        let log = std::env::temp_dir().join(format!("vxt-perf-drop-test-{}.log", std::process::id()));
+        plugin.perf.start_logger_to(log.clone(), &plugin.hub.helpers);
+        plugin.hub.set_package(missing);
+        plugin.hub.saved.note_change();
+        plugin.deactivate();
+        let live = plugin.hub.helpers.live();
+        assert!(live.load(Ordering::SeqCst) >= 3, "the refresher, the logger and the park are pending");
+
+        let started = std::time::Instant::now();
+        drop(plugin);
+        let took = started.elapsed();
+        eprintln!("plugin drop: took {took:?}");
+        assert_eq!(live.load(Ordering::SeqCst), 0, "a helper thread outlived the plugin");
+        assert!(took < crate::hub::tests::STOP_BOUND, "the drop took {took:?}");
+        let _ = std::fs::remove_file(log);
     }
 
     /// The HD window opens at 125 %, 800 x 600; the LCD skin at two thirds of its panel's width.
