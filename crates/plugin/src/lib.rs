@@ -10,6 +10,7 @@
 //! construction happen in `initialize` or on the editor's thread.
 
 mod buffer;
+mod cancel_tcp;
 mod clock;
 mod config;
 pub mod editor;

@@ -12,7 +12,7 @@
 use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -26,8 +26,10 @@ const CHECK_EVERY: Duration = Duration::from_hours(24);
 const FILE: &str = "update.txt";
 /// How long a check may take before it counts as failed.
 const TIMEOUT: Duration = Duration::from_secs(10);
-/// How long connecting to GitHub may take, within [`TIMEOUT`].
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long connecting to GitHub may take, within [`TIMEOUT`]. A connect in progress is the one
+/// step [`shutdown`] cannot cut short, so this also bounds how long the last plugin instance's
+/// drop can wait for a check (a host-name lookup in progress aside).
+pub(crate) const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// A published release of the plugin.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -271,9 +273,16 @@ fn settle(record: &Record) {
 #[cfg(test)]
 static LIVE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
-/// The last check started: its thread, and its agent, through which [`shutdown`] cuts the
-/// transfer short. Kept until the next check or the shutdown joins the thread.
-static CHECK: Mutex<Option<(JoinHandle<()>, ureq::Agent)>> = Mutex::new(None);
+/// A check started: its thread, its agent, and its cancel flag, through which [`shutdown`] cuts the
+/// transfer short (see `cancel_tcp`).
+struct Check {
+    thread: JoinHandle<()>,
+    agent: ureq::Agent,
+    cancel: Arc<AtomicBool>,
+}
+
+/// The last check started, kept until the next check or the shutdown joins its thread.
+static CHECK: Mutex<Option<Check>> = Mutex::new(None);
 
 /// Stop the check when the last plugin instance is dropped, before the host may unload the
 /// library: a check in flight has its connection shut down and is joined, so its thread never runs
@@ -283,7 +292,9 @@ pub(crate) fn shutdown() {
     // Joined under the lock, so a second caller returns only once the check is gone too. The check
     // thread never takes this lock.
     let mut check = lock(&CHECK);
-    if let Some((thread, agent)) = check.take() {
+    if let Some(Check { thread, agent, cancel }) = check.take() {
+        // The flag ends a wait within 10 ms on every OS; the agent's shutdown also closes the socket.
+        cancel.store(true, Ordering::Release);
         agent.shutdown();
         let _ = thread.join();
     }
@@ -300,11 +311,12 @@ fn begin_check_at(url: String) {
         return;
     }
     set_status(Status::Checking);
-    let agent = agent();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let agent = agent(Arc::clone(&cancel));
     let mut slot = lock(&CHECK);
     // The previous check has finished (it cleared `IN_FLIGHT` as its last step): join it.
-    if let Some((previous, _)) = slot.take() {
-        let _ = previous.join();
+    if let Some(previous) = slot.take() {
+        let _ = previous.thread.join();
     }
     #[cfg(test)]
     LIVE.fetch_add(1, Ordering::SeqCst);
@@ -315,7 +327,7 @@ fn begin_check_at(url: String) {
         LIVE.fetch_sub(1, Ordering::SeqCst);
     });
     match spawned {
-        Ok(thread) => *slot = Some((thread, agent)),
+        Ok(thread) => *slot = Some(Check { thread, agent, cancel }),
         Err(e) => {
             #[cfg(test)]
             LIVE.fetch_sub(1, Ordering::SeqCst);
@@ -376,15 +388,24 @@ fn fetch_json(agent: &ureq::Agent, url: &str) -> Result<String, ureq::Error> {
 }
 
 /// The agent for one check: the whole check within [`TIMEOUT`], the connection within
-/// [`CONNECT_TIMEOUT`] (a connect in progress is the one step [`shutdown`] cannot cut short), and
-/// host names resolved on the check thread itself (see [`ResolveHere`]).
-fn agent() -> ureq::Agent {
+/// [`CONNECT_TIMEOUT`], host names resolved on the check thread itself (see [`ResolveHere`]), and
+/// its socket waits ended within 10 ms once `cancel` is set (see `cancel_tcp`).
+///
+/// The connectors are ureq's default chain for this build (CONNECT proxy, TCP, rustls), with the
+/// TCP step replaced by the cancellable one.
+fn agent(cancel: Arc<AtomicBool>) -> ureq::Agent {
+    use ureq::unversioned::transport::{ConnectProxyConnector, Connector as _, RustlsConnector};
+
     let config = ureq::Agent::config_builder()
         .timeout_global(Some(TIMEOUT))
         .timeout_connect(Some(CONNECT_TIMEOUT))
         .user_agent(format!("VXT-Emulator/{}", env!("CARGO_PKG_VERSION")))
         .build();
-    ureq::Agent::with_parts(config, ureq::unversioned::transport::DefaultConnector::new(), ResolveHere::default())
+    let connector = ()
+        .chain(ConnectProxyConnector::default())
+        .chain(crate::cancel_tcp::CancellableTcp::new(cancel))
+        .chain(RustlsConnector::default());
+    ureq::Agent::with_parts(config, connector, ResolveHere::default())
 }
 
 /// Resolves host names on the calling thread. ureq's own resolver, when a timeout applies, looks
@@ -582,11 +603,88 @@ mod tests {
         drop(instance);
     }
 
+    /// A local server that sends `answer` in two parts, `gap` apart, after reading the request.
+    fn serve_once(answer: &'static str, gap: Duration) -> (String, std::thread::JoinHandle<()>) {
+        use std::io::{Read as _, Write as _};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind a local port");
+        let url = format!("http://{}/releases/latest", listener.local_addr().expect("local address"));
+        let server = std::thread::Builder::new()
+            .name("vxt-test-update-server".into())
+            .spawn(move || {
+                let (mut conn, _) = listener.accept().expect("accept the check");
+                let mut request = [0u8; 2048];
+                let _ = conn.read(&mut request);
+                let (head, tail) = answer.split_at(answer.len() / 2);
+                conn.write_all(head.as_bytes()).expect("send the first part");
+                std::thread::sleep(gap);
+                conn.write_all(tail.as_bytes()).expect("send the rest");
+            })
+            .expect("spawn the server");
+        (url, server)
+    }
+
+    /// The cancellable transport carries a whole exchange, including a reply that arrives in two
+    /// parts with a pause between them (the reads wait and resume).
+    #[test]
+    fn the_check_transport_reads_an_answer_that_arrives_in_parts() {
+        let body = r#"{"tag_name":"v9.9.9","html_url":"https://github.com/zerosize-audio/vxt/releases/tag/v9.9.9"}"#;
+        let answer: &'static str = Box::leak(
+            format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len())
+                .into_boxed_str(),
+        );
+        let (url, server) = serve_once(answer, Duration::from_millis(150));
+        let json = fetch_json(&agent(Arc::default()), &url).expect("the check reads the answer");
+        assert_eq!(json, body);
+        assert_eq!(parse_release(&json).map(|r| r.version), Some([9, 9, 9]));
+        server.join().expect("server");
+    }
+
+    /// The cancel flag alone ends a check waiting for its answer within a slice, without the
+    /// agent's socket shutdown (which does not wake a blocked read on Windows).
+    #[test]
+    fn the_cancel_flag_alone_ends_a_waiting_check() {
+        use std::time::Instant;
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind a local port");
+        let url = format!("http://{}/releases/latest", listener.local_addr().expect("local address"));
+        let cancel = Arc::new(AtomicBool::new(false));
+        let agent = agent(Arc::clone(&cancel));
+        let check = std::thread::Builder::new()
+            .name("vxt-test-check".into())
+            .spawn(move || fetch_json(&agent, &url))
+            .expect("spawn the check");
+        // Accepted and never answered: the check waits for the response.
+        let (_conn, _) = listener.accept().expect("accept the check");
+        std::thread::sleep(Duration::from_millis(100));
+        let started = Instant::now();
+        cancel.store(true, Ordering::Release);
+        let outcome = check.join().expect("the check thread");
+        let took = started.elapsed();
+        eprintln!("update check: cancel flag ended the wait in {took:?}");
+        assert!(outcome.is_err(), "a cancelled check returned an answer");
+        assert!(took < Duration::from_millis(100), "the cancel took {took:?}");
+    }
+
+    /// A connect that gets no answer (an address nothing routes back from) is capped at
+    /// `CONNECT_TIMEOUT`: the one step a shutdown waits out.
+    #[test]
+    fn a_connect_that_hangs_is_capped() {
+        use std::time::Instant;
+
+        let started = Instant::now();
+        let outcome = fetch_json(&agent(Arc::default()), "http://10.255.255.1:81/releases/latest");
+        let took = started.elapsed();
+        eprintln!("update check: an unanswered connect ended after {took:?} ({outcome:?})");
+        assert!(outcome.is_err());
+        assert!(took < CONNECT_TIMEOUT + Duration::from_millis(500), "the connect took {took:?}");
+    }
+
     /// Real network access. Run by hand: `cargo test --lib live_check -- --ignored --nocapture`.
     #[test]
     #[ignore = "reaches GitHub: run by hand"]
     fn live_check_reads_the_latest_release() {
-        let json = fetch_json(&agent(), LATEST_URL).expect("GitHub answers");
+        let json = fetch_json(&agent(Arc::default()), LATEST_URL).expect("GitHub answers");
         let release = parse_release(&json);
         println!("{release:?}");
         assert!(release.is_some());
