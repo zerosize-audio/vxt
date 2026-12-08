@@ -28,7 +28,7 @@ xattr -dr com.apple.quarantine ~/Library/Audio/Plug-Ins/VST3/"VXT Emulator.vst3"
 
 1. Open Roland's [V-Synth XT updates page](https://www.roland.com/global/support/by_product/v-synth_xt/updates_drivers/).
 2. Download **V-Synth XT System Update Version 2.02 (PC)**. You get `VSYNTHXTv202.zip`. Take the PC one even on a Mac: the Mac download is a StuffIt archive, and the plugin reads the ZIP.
-3. In the plugin, open SETUP (the gear icon), click **CHOOSE…** next to PACKAGE and pick the ZIP. Don't unzip it.
+3. In the plugin, open SETUP (the gear icon), click **CHOOSE…** next to PACKAGE and pick the ZIP. Don't unzip it. The choice is remembered for new plugin instances too.
 
 The first start boots the OS from scratch, which takes about a minute. After that a snapshot is cached and the plugin is up in under a second. The very first note of a session can take a couple of seconds while the emulator warms up.
 

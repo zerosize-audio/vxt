@@ -33,6 +33,7 @@ use vxt_engine::controllers::Controller;
 use vxt_engine::p00::{self, P00Error, PatchFile, PatchLoadResult, FILE_LEN};
 use vxt_engine::{syx, CardMode, PanelInput, Stats, Status, Switch, SynthCatalog, ENGINE_RATE};
 
+use crate::config;
 use crate::controller::{self, ControllerEdit};
 use crate::gain::{self, Gain, GainEdit};
 use crate::hub::{Hub, Snapshot};
@@ -1309,10 +1310,21 @@ fn poll_choose_package(ctx: &egui::Context, state: &mut State) {
     }
 }
 
-/// Save the package path in the plugin state and restart the engine on it.
+/// Save the package path in the plugin state and restart the engine on it. The path also becomes
+/// the default for new instances (`config.txt`), because the state only lives in this project.
 fn apply_package(state: &mut State, path: &Path) {
     if let Ok(mut saved) = state.params.package_path.lock() {
         *saved = path.to_string_lossy().into_owned();
+    }
+    // A tiny write on this thread, no worker, so nothing outlives the plugin's `Drop`. A failure
+    // or a path the file can't hold (`#`, edge spaces) is not the user's problem: this instance
+    // keeps the path in its state either way.
+    if let Some(dir) = config::app_support_dir() {
+        match config::save_package(&dir, path) {
+            Ok(true) => {}
+            Ok(false) => nih_plug::nih_log!("package path can't be stored in config.txt, kept in this instance only"),
+            Err(e) => nih_plug::nih_log!("could not save the package path to config.txt: {e}"),
+        }
     }
     state.hub.set_package(path);
 }

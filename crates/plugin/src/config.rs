@@ -55,6 +55,68 @@ pub fn read_config_package(path: &Path) -> Option<PathBuf> {
     parse_config_package(&text)
 }
 
+/// `text` with the active `package` line set to `path`, or `None` when `path` can't be read back.
+///
+/// The first uncommented `package` line is replaced in place; with none, a line is appended.
+/// Everything else (comments, other keys, blank lines, order, line endings) stays as it was.
+/// The parser cuts at `#` and trims, so a path with `#`, edge whitespace or a line break would be
+/// read back as a different path; the caller then keeps the path in the instance only.
+#[must_use]
+pub fn with_package_line(text: &str, path: &Path) -> Option<String> {
+    let path = path.to_str()?;
+    if path.is_empty() || path.trim() != path || path.contains(['#', '\n', '\r']) {
+        return None;
+    }
+    let eol = if text.contains("\r\n") { "\r\n" } else { "\n" };
+    let new_line = format!("package = {path}");
+    let mut out = String::with_capacity(text.len() + new_line.len() + 2);
+    let mut replaced = false;
+    for raw in text.split_inclusive('\n') {
+        let body = raw.trim_end_matches(['\n', '\r']);
+        let active_package = !replaced
+            && body.split('#').next().and_then(|l| l.split_once('=')).is_some_and(|(k, _)| k.trim() == "package");
+        if active_package {
+            out.push_str(&new_line);
+            out.push_str(&raw[body.len()..]);
+            replaced = true;
+        } else {
+            out.push_str(raw);
+        }
+    }
+    if !replaced {
+        if !out.is_empty() && !out.ends_with('\n') {
+            out.push_str(eol);
+        }
+        out.push_str(&new_line);
+        out.push_str(eol);
+    }
+    Some(out)
+}
+
+/// Make `path` the default package for new instances: set the `package` line of `dir/config.txt`.
+///
+/// Returns `Ok(false)` when the path can't round-trip through the file (nothing is written).
+/// The file is written to a temporary neighbour and renamed over `config.txt`, so a crash or a
+/// second instance writing at the same time never leaves a half-written file.
+///
+/// # Errors
+/// Any I/O error from creating the folder or writing the file.
+pub fn save_package(dir: &Path, path: &Path) -> std::io::Result<bool> {
+    let file = dir.join("config.txt");
+    // A missing or unreadable file is treated as empty; the write below reports real problems.
+    let old = fs::read_to_string(&file).unwrap_or_default();
+    let Some(new) = with_package_line(&old, path) else {
+        return Ok(false);
+    };
+    fs::create_dir_all(dir)?;
+    let tmp = dir.join(format!("config.txt.{}.tmp", std::process::id()));
+    let result = fs::write(&tmp, new).and_then(|()| fs::rename(&tmp, &file));
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    result.map(|()| true)
+}
+
 fn parse_config_package(text: &str) -> Option<PathBuf> {
     text.lines().find_map(|line| {
         let line = line.split('#').next()?.trim();
@@ -82,5 +144,65 @@ mod tests {
     #[test]
     fn persisted_path_wins() {
         assert_eq!(resolve_package("  /tmp/a.zip "), Some(PathBuf::from("/tmp/a.zip")));
+    }
+
+    #[test]
+    fn package_line_is_added_to_empty_text() {
+        assert_eq!(with_package_line("", Path::new("/a/b.zip")).as_deref(), Some("package = /a/b.zip\n"));
+    }
+
+    #[test]
+    fn package_line_replaces_the_active_one_and_keeps_the_rest() {
+        let text = "# header\nfoo = 1\n\npackage = /old.zip # note\nbar = 2\npackage = /second.zip\n";
+        let new = with_package_line(text, Path::new("/new.zip")).unwrap();
+        assert_eq!(new, "# header\nfoo = 1\n\npackage = /new.zip\nbar = 2\npackage = /second.zip\n");
+        assert_eq!(parse_config_package(&new), Some(PathBuf::from("/new.zip")));
+    }
+
+    #[test]
+    fn commented_package_line_is_kept_and_a_new_one_appended() {
+        let text = "# package = /old.zip\nfoo = 1";
+        let new = with_package_line(text, Path::new("/new.zip")).unwrap();
+        assert_eq!(new, "# package = /old.zip\nfoo = 1\npackage = /new.zip\n");
+        assert_eq!(parse_config_package(&new), Some(PathBuf::from("/new.zip")));
+    }
+
+    #[test]
+    fn crlf_endings_are_kept() {
+        let new = with_package_line("a = 1\r\npackage = /x\r\n", Path::new("/y")).unwrap();
+        assert_eq!(new, "a = 1\r\npackage = /y\r\n");
+        let new = with_package_line("a = 1\r\n", Path::new("/y")).unwrap();
+        assert_eq!(new, "a = 1\r\npackage = /y\r\n");
+    }
+
+    #[test]
+    fn windows_path_round_trips() {
+        let path = Path::new(r"C:\Users\Some One\My Files\VSYNTHXTv202.zip");
+        let new = with_package_line("", path).unwrap();
+        assert_eq!(parse_config_package(&new).as_deref(), Some(path));
+    }
+
+    #[test]
+    fn path_that_cannot_round_trip_gives_none() {
+        assert_eq!(with_package_line("", Path::new("/a#b/x.zip")), None);
+        assert_eq!(with_package_line("", Path::new(" /x.zip")), None);
+        assert_eq!(with_package_line("", Path::new("/x.zip ")), None);
+        assert_eq!(with_package_line("", Path::new("")), None);
+    }
+
+    #[test]
+    fn save_package_creates_folder_and_replaces_the_line() {
+        let root = std::env::temp_dir().join(format!("vxt-config-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let dir = root.join("nested");
+        assert!(save_package(&dir, Path::new("/one.zip")).unwrap());
+        assert_eq!(read_config_package(&dir.join("config.txt")), Some(PathBuf::from("/one.zip")));
+        assert!(save_package(&dir, Path::new("/two.zip")).unwrap());
+        let text = fs::read_to_string(dir.join("config.txt")).unwrap();
+        assert_eq!(text, "package = /two.zip\n");
+        assert!(!save_package(&dir, Path::new("/bad#.zip")).unwrap());
+        assert_eq!(fs::read_to_string(dir.join("config.txt")).unwrap(), text);
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1, "no temporary file is left behind");
+        let _ = fs::remove_dir_all(&root);
     }
 }

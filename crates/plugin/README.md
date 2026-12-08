@@ -46,14 +46,20 @@ Rescan plugins in your DAW afterwards.
 The package path is looked up in this order:
 
 1. The plugin's persisted state (`package-path`). The editor's "Choose package..." button sets it and
-   restarts the engine on the new package.
+   restarts the engine on the new package. It also writes the path to `config.txt` (see 3), so new
+   plugin instances find the package without asking again. A project that already saved a path keeps it.
 2. The environment variable `VXT_PACKAGE`, for example `export VXT_PACKAGE=/path/to/VSYNTHXTv202.zip`.
    Note that a DAW started from the Dock does not inherit shell variables; use the config file for that.
-3. The config file `~/Library/Application Support/VXT Emulator/config.txt` containing one line:
+3. The config file `config.txt` in the application support folder, containing one line:
 
    ```text
    package = /path/to/VSYNTHXTv202.zip
    ```
+
+   The folder is `~/Library/Application Support/VXT Emulator/` on macOS, `%APPDATA%\VXT Emulator\` on
+   Windows and `$XDG_DATA_HOME/VXT Emulator/` (default `~/.local/share/VXT Emulator/`) on Linux. Other
+   lines and comments in the file are kept. A path containing `#` or leading/trailing spaces can't be
+   stored there, so it stays in the instance only.
 
 Boot snapshots are cached in `~/Library/Application Support/VXT Emulator/cache/`. The file name is the
 SHA-256 of the ZIP and the snapshot format version, so a different package gets its own snapshot.
