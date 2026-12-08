@@ -72,6 +72,9 @@ png = "0.17"
 # CLAP types at the revision nih-plug uses.
 libloading = "0.8"
 clap-sys = { git = "https://github.com/micahrj/clap-sys.git", rev = "25d7f53fdb6363ad63fbd80049cb7a42a97ac156" }
+# The UI stall probe's VST3 host mode (examples/ui_stall_probe/vst3.rs): the VST3 interfaces, from the
+# same source and commit nih-plug's VST3 wrapper is built against (see Cargo.lock).
+vst3-sys = { git = "https://github.com/robbert-vdh/vst3-sys.git", branch = "fix/drop-box-from-raw" }
 
 [target.'cfg(unix)'.dev-dependencies]
 # The unload smoke host asks the loader whether the library is still mapped after the unload.

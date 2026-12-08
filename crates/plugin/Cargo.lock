@@ -4202,6 +4202,7 @@ dependencies = [
  "rubato",
  "serde_json",
  "ureq",
+ "vst3-sys",
  "vxt-engine",
  "windows-sys 0.61.2",
 ]

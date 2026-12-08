@@ -1,15 +1,18 @@
 name: cpu-profile
 
 # Issue #4 ("GUI becomes unresponsive", Maschine 2 / Windows 10): the UI stall probe
-# (crates/plugin/examples/ui_stall_probe.rs) hosts the CLAP build on Windows, opens its editor in a
-# Win32 window when the runner has OpenGL 3.2, drives it with synthetic input and measures how long
-# the host's UI thread could not answer, the main-thread plugin calls, the engine state and whether
-# input reaches the plugin. Cases: no package, a folder as the package (the reporter's earlier
-# mistake), the real OS with an empty cache (cold first boot) and again (warm), then the fixes'
-# proof on the warm cache: mouse capture taken mid-drag and large host blocks (latency restarts).
-# The OS package is downloaded from Roland at run time and checked by SHA-256; it, the cache folders
-# and the boot snapshot built from it stay on the runner and are never cached or uploaded. Only the
-# probe's text output is uploaded.
+# (crates/plugin/examples/ui_stall_probe.rs) hosts the plugin on Windows as Maschine 2 does, the VST3
+# build (ui_stall_probe/vst3.rs) and, as a cross-check with the earlier runs, the CLAP build. It
+# opens the editor in a Win32 window when the runner has OpenGL 3.2, drives it with synthetic input
+# and measures how long the host's UI thread could not answer, the main-thread plugin calls, the
+# restarts the plugin asks for, the engine state and whether input reaches the plugin. Two builds
+# are compared: base = release 0.1.9 (the plugin's sources, vendored baseview and README as at
+# e524ad1) and fix = this tree. Cases, on one cache the first (cold) run fills: per build, warm,
+# mouse capture taken mid-drag, 4096-frame blocks at 44.1 kHz (the latency restart loop), large and
+# varying blocks, 512-frame blocks, and a state load (`setState`) every 5 s while processing.
+# The OS package is downloaded from Roland at run time and checked by SHA-256; it, the bundles, the
+# cache folder and the boot snapshot built from it stay on the runner and are never cached or
+# uploaded. Only the probe's text output is uploaded.
 on:
   workflow_dispatch:
     inputs:
@@ -49,6 +52,9 @@ jobs:
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
+        with:
+          # The base build is restored from release 0.1.9's commit.
+          fetch-depth: 0
 
       - uses: dtolnay/rust-toolchain@stable
 
@@ -72,15 +78,31 @@ jobs:
             exit 1
           fi
 
-      - name: Build the bundle and the probe
+      - name: Build the probe and the two bundles (base = 0.1.9, fix = this tree)
         working-directory: crates/plugin
+        env:
+          BASE: e524ad1
         run: |
           set -euo pipefail
-          cargo xtask bundle vxt-plugin --release
+          mkdir -p "$RUNNER_TEMP/probe" "$RUNNER_TEMP/fix" "$RUNNER_TEMP/base"
+          # The probe once, from this tree; it hosts either bundle.
           cargo build --release --example ui_stall_probe
-          mkdir -p "$RUNNER_TEMP/probe"
           cp target/release/examples/ui_stall_probe.exe "$RUNNER_TEMP/probe/"
-          cp -R "target/bundled/VXT Emulator.clap" "$RUNNER_TEMP/probe/"
+          # fix: this tree.
+          cargo xtask bundle vxt-plugin --release
+          cp -R "target/bundled/VXT Emulator.vst3" "target/bundled/VXT Emulator.clap" "$RUNNER_TEMP/fix/"
+          # base: 0.1.9. The fix is exactly this diff (the capture fix in the vendored baseview, the
+          # restart-loop fix in buffer.rs and lib.rs, their README notes): restore those paths as
+          # they were at 0.1.9 and drop the file the fix added.
+          git diff --stat "$BASE" HEAD -- src vendor README.md
+          git checkout "$BASE" -- src vendor/baseview README.md
+          rm vendor/baseview/src/capture.rs
+          git status --short
+          cargo xtask bundle vxt-plugin --release
+          cp -R "target/bundled/VXT Emulator.vst3" "target/bundled/VXT Emulator.clap" "$RUNNER_TEMP/base/"
+          # Back to this tree.
+          git checkout HEAD -- src vendor/baseview README.md
+          git status --short
 
       - name: Software OpenGL (Mesa llvmpipe, pinned)
         # The runner's display driver has no OpenGL 3.2, and baseview needs it for the editor. Mesa's
@@ -114,40 +136,45 @@ jobs:
           out="$RUNNER_TEMP/out"
           mkdir -p "$out"
           probe="$RUNNER_TEMP/probe/ui_stall_probe.exe"
-          bundle="$(cygpath -w "$RUNNER_TEMP/probe/VXT Emulator.clap")"
           zip="$(cygpath -w "$RUNNER_TEMP/os/VSYNTHXTv202.zip")"
-          # A fresh, empty APPDATA per cache: the plugin's cache is %APPDATA%\VXT Emulator\cache.
-          appdata() { mkdir -p "$RUNNER_TEMP/appdata-$1"; cygpath -w "$RUNNER_TEMP/appdata-$1"; }
-          # The reporter's mistake: a folder (here with the probe's files in it) as the package.
-          mkdir -p "$RUNNER_TEMP/folder-package"
-          cp "$probe" "$RUNNER_TEMP/folder-package/"
-          folder="$(cygpath -w "$RUNNER_TEMP/folder-package")"
+          vst3() { cygpath -w "$RUNNER_TEMP/$1/VXT Emulator.vst3"; }
+          clap() { cygpath -w "$RUNNER_TEMP/$1/VXT Emulator.clap"; }
+          # One fresh, empty APPDATA for every case (the plugin's cache is %APPDATA%\VXT Emulator\cache),
+          # filled by the cold run.
+          mkdir -p "$RUNNER_TEMP/appdata"
+          appdata="$(cygpath -w "$RUNNER_TEMP/appdata")"
           broken=0
           run() {
             local name=$1; shift
             echo "== $name: $*" | tee "$out/$name.txt"
             # The probe ends itself; the timeout only catches a host that never comes back.
-            timeout 1200 "$@" >> "$out/$name.txt" 2>&1
+            timeout 1200 env VXT_PACKAGE="$zip" APPDATA="$appdata" "$probe" "$@" >> "$out/$name.txt" 2>&1
             local code=$?
             echo "RESULT case=$name exit=$code" | tee -a "$out/$name.txt"
-            grep -E '^probe: (RESULT|ready|summary)|^phases: READY|stall' "$out/$name.txt" | tail -5
+            grep -E '^probe: (RESULT|ready|summary|host callbacks|setState x)|^phases: READY|stall' "$out/$name.txt" | tail -6
             # 0 = no stall, 1 = stall, 3 = main thread never came back; anything else is a broken run.
             case $code in 0|1|3) ;; *) broken=1 ;; esac
           }
           gpu() { powershell -NoProfile -Command "Get-CimInstance Win32_VideoController | Format-List Name,DriverVersion"; nproc; }
           gpu > "$out/runner.txt" 2>&1
-          run nopkg env -u VXT_PACKAGE APPDATA="$(appdata nopkg)" "$probe" "$bundle" --seconds 30
-          run folder env VXT_PACKAGE="$folder" APPDATA="$(appdata folder)" "$probe" "$bundle" --seconds 30
-          cold="$(appdata cold)"
-          run cold env VXT_PACKAGE="$zip" APPDATA="$cold" "$probe" "$bundle" --seconds "$COLD_SECONDS"
-          run warm env VXT_PACKAGE="$zip" APPDATA="$cold" "$probe" "$bundle" --seconds "$WARM_SECONDS"
-          # Extra cases on the warm cache: mouse capture taken mid-drag, a host with large and varying
-          # blocks, 4096-frame blocks at 44.1 kHz (the latency restart loop: every block above ~3776
-          # frames at 44.1 kHz raises the latency after `initialize` reset it), and 1024-frame blocks.
-          run capture env VXT_PACKAGE="$zip" APPDATA="$cold" "$probe" "$bundle" --seconds 30 --capture-steal
-          run vary8192 env VXT_PACKAGE="$zip" APPDATA="$cold" "$probe" "$bundle" --seconds 45 --block vary --max-block 8192
-          run block4096-44k env VXT_PACKAGE="$zip" APPDATA="$cold" "$probe" "$bundle" --seconds 30 --block 4096 --rate 44100
-          run block1024 env VXT_PACKAGE="$zip" APPDATA="$cold" "$probe" "$bundle" --seconds 30 --block 1024
+          run cold "$(vst3 fix)" --seconds "$COLD_SECONDS"
+          for b in base fix; do
+            bundle="$(vst3 "$b")"
+            run "$b-warm" "$bundle" --seconds "$WARM_SECONDS"
+            # Mouse capture taken from the editor mid-drag (the capture fix).
+            run "$b-capture" "$bundle" --seconds 30 --capture-steal
+            # 4096-frame blocks at 44.1 kHz: in 0.1.9 every block above ~3776 frames raised the
+            # latency after `initialize` reset it, so each restart asked for the next (the
+            # restart-loop fix).
+            run "$b-block4096-44k" "$bundle" --seconds 30 --block 4096 --rate 44100
+            run "$b-vary8192" "$bundle" --seconds 45 --block vary --max-block 8192
+            run "$b-block512" "$bundle" --seconds 30 --block 512
+            # A host loading state while processing (preset, undo, project switch): VST3 `setState`
+            # runs `initialize` again on the host's main thread.
+            run "$b-setstate" "$bundle" --seconds 60 --set-state-every 5
+          done
+          # The CLAP build, as a cross-check with the earlier runs.
+          run fix-capture-clap "$(clap fix)" --seconds 30 --capture-steal
           exit $broken
 
       - uses: actions/upload-artifact@v4

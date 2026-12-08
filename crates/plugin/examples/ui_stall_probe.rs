@@ -26,6 +26,12 @@
 //! deactivates and activates the plugin again on the main thread, `request_callback` calls
 //! `on_main_thread`, `request_resize` resizes the window and calls `set_size`; each is counted.
 //!
+//! It also hosts the **VST3** build (what Maschine 2 loads), chosen by a `.vst3` bundle or
+//! `--format vst3`: the same window, message loop, clock, measurements, input and lines, with the
+//! VST3 lifecycle and host interfaces instead of CLAP's (see `ui_stall_probe/vst3.rs`). There a
+//! `restartComponent` with `kLatencyChanged` or `kIoChanged` is the restart request, done as a strict
+//! host does on its main thread, and `--set-state-every` loads the last saved state while processing.
+//!
 //! One line is printed per second and a summary at the end. The exit code is 1 if the main thread
 //! stalled longer than `--stall-ms` (default 500) at any point, else 0.
 //!
@@ -33,6 +39,11 @@
 //! cargo build --release --example ui_stall_probe
 //! cargo xtask bundle vxt-plugin --release
 //! VXT_PACKAGE=/path/VSYNTHXTv202.zip target/release/examples/ui_stall_probe [BUNDLE] [options]
+//!   BUNDLE             the .clap or .vst3 bundle (default: target/bundled/VXT Emulator.clap, or
+//!                      .vst3 with --format vst3)
+//!   --format F         clap or vst3 (default: from the bundle's extension)
+//!   --set-state-every S  VST3: every S seconds load the last saved state (component `setState`)
+//!                      on the main thread while processing, and time it
 //!   --seconds N        run time (default 60)
 //!   --block B          512 (default), 1024, or vary (sizes from 64 up to --max-block)
 //!   --max-block N      the host's maximum block (default: the block, or 1024 for vary)
@@ -64,6 +75,9 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::thread::ThreadId;
 use std::time::{Duration, Instant};
+
+#[path = "ui_stall_probe/vst3.rs"]
+mod vst3;
 
 use clap_sys::audio_buffer::clap_audio_buffer;
 use clap_sys::entry::clap_plugin_entry;
@@ -137,10 +151,29 @@ impl Blocks {
     }
 }
 
+/// The plugin format hosted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Format {
+    Clap,
+    Vst3,
+}
+
+impl Format {
+    const fn name(self) -> &'static str {
+        match self {
+            Self::Clap => "clap",
+            Self::Vst3 => "vst3",
+        }
+    }
+}
+
 #[derive(Debug)]
 #[allow(clippy::struct_excessive_bools)]
 struct Options {
     bundle: PathBuf,
+    format: Format,
+    /// VST3: load the last saved state this often, while processing.
+    set_state_every: Option<Duration>,
     seconds: u64,
     blocks: Blocks,
     max_block: u32,
@@ -154,14 +187,16 @@ struct Options {
     phases: bool,
 }
 
-fn default_bundle() -> PathBuf {
+fn default_bundle(format: Format) -> PathBuf {
     let target = std::env::var_os("CARGO_TARGET_DIR").map_or_else(|| PathBuf::from("target"), PathBuf::from);
-    target.join("bundled").join("VXT Emulator.clap")
+    target.join("bundled").join(format!("VXT Emulator.{}", format.name()))
 }
 
 fn parse_options() -> Result<Options, String> {
     let mut o = Options {
-        bundle: default_bundle(),
+        bundle: PathBuf::new(),
+        format: Format::Clap,
+        set_state_every: None,
         seconds: 60,
         blocks: Blocks::Fixed(512),
         max_block: 0,
@@ -176,8 +211,24 @@ fn parse_options() -> Result<Options, String> {
     let number = |v: Option<std::ffi::OsString>, what: &str| -> Result<u64, String> {
         v.and_then(|v| v.to_str().and_then(|s| s.parse().ok())).ok_or_else(|| format!("{what} needs a number"))
     };
+    let mut bundle = None;
+    let mut format = None;
     while let Some(arg) = args.next() {
         match arg.to_str() {
+            Some("--format") => {
+                format = Some(match args.next().as_ref().and_then(|v| v.to_str()) {
+                    Some("clap") => Format::Clap,
+                    Some("vst3") => Format::Vst3,
+                    _ => return Err("--format needs clap or vst3".into()),
+                });
+            }
+            Some("--set-state-every") => {
+                let every = number(args.next(), "--set-state-every")?;
+                if every == 0 {
+                    return Err("--set-state-every needs at least 1 second".into());
+                }
+                o.set_state_every = Some(Duration::from_secs(every));
+            }
             Some("--seconds") => o.seconds = number(args.next(), "--seconds")?,
             Some("--block") => {
                 o.blocks = match args.next().as_ref().and_then(|v| v.to_str()) {
@@ -198,8 +249,18 @@ fn parse_options() -> Result<Options, String> {
             Some("--old-placement") => o.old_placement = true,
             Some("--phases") => o.phases = true,
             Some(s) if s.starts_with("--") => return Err(format!("unknown option {s}")),
-            _ => o.bundle = PathBuf::from(arg),
+            _ => bundle = Some(PathBuf::from(arg)),
         }
+    }
+    let by_extension = bundle.as_ref().map(|b| if b.extension().is_some_and(|e| e.eq_ignore_ascii_case("vst3")) { Format::Vst3 } else { Format::Clap });
+    o.format = match (format, by_extension) {
+        (Some(f), Some(b)) if f != b => return Err(format!("--format {} does not match the bundle {}", f.name(), bundle.unwrap_or_default().display())),
+        (Some(f), _) | (None, Some(f)) => f,
+        (None, None) => Format::Clap,
+    };
+    o.bundle = bundle.unwrap_or_else(|| default_bundle(o.format));
+    if o.set_state_every.is_some() && o.format != Format::Vst3 {
+        return Err("--set-state-every is for the VST3 mode".into());
     }
     if o.max_block == 0 {
         o.max_block = match o.blocks {
@@ -243,6 +304,8 @@ enum Msg {
     /// Step `n` of drag number `attempt`.
     Input { attempt: u32, step: u32 },
     HostParam,
+    /// VST3: load the last saved state (`--set-state-every`).
+    SetState,
     Quit,
 }
 
@@ -258,6 +321,20 @@ struct Shared {
     resize_requests: AtomicU64,
     gui_closed: AtomicU64,
     marked_dirty: AtomicU64,
+    /// VST3 `restartComponent` calls: all, by flag, those made while the main thread was inside a
+    /// lifecycle or state call into the plugin (nested), and those made off the main thread.
+    vst3_restart_calls: AtomicU64,
+    vst3_restart_io: AtomicU64,
+    vst3_restart_param_values: AtomicU64,
+    vst3_restart_other: AtomicU64,
+    vst3_restart_nested: AtomicU64,
+    vst3_restart_off_main: AtomicU64,
+    /// VST3 `IComponentHandler` edits from the plugin.
+    vst3_begin_edits: AtomicU64,
+    vst3_perform_edits: AtomicU64,
+    vst3_end_edits: AtomicU64,
+    /// The main thread is inside a VST3 lifecycle or state call into the plugin.
+    in_plugin_call: AtomicBool,
     callback_pending: AtomicBool,
     restart_pending: AtomicBool,
     /// Main -> audio: stop processing (for a restart). Audio -> main: it has stopped.
@@ -306,6 +383,16 @@ impl Shared {
             resize_requests: AtomicU64::new(0),
             gui_closed: AtomicU64::new(0),
             marked_dirty: AtomicU64::new(0),
+            vst3_restart_calls: AtomicU64::new(0),
+            vst3_restart_io: AtomicU64::new(0),
+            vst3_restart_param_values: AtomicU64::new(0),
+            vst3_restart_other: AtomicU64::new(0),
+            vst3_restart_nested: AtomicU64::new(0),
+            vst3_restart_off_main: AtomicU64::new(0),
+            vst3_begin_edits: AtomicU64::new(0),
+            vst3_perform_edits: AtomicU64::new(0),
+            vst3_end_edits: AtomicU64::new(0),
+            in_plugin_call: AtomicBool::new(false),
             callback_pending: AtomicBool::new(false),
             restart_pending: AtomicBool::new(false),
             pause: AtomicBool::new(false),
@@ -405,11 +492,21 @@ unsafe extern "C" fn host_get_extension(_host: *const clap_host, id: *const c_ch
     }
 }
 
-unsafe extern "C" fn host_request_restart(_host: *const clap_host) {
+/// The plugin asks for a restart (CLAP `request_restart`, VST3 `restartComponent` with a latency or
+/// IO change): counted, and done later on the main thread, once for any number of requests.
+fn request_restart() {
     SHARED.restart_requests.fetch_add(1, Ordering::Relaxed);
     if !SHARED.restart_pending.swap(true, Ordering::AcqRel) && !post(Msg::Restart) {
         SHARED.restart_pending.store(false, Ordering::Release);
     }
+}
+
+fn on_main_thread() -> bool {
+    SHARED.main_thread.get() == Some(&std::thread::current().id())
+}
+
+unsafe extern "C" fn host_request_restart(_host: *const clap_host) {
+    request_restart();
 }
 
 unsafe extern "C" fn host_request_process(_host: *const clap_host) {}
@@ -457,7 +554,7 @@ unsafe extern "C" fn host_gui_closed(_host: *const clap_host, _was_destroyed: bo
 }
 
 unsafe extern "C" fn host_is_main_thread(_host: *const clap_host) -> bool {
-    SHARED.main_thread.get() == Some(&std::thread::current().id())
+    on_main_thread()
 }
 
 unsafe extern "C" fn host_is_audio_thread(_host: *const clap_host) -> bool {
@@ -580,12 +677,93 @@ fn param_event(param_id: clap_id, value: f64) -> InEvent {
     })
 }
 
-#[allow(
-    clippy::cast_possible_truncation,
-    clippy::cast_sign_loss,
-    clippy::cast_precision_loss,
-    reason = "frame counts and note times of a run of minutes"
-)]
+/// A note that starts or ends in a block.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Note {
+    On,
+    Off,
+}
+
+/// The audio side both formats share: the block sizes, the note schedule, real-time pacing and the
+/// per-block numbers the main thread reads.
+struct AudioClock {
+    blocks: Blocks,
+    max_block: u32,
+    /// Blocks started, the current one included.
+    index: u64,
+    frames_done: u64,
+    note_every: u64,
+    note_len: u64,
+    note_held: bool,
+    deadline: Instant,
+}
+
+impl AudioClock {
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "note times of a run of minutes, in frames")]
+    fn new(blocks: Blocks, max_block: u32) -> Self {
+        Self {
+            blocks,
+            max_block,
+            index: 0,
+            frames_done: 0,
+            note_every: (NOTE_EVERY_SECS * sample_rate()) as u64,
+            note_len: (NOTE_SECS * sample_rate()) as u64,
+            note_held: false,
+            deadline: Instant::now(),
+        }
+    }
+
+    /// The next block's size, and the note that starts or ends in it: a note from 1 s on, every 10 s.
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "the sample rate in frames")]
+    fn next_block(&mut self) -> (u32, Option<Note>) {
+        let n = self.blocks.size(self.index, self.max_block).max(1);
+        self.index += 1;
+        let second = sample_rate() as u64;
+        let phase = (self.frames_done + self.note_every - second) % self.note_every;
+        let note = if !self.note_held && self.frames_done >= second && phase < u64::from(n) {
+            self.note_held = true;
+            Some(Note::On)
+        } else if self.note_held && phase >= self.note_len && phase < self.note_len + u64::from(n) {
+            self.note_held = false;
+            Some(Note::Off)
+        } else {
+            None
+        };
+        (n, note)
+    }
+
+    /// The pause is over: pace from now.
+    fn resume(&mut self) {
+        self.deadline = Instant::now();
+    }
+
+    /// Book one `process` call of `n` frames that took `took` and peaked at `peak`, then sleep
+    /// until the block's real-time end.
+    fn finish_block(&mut self, n: u32, took: Duration, peak: f32) {
+        let budget = Duration::from_secs_f64(f64::from(n) / sample_rate());
+        SHARED.process_max_ns.fetch_max(nanos(took), Ordering::Relaxed);
+        if took > budget {
+            SHARED.process_over.fetch_add(1, Ordering::Relaxed);
+        }
+        SHARED.peak_bits.fetch_max(peak.to_bits(), Ordering::Relaxed);
+        SHARED.blocks.fetch_add(1, Ordering::Relaxed);
+        self.frames_done += u64::from(n);
+        self.deadline += budget;
+        let now = Instant::now();
+        if self.deadline > now {
+            std::thread::sleep(self.deadline - now);
+        } else if now - self.deadline > Duration::from_millis(200) {
+            self.deadline = now;
+        }
+    }
+}
+
+/// The peak of the first `n` frames of a stereo output.
+fn peak(left: &[f32], right: &[f32], n: u32) -> f32 {
+    let n = usize::try_from(n).unwrap_or(usize::MAX).min(left.len()).min(right.len());
+    left[..n].iter().chain(&right[..n]).fold(0.0f32, |m, s| m.max(s.abs()))
+}
+
 fn audio_thread(plugin: PluginPtr, blocks: Blocks, max_block: u32) {
     let _ = SHARED.audio_thread.set(std::thread::current().id());
     let plugin = plugin.0;
@@ -606,13 +784,8 @@ fn audio_thread(plugin: PluginPtr, blocks: Blocks, max_block: u32) {
         clap_audio_buffer { data32: out_ptrs.as_mut_ptr(), data64: ptr::null_mut(), channel_count: 2, latency: 0, constant_mask: 0 };
     let mut events: Vec<InEvent> = Vec::with_capacity(16);
     let out_events = clap_output_events { ctx: ptr::null_mut(), try_push: Some(out_events_push) };
-    let note_every = (NOTE_EVERY_SECS * sample_rate()) as u64;
-    let note_len = (NOTE_SECS * sample_rate()) as u64;
+    let mut clock = AudioClock::new(blocks, max_block);
     let mut processing = false;
-    let mut frames_done: u64 = 0;
-    let mut index: u64 = 0;
-    let mut note_held = false;
-    let mut deadline = Instant::now();
     while !SHARED.stop_audio.load(Ordering::Acquire) {
         if SHARED.pause.load(Ordering::Acquire) {
             if processing {
@@ -622,7 +795,7 @@ fn audio_thread(plugin: PluginPtr, blocks: Blocks, max_block: u32) {
             }
             SHARED.paused.store(true, Ordering::Release);
             std::thread::sleep(Duration::from_millis(1));
-            deadline = Instant::now();
+            clock.resume();
             continue;
         }
         SHARED.paused.store(false, Ordering::Release);
@@ -634,17 +807,12 @@ fn audio_thread(plugin: PluginPtr, blocks: Blocks, max_block: u32) {
             }
             processing = true;
         }
-        let n = blocks.size(index, max_block).max(1);
-        index += 1;
+        let (n, note_now) = clock.next_block();
         events.clear();
-        // A note from 1 s on, every 10 s.
-        let phase = (frames_done + note_every - (sample_rate() as u64)) % note_every;
-        if !note_held && frames_done >= sample_rate() as u64 && phase < u64::from(n) {
-            events.push(note(CLAP_EVENT_NOTE_ON, 0.8));
-            note_held = true;
-        } else if note_held && phase >= note_len && phase < note_len + u64::from(n) {
-            events.push(note(CLAP_EVENT_NOTE_OFF, 0.0));
-            note_held = false;
+        match note_now {
+            Some(Note::On) => events.push(note(CLAP_EVENT_NOTE_ON, 0.8)),
+            Some(Note::Off) => events.push(note(CLAP_EVENT_NOTE_OFF, 0.0)),
+            None => {}
         }
         if let Ok(mut queued) = SHARED.host_params.try_lock() {
             events.extend(queued.drain(..).map(|(id, value)| param_event(id, value)));
@@ -652,7 +820,7 @@ fn audio_thread(plugin: PluginPtr, blocks: Blocks, max_block: u32) {
         let in_events =
             clap_input_events { ctx: ptr::from_mut(&mut events).cast(), size: Some(in_events_size), get: Some(in_events_get) };
         let call = clap_process {
-            steady_time: i64::try_from(frames_done).unwrap_or(i64::MAX),
+            steady_time: i64::try_from(clock.frames_done).unwrap_or(i64::MAX),
             frames_count: n,
             transport: ptr::null(),
             audio_inputs: &raw const input,
@@ -667,24 +835,9 @@ fn audio_thread(plugin: PluginPtr, blocks: Blocks, max_block: u32) {
         let status = unsafe { process(plugin, &raw const call) };
         let took = t0.elapsed();
         if status == CLAP_PROCESS_ERROR {
-            eprintln!("probe: process returned an error at block {index}");
+            eprintln!("probe: process returned an error at block {}", clock.index);
         }
-        let budget = Duration::from_secs_f64(f64::from(n) / sample_rate());
-        SHARED.process_max_ns.fetch_max(nanos(took), Ordering::Relaxed);
-        if took > budget {
-            SHARED.process_over.fetch_add(1, Ordering::Relaxed);
-        }
-        let peak = out_l[..n as usize].iter().chain(&out_r[..n as usize]).fold(0.0f32, |m, s| m.max(s.abs()));
-        SHARED.peak_bits.fetch_max(peak.to_bits(), Ordering::Relaxed);
-        SHARED.blocks.fetch_add(1, Ordering::Relaxed);
-        frames_done += u64::from(n);
-        deadline += budget;
-        let now = Instant::now();
-        if deadline > now {
-            std::thread::sleep(deadline - now);
-        } else if now - deadline > Duration::from_millis(200) {
-            deadline = now;
-        }
+        clock.finish_block(n, took, peak(&out_l, &out_r, n));
     }
     if processing {
         // SAFETY: on the audio thread, while processing.
@@ -696,12 +849,13 @@ fn audio_thread(plugin: PluginPtr, blocks: Blocks, max_block: u32) {
 // The clock thread: pings, ticks, saves and input, posted to the main thread
 
 #[allow(clippy::cast_possible_truncation, reason = "a stall of a run of minutes, in ms")]
-fn clock_thread(seconds: u64, stall: Duration, input: bool) {
+fn clock_thread(seconds: u64, stall: Duration, input: bool, set_state_every: Option<Duration>) {
     let start = Instant::now();
     let end = start + Duration::from_secs(seconds);
     let mut next_ping = start;
     let mut next_tick = start + Duration::from_secs(1);
     let mut next_save = start + SAVE_EVERY;
+    let mut next_set_state = set_state_every.map(|every| start + every);
     let mut next_input = start + Duration::from_secs(3);
     let mut next_param = start + Duration::from_millis(5500);
     let mut drag: Option<(u32, u32, Instant)> = None;
@@ -730,6 +884,12 @@ fn clock_thread(seconds: u64, stall: Duration, input: bool) {
         if now >= next_param {
             post(Msg::HostParam);
             next_param += INPUT_EVERY;
+        }
+        if let (Some(at), Some(every)) = (next_set_state.as_mut(), set_state_every)
+            && now >= *at
+        {
+            post(Msg::SetState);
+            *at += every;
         }
         if input && drag.is_none() && now >= next_input {
             attempt += 1;
@@ -783,6 +943,8 @@ struct Second {
     saves: u32,
     callback_max: u64,
     callbacks: u32,
+    set_state_max: u64,
+    set_states: u32,
 }
 
 #[derive(Default)]
@@ -805,6 +967,19 @@ struct Totals {
     restart_calls_max: u64,
     gui_call_max: u64,
     gui_call_max_what: &'static str,
+    /// The longest `process` call and the blocks over their real-time budget, over the run.
+    process_max: u64,
+    process_over: u64,
+    /// VST3 `setState` (component) calls, their time, the controller's `setComponentState` after
+    /// each, and the longest ping delay from just before a `setState` to 1 s after it.
+    set_states: u64,
+    set_state_failed: u64,
+    set_state_total: u64,
+    set_state_max: u64,
+    set_component_state_max: u64,
+    set_state_ping_max: u64,
+    /// The last `setState`: start and end (ns since the epoch).
+    set_state_window: (u64, u64),
 }
 
 /// A drag in progress, checked at the next tick that is at least 1 s later.
@@ -856,12 +1031,25 @@ struct HostParamStats {
     pending: Option<(f64, u64)>,
 }
 
-struct Probe {
+/// A CLAP instance and the extensions the probe uses.
+#[derive(Clone, Copy)]
+struct ClapPlugin {
     plugin: *const clap_plugin,
     params: Option<&'static clap_plugin_params>,
     state: Option<&'static clap_plugin_state>,
     #[cfg_attr(not(windows), allow(dead_code))]
     gui: Option<&'static clap_plugin_gui>,
+}
+
+/// The hosted instance, in its format.
+enum Plugin {
+    Clap(ClapPlugin),
+    Vst3(Box<vst3::Instance>),
+}
+
+struct Probe {
+    plugin: Plugin,
+    /// Parameter ids (CLAP ids, or VST3 `ParamID`s, both `u32`).
     output_id: Option<clap_id>,
     c1_id: Option<clap_id>,
     options: Options,
@@ -917,12 +1105,18 @@ impl Probe {
         r
     }
 
+    /// A parameter's plain value (VST3: the controller's normalized value, made plain).
     fn param_value(&self, id: Option<clap_id>) -> Option<f64> {
         let id = id?;
-        let get = self.params?.get_value?;
-        let mut v = 0.0;
-        // SAFETY: on the main thread, a parameter id the plugin listed.
-        unsafe { get(self.plugin, id, &raw mut v) }.then_some(v)
+        match &self.plugin {
+            Plugin::Clap(c) => {
+                let get = c.params?.get_value?;
+                let mut v = 0.0;
+                // SAFETY: on the main thread, a parameter id the plugin listed.
+                unsafe { get(c.plugin, id, &raw mut v) }.then_some(v)
+            }
+            Plugin::Vst3(v) => Some(v.param_value(id)),
+        }
     }
 
     /// Handle one message. Returns `false` for `Quit`.
@@ -943,17 +1137,25 @@ impl Probe {
                     self.totals.ping_late_max = late;
                     self.totals.ping_late_max_at = at;
                 }
+                // Posted from just before the last `setState` to 1 s after it.
+                let (start, end) = self.totals.set_state_window;
+                if self.totals.set_states > 0 && at + nanos(PING_EVERY) >= start && at <= end + 1_000_000_000 {
+                    self.totals.set_state_ping_max = self.totals.set_state_ping_max.max(late);
+                }
                 SHARED.last_ping_ns.store(now, Ordering::Relaxed);
             }
             Msg::Tick => self.tick(),
             Msg::Save => self.save(),
+            Msg::SetState => self.set_state(),
             Msg::Callback => {
                 SHARED.callback_pending.store(false, Ordering::Release);
+                let Plugin::Clap(c) = &self.plugin else { return true };
+                let plugin = c.plugin;
                 // SAFETY: the plugin is alive while the probe runs.
-                if let Some(on_main_thread) = unsafe { (*self.plugin).on_main_thread } {
+                if let Some(on_main_thread) = unsafe { (*plugin).on_main_thread } {
                     let t0 = Instant::now();
                     // SAFETY: on the main thread, as the plugin asked.
-                    unsafe { on_main_thread(self.plugin) };
+                    unsafe { on_main_thread(plugin) };
                     let took = nanos(t0.elapsed());
                     self.second.callback_max = self.second.callback_max.max(took);
                     self.second.callbacks += 1;
@@ -971,21 +1173,27 @@ impl Probe {
     }
 
     fn save(&mut self) {
-        let Some(save) = self.state.and_then(|s| s.save) else { return };
-        let mut out: Vec<u8> = Vec::new();
-        let stream = clap_ostream { ctx: ptr::from_mut(&mut out).cast(), write: Some(ostream_write) };
         let t0 = Instant::now();
-        // SAFETY: on the main thread; the stream lives for the call.
-        let ok = unsafe { save(self.plugin, &raw const stream) };
+        let (what, saved) = match &mut self.plugin {
+            Plugin::Clap(c) => {
+                let Some(save) = c.state.and_then(|s| s.save) else { return };
+                let mut out: Vec<u8> = Vec::new();
+                let stream = clap_ostream { ctx: ptr::from_mut(&mut out).cast(), write: Some(ostream_write) };
+                // SAFETY: on the main thread; the stream lives for the call.
+                let ok = unsafe { save(c.plugin, &raw const stream) };
+                ("state.save", ok.then_some(out))
+            }
+            Plugin::Vst3(v) => ("getState", v.get_state()),
+        };
         let took = nanos(t0.elapsed());
         self.second.save_max = self.second.save_max.max(took);
         self.second.saves += 1;
         self.totals.save_max = self.totals.save_max.max(took);
         self.totals.saves += 1;
-        if !ok {
-            println!("probe: t={:.1}s state.save failed", secs(now_ns()));
+        let Some(out) = saved else {
+            println!("probe: t={:.1}s {what} failed", secs(now_ns()));
             return;
-        }
+        };
         let len = machine_state_len(&out).unwrap_or(0);
         if len > 0 && self.state_ready_at.is_none() {
             self.state_ready_at = Some(now_ns());
@@ -1007,18 +1215,25 @@ impl Probe {
         while !SHARED.paused.load(Ordering::Acquire) && Instant::now() < wait_until {
             std::thread::sleep(Duration::from_millis(1));
         }
+        if !SHARED.paused.load(Ordering::Acquire) {
+            println!("probe: t={:.1}s restart: the audio thread did not stop within 2 s", secs(now_ns()));
+        }
         let calls = Instant::now();
-        // SAFETY: on the main thread, with processing stopped.
-        unsafe {
-            let p = &*self.plugin;
-            if let Some(deactivate) = p.deactivate {
-                deactivate(self.plugin);
-            }
-            if let Some(activate) = p.activate
-                && !activate(self.plugin, sample_rate(), 1, self.options.max_block)
-            {
-                println!("probe: activate after a restart failed");
-            }
+        match &self.plugin {
+            // SAFETY: on the main thread, with processing stopped.
+            Plugin::Clap(c) => unsafe {
+                let p = &*c.plugin;
+                if let Some(deactivate) = p.deactivate {
+                    deactivate(c.plugin);
+                }
+                if let Some(activate) = p.activate
+                    && !activate(c.plugin, sample_rate(), 1, self.options.max_block)
+                {
+                    println!("probe: activate after a restart failed");
+                }
+            },
+            // setProcessing(false), setActive(false), setActive(true), setProcessing(true).
+            Plugin::Vst3(v) => v.restart(),
         }
         let calls = nanos(calls.elapsed());
         SHARED.pause.store(false, Ordering::Release);
@@ -1028,11 +1243,13 @@ impl Probe {
         self.totals.restart_max = self.totals.restart_max.max(took);
     }
 
+    /// CLAP `request_resize`, deferred to here (a VST3 `resizeView` is answered in the call).
     #[cfg(windows)]
     fn resize(&mut self, w: u32, h: u32) {
+        let Plugin::Clap(c) = &self.plugin else { return };
+        let (plugin, gui) = (c.plugin, c.gui);
         win::set_client_size(self.host, i32::try_from(w).unwrap_or(0), i32::try_from(h).unwrap_or(0) + HOST_BAND);
-        if let Some(set_size) = self.gui.and_then(|g| g.set_size) {
-            let plugin = self.plugin;
+        if let Some(set_size) = gui.and_then(|g| g.set_size) {
             // SAFETY: on the main thread, with the editor open.
             self.gui_call("set_size", || unsafe { set_size(plugin, w, h) });
         }
@@ -1052,11 +1269,46 @@ impl Probe {
             }
         }
         let value = if self.host_param.sent.is_multiple_of(2) { 100.0 } else { 20.0 };
+        // CLAP takes the plain value; a VST3 parameter change is normalized.
+        let sent = match &self.plugin {
+            Plugin::Clap(_) => value,
+            Plugin::Vst3(v) => v.normalized(id, value),
+        };
         if let Ok(mut q) = SHARED.host_params.lock() {
-            q.push((id, value));
+            q.push((id, sent));
         }
         self.host_param.sent += 1;
         self.host_param.pending = Some((value, now_ns()));
+    }
+
+    /// VST3 `--set-state-every`: load the last saved state on the main thread while processing.
+    fn set_state(&mut self) {
+        let Plugin::Vst3(v) = &self.plugin else { return };
+        let start = now_ns();
+        let Some(timing) = v.set_state() else {
+            println!("probe: t={:.1}s setState skipped: no state saved yet", secs(start));
+            return;
+        };
+        let end = now_ns();
+        let t = &mut self.totals;
+        t.set_states += 1;
+        t.set_state_window = (start, end);
+        t.set_state_total += timing.component;
+        t.set_state_max = t.set_state_max.max(timing.component);
+        t.set_component_state_max = t.set_component_state_max.max(timing.controller);
+        if !timing.ok {
+            t.set_state_failed += 1;
+        }
+        self.second.set_state_max = self.second.set_state_max.max(timing.component);
+        self.second.set_states += 1;
+        println!(
+            "probe: t={:.1}s setState {} took {:.1} ms (state {} bytes), setComponentState {:.1} ms",
+            secs(start),
+            if timing.ok { "ok" } else { "FAILED" },
+            ms(timing.component),
+            timing.bytes,
+            ms(timing.controller)
+        );
     }
 
     #[cfg(not(windows))]
@@ -1233,6 +1485,8 @@ impl Probe {
         }
         let process_max = SHARED.process_max_ns.swap(0, Ordering::Relaxed);
         let over = SHARED.process_over.swap(0, Ordering::Relaxed);
+        self.totals.process_max = self.totals.process_max.max(process_max);
+        self.totals.process_over += over;
         let s = std::mem::take(&mut self.second);
         self.totals.plugin_msg_max = self.totals.plugin_msg_max.max(s.plugin_msg_max);
         self.totals.host_msg_max = self.totals.host_msg_max.max(s.host_msg_max);
@@ -1240,8 +1494,10 @@ impl Probe {
         self.totals.frames += u64::from(s.frames);
         let engine = if self.state_ready_at.is_some() { "ready" } else { "booting" };
         let state_kb = self.state_len / 1024;
+        let set_state =
+            if self.options.set_state_every.is_some() { format!(" set={:.1}ms x{}", ms(s.set_state_max), s.set_states) } else { String::new() };
         println!(
-            "t={:>5.1}s state={engine}({state_kb}KB) audio={} peak={peak:.3} | ui: ping_late_max={:.0}ms late={} plugin_msg_max={:.1}ms host_msg_max={:.1}ms frames={} frame_max={:.1}ms | save={:.1}ms x{} cb={:.1}ms x{} | audio: blocks={} process_max={:.2}ms over={} | host: restarts={} latency={} resize={} flush={} | input: {} param={}/{} capture_kept={} host_click_missed={}",
+            "t={:>5.1}s state={engine}({state_kb}KB) audio={} peak={peak:.3} | ui: ping_late_max={:.0}ms late={} plugin_msg_max={:.1}ms host_msg_max={:.1}ms frames={} frame_max={:.1}ms | save={:.1}ms x{} cb={:.1}ms x{}{set_state} | audio: blocks={} process_max={:.2}ms over={} | host: restarts={} latency={} resize={} flush={} | input: {} param={}/{} capture_kept={} host_click_missed={}",
             secs(now),
             if self.audio_at.is_some() { "yes" } else { "no" },
             ms(s.ping_late_max),
@@ -1314,9 +1570,10 @@ impl Probe {
             ms(t.host_msg_max)
         );
         println!(
-            "probe: editor frames: {} (longest {:.1} ms); state.save x{} (longest {:.1} ms); on_main_thread x{} (longest {:.1} ms); longest gui call {:.1} ms ({})",
+            "probe: editor frames: {} (longest {:.1} ms); {} x{} (longest {:.1} ms); on_main_thread x{} (longest {:.1} ms); longest gui call {:.1} ms ({})",
             t.frames,
             ms(t.frame_max),
+            if matches!(self.plugin, Plugin::Vst3(_)) { "getState" } else { "state.save" },
             t.saves,
             ms(t.save_max),
             t.callbacks,
@@ -1325,19 +1582,16 @@ impl Probe {
             if t.gui_call_max_what.is_empty() { "-" } else { t.gui_call_max_what }
         );
         println!(
-            "probe: host callbacks: request_restart x{} (restarts done {}, longest {:.1} ms with the wait for the audio thread to stop, deactivate+activate alone {:.1} ms), latency.changed x{}, request_callback x{}, request_resize x{}, request_flush x{}, rescan x{}, mark_dirty x{}, gui closed x{}",
-            SHARED.restart_requests.load(Ordering::Relaxed),
-            t.restarts,
-            ms(t.restart_max),
-            ms(t.restart_calls_max),
-            SHARED.latency_changed.load(Ordering::Relaxed),
-            SHARED.callback_requests.load(Ordering::Relaxed),
-            SHARED.resize_requests.load(Ordering::Relaxed),
-            SHARED.flush_requests.load(Ordering::Relaxed),
-            SHARED.rescans.load(Ordering::Relaxed),
-            SHARED.marked_dirty.load(Ordering::Relaxed),
-            SHARED.gui_closed.load(Ordering::Relaxed),
+            "probe: audio: blocks {}, longest process call {:.1} ms, blocks over their real-time budget {}",
+            SHARED.blocks.load(Ordering::Relaxed),
+            ms(t.process_max),
+            t.process_over
         );
+        if matches!(self.plugin, Plugin::Vst3(_)) {
+            self.summary_vst3();
+        } else {
+            self.summary_clap();
+        }
         println!(
             "probe: input: drags {} reached {} missed {} not judged {}; editor kept the capture after {} drags; host band clicks sent {} missed {} not sent {}; host-set parameter arrived {} of {} (lost {}); plugin parameter events {} (gestures {})",
             self.input.drags,
@@ -1355,8 +1609,20 @@ impl Probe {
             SHARED.out_gestures.load(Ordering::Relaxed),
         );
         let at = |t: Option<u64>| t.map_or_else(|| "never".to_owned(), |t| format!("{:.1}s", secs(t)));
+        let set_state = if self.options.set_state_every.is_some() {
+            format!(
+                " set_state=x{} set_state_failed={} set_state_max={:.0}ms set_state_mean={:.0}ms set_state_ping_max={:.0}ms",
+                t.set_states,
+                t.set_state_failed,
+                ms(t.set_state_max),
+                ms(t.set_state_total.checked_div(t.set_states).unwrap_or(0)),
+                ms(t.set_state_ping_max)
+            )
+        } else {
+            String::new()
+        };
         println!(
-            "probe: RESULT stall={} ready(state)={} audio={} input_missed={} input_not_judged={} capture_kept={} host_click_missed={} host_click_not_sent={}",
+            "probe: RESULT stall={} ready(state)={} audio={} input_missed={} input_not_judged={} capture_kept={} host_click_missed={} host_click_not_sent={} format={} restarts={}{set_state}",
             if stalled { "yes" } else { "no" },
             at(self.state_ready_at),
             at(self.audio_at),
@@ -1365,8 +1631,63 @@ impl Probe {
             self.input.capture_kept,
             self.input.host_clicks_missed,
             self.input.host_clicks_blocked,
+            self.options.format.name(),
+            t.restarts,
         );
         stalled
+    }
+
+    /// The CLAP host callbacks, for the summary.
+    fn summary_clap(&self) {
+        let t = &self.totals;
+        println!(
+            "probe: host callbacks: request_restart x{} (restarts done {}, longest {:.1} ms with the wait for the audio thread to stop, deactivate+activate alone {:.1} ms), latency.changed x{}, request_callback x{}, request_resize x{}, request_flush x{}, rescan x{}, mark_dirty x{}, gui closed x{}",
+            SHARED.restart_requests.load(Ordering::Relaxed),
+            t.restarts,
+            ms(t.restart_max),
+            ms(t.restart_calls_max),
+            SHARED.latency_changed.load(Ordering::Relaxed),
+            SHARED.callback_requests.load(Ordering::Relaxed),
+            SHARED.resize_requests.load(Ordering::Relaxed),
+            SHARED.flush_requests.load(Ordering::Relaxed),
+            SHARED.rescans.load(Ordering::Relaxed),
+            SHARED.marked_dirty.load(Ordering::Relaxed),
+            SHARED.gui_closed.load(Ordering::Relaxed),
+        );
+    }
+
+    /// The VST3 host callbacks and the `setState` calls, for the summary.
+    fn summary_vst3(&self) {
+        let t = &self.totals;
+        let n = |c: &AtomicU64| c.load(Ordering::Relaxed);
+        println!(
+            "probe: host callbacks: restartComponent x{} (latency x{}, io x{}, param values x{}, other x{}; made inside a host call into the plugin x{}, off the main thread x{}), restarts done {} (longest {:.1} ms with the wait for the audio thread to stop, setProcessing/setActive alone {:.1} ms), beginEdit x{} performEdit x{} endEdit x{}, resizeView x{}",
+            n(&SHARED.vst3_restart_calls),
+            n(&SHARED.latency_changed),
+            n(&SHARED.vst3_restart_io),
+            n(&SHARED.vst3_restart_param_values),
+            n(&SHARED.vst3_restart_other),
+            n(&SHARED.vst3_restart_nested),
+            n(&SHARED.vst3_restart_off_main),
+            t.restarts,
+            ms(t.restart_max),
+            ms(t.restart_calls_max),
+            n(&SHARED.vst3_begin_edits),
+            n(&SHARED.vst3_perform_edits),
+            n(&SHARED.vst3_end_edits),
+            n(&SHARED.resize_requests),
+        );
+        if self.options.set_state_every.is_some() {
+            println!(
+                "probe: setState x{} (failed {}): longest {:.1} ms, mean {:.1} ms; setComponentState longest {:.1} ms; longest ping delay from just before a setState to 1 s after it {:.0} ms",
+                t.set_states,
+                t.set_state_failed,
+                ms(t.set_state_max),
+                ms(t.set_state_total.checked_div(t.set_states).unwrap_or(0)),
+                ms(t.set_component_state_max),
+                ms(t.set_state_ping_max)
+            );
+        }
     }
 }
 
@@ -2104,13 +2425,20 @@ fn phases(seconds: u64) -> Result<(), String> {
 // ---------------------------------------------------------------------------------------------
 // The run
 
-/// The bundle's binary: the file itself on Windows and Linux, `Contents/MacOS/<name>` on macOS.
-fn binary_of(bundle: &Path) -> PathBuf {
-    if cfg!(target_os = "macos") && bundle.is_dir() {
-        let name = bundle.file_stem().unwrap_or_default();
-        bundle.join("Contents/MacOS").join(name)
-    } else {
-        bundle.to_path_buf()
+/// The bundle's binary. CLAP: the file itself on Windows and Linux, `Contents/MacOS/<name>` on
+/// macOS. VST3: `Contents/x86_64-win/<name>.vst3` on Windows, `Contents/MacOS/<name>` on macOS,
+/// `Contents/x86_64-linux/<name>.so` on Linux.
+fn binary_of(bundle: &Path, format: Format) -> PathBuf {
+    if !bundle.is_dir() {
+        return bundle.to_path_buf();
+    }
+    let name = bundle.file_stem().unwrap_or_default().to_string_lossy().into_owned();
+    let contents = bundle.join("Contents");
+    match format {
+        _ if cfg!(target_os = "macos") => contents.join("MacOS").join(name),
+        Format::Vst3 if cfg!(windows) => contents.join("x86_64-win").join(format!("{name}.vst3")),
+        Format::Vst3 => contents.join("x86_64-linux").join(format!("{name}.so")),
+        Format::Clap => bundle.to_path_buf(),
     }
 }
 
@@ -2178,21 +2506,98 @@ fn open_editor(probe: &mut Probe, g: &clap_plugin_gui, plugin: *const clap_plugi
         probe.editor = win::first_child(host);
         // nih-plug's CLAP `gui.show` always returns false (the editor is shown by `set_parent`).
         println!("probe: editor parented={parented} show returned {shown} hwnd={:?}", probe.editor);
-        win::watch(host, probe.editor);
-        if let Err(e) = win::install_hooks(host) {
-            println!("probe: no message hooks, the editor's mouse messages are not counted: {e}");
-        }
-        if !probe.options.old_placement {
-            win::place(host);
-        }
-        println!("probe: layout: {}", win::layout_line(host, probe.editor));
+        editor_opened(probe, host);
         parented
     }
 }
 
-#[allow(clippy::too_many_lines, reason = "one host lifecycle, step by step, reads best in one place")]
+/// The editor's window is in the host window: name both for the hooks, hook the thread's messages
+/// and place the host window.
+#[cfg(windows)]
+fn editor_opened(probe: &Probe, host: win::HWND) {
+    win::watch(host, probe.editor);
+    if let Err(e) = win::install_hooks(host) {
+        println!("probe: no message hooks, the editor's mouse messages are not counted: {e}");
+    }
+    if !probe.options.old_placement {
+        win::place(host);
+    }
+    println!("probe: layout: {}", win::layout_line(host, probe.editor));
+}
+
+/// The main thread's queue: the host window's (Windows), else a channel.
+#[cfg(windows)]
+type Queue = win::HWND;
+#[cfg(not(windows))]
+type Queue = std::sync::mpsc::Receiver<Msg>;
+
+/// Start the clock thread and run the main thread's loop until the clock says quit: the part of a
+/// run every format shares. Returns the probe for the summary.
+#[cfg_attr(windows, allow(clippy::trivially_copy_pass_by_ref, reason = "the queue is a window handle here, a channel elsewhere"))]
+fn drive(probe: Probe, queue: &Queue, editor_open: bool) -> Result<Probe, String> {
+    if !editor_open {
+        println!("probe: running without the editor");
+    }
+    let input = probe.options.input && editor_open;
+    let (seconds, stall, set_state_every) = (probe.options.seconds, probe.options.stall, probe.options.set_state_every);
+    SHARED.last_ping_ns.store(now_ns(), Ordering::Relaxed);
+    let clock = std::thread::Builder::new()
+        .name("probe-clock".into())
+        .spawn(move || clock_thread(seconds, stall, input, set_state_every))
+        .map_err(|e| e.to_string())?;
+
+    #[cfg(windows)]
+    let probe = {
+        let _ = queue;
+        win::PROBE.with(|p| *p.borrow_mut() = Some(probe));
+        win::run_loop();
+        let probe = win::PROBE.with(|p| p.borrow_mut().take()).ok_or("the probe went missing")?;
+        println!("probe: WM_PARENTNOTIFY to the host: {}", win::parent_notifies());
+        probe
+    };
+    #[cfg(not(windows))]
+    let probe = {
+        let mut probe = probe;
+        // nih-plug's VST3 wrapper posts its main-thread tasks (restartComponent among them) to the
+        // main run loop on macOS: pump it, as a host's UI thread does.
+        let pump = cfg!(target_os = "macos") && matches!(probe.plugin, Plugin::Vst3(_));
+        let wait = if pump { Duration::from_millis(5) } else { Duration::from_millis(100) };
+        loop {
+            if pump {
+                let t0 = Instant::now();
+                vst3::pump_main_run_loop();
+                let took = nanos(t0.elapsed());
+                probe.second.plugin_msg_max = probe.second.plugin_msg_max.max(took);
+                if took > nanos(LATE) {
+                    println!("probe: t={:.1}s the main run loop's tasks kept the main thread {:.0} ms", secs(now_ns()), ms(took));
+                }
+            }
+            match queue.recv_timeout(wait) {
+                Ok(msg) => {
+                    let t0 = Instant::now();
+                    let go_on = probe.handle(msg);
+                    let took = nanos(t0.elapsed());
+                    probe.second.host_msg_max = probe.second.host_msg_max.max(took);
+                    if took > nanos(LATE) {
+                        println!("probe: t={:.1}s {msg:?} kept the main thread {:.0} ms", secs(now_ns()), ms(took));
+                    }
+                    if !go_on {
+                        break;
+                    }
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+        }
+        probe
+    };
+    SHARED.quit_acked.store(true, Ordering::Release);
+    let _ = clock.join();
+    Ok(probe)
+}
+
 fn run(options: Options) -> Result<bool, String> {
-    let binary = binary_of(&options.bundle);
+    let binary = binary_of(&options.bundle, options.format);
     let package = std::env::var("VXT_PACKAGE").unwrap_or_else(|_| "(none)".into());
     let cache = app_support_dir().map_or_else(|| "(none)".into(), |d| d.join("cache").display().to_string());
     println!("probe: {} VXT_PACKAGE={package} cache={cache}", binary.display());
@@ -2220,20 +2625,36 @@ fn run(options: Options) -> Result<bool, String> {
 
     // The main thread's queue exists before the plugin is created, so its first requests land.
     #[cfg(windows)]
-    let host_hwnd = {
+    let queue: Queue = {
         let hwnd = win::create_host_window(800, 600 + HOST_BAND)?;
         SHARED.host_hwnd.store(hwnd as isize, Ordering::Release);
         hwnd
     };
     #[cfg(not(windows))]
-    let rx = {
+    let queue: Queue = {
         let (tx, rx) = std::sync::mpsc::channel();
         *SHARED.queue.lock().map_err(|e| e.to_string())? = Some(tx);
         rx
     };
 
+    let stalled = match options.format {
+        Format::Clap => run_clap(&binary, options, gui_ok, &queue),
+        Format::Vst3 => vst3::run(&binary, options, gui_ok, &queue),
+    };
+    #[cfg(windows)]
+    {
+        SHARED.host_hwnd.store(0, Ordering::Release);
+        win::remove_hooks();
+        win::destroy(queue);
+    }
+    stalled
+}
+
+/// The CLAP lifecycle: entry, factory, plugin, activate, the run, then the way down.
+#[cfg_attr(not(windows), allow(unused_variables, reason = "the editor and the host window are Windows only"))]
+fn run_clap(binary: &Path, options: Options, gui_ok: bool, queue: &Queue) -> Result<bool, String> {
     // SAFETY: loading the plugin runs its initialisers, which is what a host does too.
-    let library = unsafe { libloading::Library::new(&binary) }.map_err(|e| format!("load: {e}"))?;
+    let library = unsafe { libloading::Library::new(binary) }.map_err(|e| format!("load: {e}"))?;
     let entry: *const clap_plugin_entry = {
         // SAFETY: `clap_entry` is the CLAP entry point, a static `clap_plugin_entry`.
         let symbol = unsafe { library.get::<*const clap_plugin_entry>(b"clap_entry\0") }.map_err(|e| format!("clap_entry: {e}"))?;
@@ -2295,71 +2716,14 @@ fn run(options: Options) -> Result<bool, String> {
                 .map_err(|e| e.to_string())?
         };
 
-        let mut probe = Probe {
-            plugin,
-            params,
-            state,
-            gui,
-            output_id,
-            c1_id,
-            options,
-            second: Second::default(),
-            totals: Totals::default(),
-            state_len: 0,
-            state_ready_at: None,
-            audio_at: None,
-            input: InputStats::default(),
-            host_param: HostParamStats::default(),
-            #[cfg(windows)]
-            host: host_hwnd,
-            #[cfg(windows)]
-            editor: ptr::null_mut(),
-        };
+        let mut probe = Probe::new(Plugin::Clap(ClapPlugin { plugin, params, state, gui }), output_id, c1_id, options, queue);
 
         // The editor, inside the host window.
         #[cfg(windows)]
-        let editor_open = gui_ok && gui.is_some_and(|g| open_editor(&mut probe, g, plugin, host_hwnd));
+        let editor_open = gui_ok && gui.is_some_and(|g| open_editor(&mut probe, g, plugin, *queue));
         #[cfg(not(windows))]
         let editor_open = gui_ok;
-                if !editor_open {
-            println!("probe: running without the editor");
-        }
-        let input = probe.options.input && editor_open;
-        let (seconds, stall) = (probe.options.seconds, probe.options.stall);
-        SHARED.last_ping_ns.store(now_ns(), Ordering::Relaxed);
-        let clock = std::thread::Builder::new()
-            .name("probe-clock".into())
-            .spawn(move || clock_thread(seconds, stall, input))
-            .map_err(|e| e.to_string())?;
-
-        #[cfg(windows)]
-        {
-            win::PROBE.with(|p| *p.borrow_mut() = Some(probe));
-            win::run_loop();
-            probe = win::PROBE.with(|p| p.borrow_mut().take()).ok_or("the probe went missing")?;
-            println!("probe: WM_PARENTNOTIFY to the host: {}", win::parent_notifies());
-        }
-        #[cfg(not(windows))]
-        loop {
-            match rx.recv_timeout(Duration::from_millis(100)) {
-                Ok(msg) => {
-                    let t0 = Instant::now();
-                    let go_on = probe.handle(msg);
-                    let took = nanos(t0.elapsed());
-                    probe.second.host_msg_max = probe.second.host_msg_max.max(took);
-                    if took > nanos(LATE) {
-                        println!("probe: t={:.1}s {msg:?} kept the main thread {:.0} ms", secs(now_ns()), ms(took));
-                    }
-                    if !go_on {
-                        break;
-                    }
-                }
-                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
-                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
-            }
-        }
-        SHARED.quit_acked.store(true, Ordering::Release);
-        let _ = clock.join();
+        probe = drive(probe, queue, editor_open)?;
         let stalled = probe.summary();
 
         if editor_open && let Some(g) = gui {
@@ -2379,14 +2743,32 @@ fn run(options: Options) -> Result<bool, String> {
         (entry.deinit.ok_or("no deinit")?)();
         stalled
     };
-    #[cfg(windows)]
-    {
-        SHARED.host_hwnd.store(0, Ordering::Release);
-        win::remove_hooks();
-        win::destroy(host_hwnd);
-    }
     drop(library);
     Ok(stalled)
+}
+
+impl Probe {
+    /// A probe for `plugin`, before its run.
+    #[cfg_attr(not(windows), allow(unused_variables, reason = "the host window is Windows only"))]
+    fn new(plugin: Plugin, output_id: Option<clap_id>, c1_id: Option<clap_id>, options: Options, queue: &Queue) -> Self {
+        Self {
+            plugin,
+            output_id,
+            c1_id,
+            options,
+            second: Second::default(),
+            totals: Totals::default(),
+            state_len: 0,
+            state_ready_at: None,
+            audio_at: None,
+            input: InputStats::default(),
+            host_param: HostParamStats::default(),
+            #[cfg(windows)]
+            host: *queue,
+            #[cfg(windows)]
+            editor: ptr::null_mut(),
+        }
+    }
 }
 
 fn main() -> ExitCode {
