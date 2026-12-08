@@ -10,13 +10,13 @@ use winapi::um::winuser::{
     RegisterClassW, ReleaseCapture, SetCapture, SetCursor, SetFocus, SetProcessDpiAwarenessContext,
     SetTimer, SetWindowLongPtrW, SetWindowPos, TrackMouseEvent, TranslateMessage, UnregisterClassW,
     CS_OWNDC, GET_XBUTTON_WPARAM, GWLP_USERDATA, HTCLIENT, IDC_ARROW, MSG, SWP_NOMOVE,
-    SWP_NOZORDER, TRACKMOUSEEVENT, WHEEL_DELTA, WM_CHAR, WM_CLOSE, WM_CREATE, WM_DPICHANGED,
-    WM_INPUTLANGCHANGE, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN,
-    WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSELEAVE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCDESTROY,
-    WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SHOWWINDOW, WM_SIZE, WM_SYSCHAR, WM_SYSKEYDOWN,
-    WM_SYSKEYUP, WM_TIMER, WM_USER, WM_XBUTTONDOWN, WM_XBUTTONUP, WNDCLASSW, WS_CAPTION, WS_CHILD,
-    WS_CLIPSIBLINGS, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUPWINDOW, WS_SIZEBOX, WS_VISIBLE,
-    XBUTTON1, XBUTTON2,
+    SWP_NOZORDER, TRACKMOUSEEVENT, WHEEL_DELTA, WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_CREATE,
+    WM_DPICHANGED, WM_INPUTLANGCHANGE, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSELEAVE, WM_MOUSEMOVE, WM_MOUSEWHEEL,
+    WM_NCDESTROY, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SHOWWINDOW, WM_SIZE, WM_SYSCHAR,
+    WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WM_USER, WM_XBUTTONDOWN, WM_XBUTTONUP, WNDCLASSW,
+    WS_CAPTION, WS_CHILD, WS_CLIPSIBLINGS, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUPWINDOW,
+    WS_SIZEBOX, WS_VISIBLE, XBUTTON1, XBUTTON2,
 };
 
 use std::cell::{Cell, Ref, RefCell};
@@ -37,6 +37,9 @@ use crate::{
     Event, EventStatus, MouseButton, MouseCursor, MouseEvent, PhyPoint, PhySize, ScrollDelta, Size,
     WindowEvent, WindowHandler, WindowInfo, WindowOpenOptions, WindowScalePolicy,
 };
+
+use crate::capture::PressedButtons;
+use keyboard_types::Modifiers;
 
 use super::cursor::cursor_to_lpcwstr;
 use super::drop_target::DropTarget;
@@ -238,7 +241,7 @@ unsafe fn wnd_proc_inner(
         }
         WM_LBUTTONDOWN | WM_LBUTTONUP | WM_MBUTTONDOWN | WM_MBUTTONUP | WM_RBUTTONDOWN
         | WM_RBUTTONUP | WM_XBUTTONDOWN | WM_XBUTTONUP => {
-            let mut mouse_button_counter = window_state.mouse_button_counter.get();
+            let mut pressed = window_state.pressed_buttons.get();
 
             let button = match msg {
                 WM_LBUTTONDOWN | WM_LBUTTONUP => Some(MouseButton::Left),
@@ -256,7 +259,8 @@ unsafe fn wnd_proc_inner(
                 let event = match msg {
                     WM_LBUTTONDOWN | WM_MBUTTONDOWN | WM_RBUTTONDOWN | WM_XBUTTONDOWN => {
                         // Capture the mouse cursor on button down
-                        mouse_button_counter = mouse_button_counter.saturating_add(1);
+                        pressed.press(button);
+                        window_state.pressed_buttons.set(pressed);
                         SetCapture(hwnd);
                         MouseEvent::ButtonPressed {
                             button,
@@ -268,8 +272,12 @@ unsafe fn wnd_proc_inner(
                     }
                     WM_LBUTTONUP | WM_MBUTTONUP | WM_RBUTTONUP | WM_XBUTTONUP => {
                         // Release the mouse cursor capture when all buttons are released
-                        mouse_button_counter = mouse_button_counter.saturating_sub(1);
-                        if mouse_button_counter == 0 {
+                        let release = pressed.release(button);
+                        // vxt-plugin (issue #4): stored before `ReleaseCapture`, which sends
+                        // `WM_CAPTURECHANGED` to this window at once; that nested call must find
+                        // nothing down, or it would release this button to the handler twice.
+                        window_state.pressed_buttons.set(pressed);
+                        if release {
                             ReleaseCapture();
                         }
 
@@ -286,12 +294,38 @@ unsafe fn wnd_proc_inner(
                     }
                 };
 
-                window_state.mouse_button_counter.set(mouse_button_counter);
-
                 window_state.trigger_event(Event::Mouse(event));
             }
 
             None
+        }
+        // vxt-plugin (issue #4): the capture was taken away mid-drag (another window's `SetCapture`,
+        // a menu, Alt-Tab, `WM_CANCELMODE` through `DefWindowProcW`), so the buttons down will come
+        // up elsewhere. Forget them, or every later click captures the mouse again and never
+        // releases it (the host's window can then not be moved or clicked), and release them to the
+        // handler so its drag ends. Also sent when this window releases or re-takes the capture
+        // itself; then nothing is down, or `lparam` is this window.
+        WM_CAPTURECHANGED => {
+            if lparam as HWND != hwnd {
+                let mut pressed = window_state.pressed_buttons.get();
+                let lost = pressed.capture_lost();
+                window_state.pressed_buttons.set(pressed);
+                if !lost.is_empty() {
+                    // A sent message: it can arrive while `process_message` holds the keyboard state.
+                    let modifiers = window_state
+                        .keyboard_state
+                        .try_borrow()
+                        .map(|keyboard_state| keyboard_state.get_modifiers())
+                        .unwrap_or(Modifiers::empty());
+                    for button in lost.buttons() {
+                        window_state.trigger_event(Event::Mouse(MouseEvent::ButtonReleased {
+                            button,
+                            modifiers,
+                        }));
+                    }
+                }
+            }
+            Some(0)
         }
         WM_TIMER => {
             if wparam == WIN_FRAME_TIMER {
@@ -464,7 +498,8 @@ pub(super) struct WindowState {
     window_info: RefCell<WindowInfo>,
     _parent_handle: Option<ParentHandle>,
     keyboard_state: RefCell<KeyboardState>,
-    mouse_button_counter: Cell<usize>,
+    /// The buttons down, behind the mouse capture. vxt-plugin (issue #4): was a bare counter.
+    pressed_buttons: Cell<PressedButtons>,
     mouse_was_outside_window: RefCell<bool>,
     cursor_icon: Cell<MouseCursor>,
     // Initialized late so the `Window` can hold a reference to this `WindowState`
@@ -707,7 +742,7 @@ impl Window<'_> {
                 window_info: RefCell::new(window_info),
                 _parent_handle: parent_handle,
                 keyboard_state: RefCell::new(KeyboardState::new()),
-                mouse_button_counter: Cell::new(0),
+                pressed_buttons: Cell::new(PressedButtons::default()),
                 mouse_was_outside_window: RefCell::new(true),
                 cursor_icon: Cell::new(MouseCursor::Default),
                 // The Window refers to this `WindowState`, so this `handler` needs to be

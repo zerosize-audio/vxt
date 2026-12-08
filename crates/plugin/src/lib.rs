@@ -127,7 +127,8 @@ pub struct VxtEmulator {
     sample_rate: f64,
     /// The fill (engine frames) last reported to the host as latency.
     reported_fill: usize,
-    /// The largest block the host has sent since `initialize`; the BUFFER floor follows it.
+    /// The largest block the host has sent to this instance (clamped to the current maximum block);
+    /// the BUFFER floor follows it. Kept across `initialize` (see `start_floor`).
     largest_block: usize,
     /// Mutes the output with click-free ramps while the editor writes a random patch (see `mute`).
     mute: OutputMute,
@@ -401,10 +402,7 @@ impl Plugin for VxtEmulator {
                 }
             }
         };
-        // The floor starts from a typical block, not the host's upper bound, and rises in `process`
-        // if a larger block arrives (see `apply_buffer`).
-        self.largest_block = 0;
-        self.hub.set_fill_floor(buffer::floor_frames(max_block.min(buffer::FIRST_BLOCK_GUESS), self.sample_rate));
+        self.start_floor(max_block);
         self.start_engine();
         self.hub.start_refresher();
         self.perf.start_logger(&self.hub.helpers);

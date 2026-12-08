@@ -136,6 +136,13 @@ Changes (search for "Patched in by vxt-plugin" or "vxt-plugin" in `vendor/`):
   X11 backend owns its handler outright and is never re-entered, so it is unchanged.
   `vendor/baseview/examples/reenter_on_frame.rs` (macOS) makes the window lose key status from inside
   `on_frame` and checks that nothing aborts.
+- `vendor/baseview/src/capture.rs` (new), `src/win/window.rs` (issue #4): the Windows window tracks
+  which mouse buttons are down instead of counting them, and handles `WM_CAPTURECHANGED`. When the
+  capture is taken away mid-drag (another window's `SetCapture`, a menu, Alt-Tab, `WM_CANCELMODE`),
+  it forgets those buttons and sends the handler a `ButtonReleased` for each, so the drag ends. Before,
+  the counter never returned to 0, every later click took the capture and never released it, and the
+  host's window could not be moved or clicked. The state is stored before `ReleaseCapture`, whose
+  nested `WM_CAPTURECHANGED` then finds nothing down. macOS and X11 have no such counter.
 - `vendor/egui-baseview/src/window.rs`: handles `WillClose` by calling `Renderer::destroy`.
 - `vendor/egui-baseview/src/renderer/opengl/renderer.rs`: `Renderer::destroy` deletes the painter's GL
   objects while the window's own context is current, then restores the previous one. The painter is

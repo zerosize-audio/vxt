@@ -5,7 +5,8 @@ name: cpu-profile
 # Win32 window when the runner has OpenGL 3.2, drives it with synthetic input and measures how long
 # the host's UI thread could not answer, the main-thread plugin calls, the engine state and whether
 # input reaches the plugin. Cases: no package, a folder as the package (the reporter's earlier
-# mistake), the real OS with an empty cache (cold first boot) and again (warm).
+# mistake), the real OS with an empty cache (cold first boot) and again (warm), then the fixes'
+# proof on the warm cache: mouse capture taken mid-drag and large host blocks (latency restarts).
 # The OS package is downloaded from Roland at run time and checked by SHA-256; it, the cache folders
 # and the boot snapshot built from it stay on the runner and are never cached or uploaded. Only the
 # probe's text output is uploaded.
@@ -140,11 +141,6 @@ jobs:
           cold="$(appdata cold)"
           run cold env VXT_PACKAGE="$zip" APPDATA="$cold" "$probe" "$bundle" --seconds "$COLD_SECONDS"
           run warm env VXT_PACKAGE="$zip" APPDATA="$cold" "$probe" "$bundle" --seconds "$WARM_SECONDS"
-          # The first runs' sequence, on purpose: the host window where Windows puts it and the
-          # host-band click sent even when another window is under its point. On the warm cache and
-          # with no package at all (no engine, no boot), to tell a runner artifact from the boot.
-          run warm-oldplace env VXT_PACKAGE="$zip" APPDATA="$cold" "$probe" "$bundle" --seconds "$WARM_SECONDS" --old-placement
-          run nopkg-oldplace env -u VXT_PACKAGE APPDATA="$(appdata nopkg-oldplace)" "$probe" "$bundle" --seconds 30 --old-placement
           # Extra cases on the warm cache: mouse capture taken mid-drag, a host with large and varying
           # blocks, 4096-frame blocks at 44.1 kHz (the latency restart loop: every block above ~3776
           # frames at 44.1 kHz raises the latency after `initialize` reset it), and 1024-frame blocks.
@@ -152,10 +148,6 @@ jobs:
           run vary8192 env VXT_PACKAGE="$zip" APPDATA="$cold" "$probe" "$bundle" --seconds 45 --block vary --max-block 8192
           run block4096-44k env VXT_PACKAGE="$zip" APPDATA="$cold" "$probe" "$bundle" --seconds 30 --block 4096 --rate 44100
           run block1024 env VXT_PACKAGE="$zip" APPDATA="$cold" "$probe" "$bundle" --seconds 30 --block 1024
-          # Time to Ready without a host: the engine alone, cold then warm, in its own APPDATA.
-          phases="$(appdata phases)"
-          run phases-cold env VXT_PACKAGE="$zip" APPDATA="$phases" "$probe" "$bundle" --phases --seconds 900
-          run phases-warm env VXT_PACKAGE="$zip" APPDATA="$phases" "$probe" "$bundle" --phases --seconds 300
           exit $broken
 
       - uses: actions/upload-artifact@v4

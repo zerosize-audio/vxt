@@ -10,6 +10,10 @@ mod x11;
 #[cfg(any(target_os = "macos", target_os = "windows", test))]
 mod deferred;
 
+// Patched in by vxt-plugin (issue #4): the buttons behind the Windows mouse capture.
+#[cfg(any(target_os = "windows", test))]
+mod capture;
+
 mod clipboard;
 mod event;
 mod keyboard;

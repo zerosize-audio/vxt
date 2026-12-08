@@ -232,7 +232,25 @@ impl VxtEmulator {
         self.reported_fill = fill;
     }
 
-    /// Raise the BUFFER floor when `block` is larger than any block seen since `initialize`.
+    /// `initialize`: set the BUFFER floor for a host whose blocks are at most `max_block` frames.
+    ///
+    /// A new instance starts from a typical block, not the host's upper bound, and the floor rises in
+    /// `process` if a larger block arrives (see `apply_buffer`). A restart keeps the largest block
+    /// already seen (clamped to the new `max_block`): the latency change that raised the floor makes a
+    /// CLAP host restart the plugin, and starting again from the guess would report the low latency,
+    /// then the high one on the next big block, and restart again, in a loop (issue #4).
+    pub(crate) fn start_floor(&mut self, max_block: usize) {
+        self.largest_block = self.largest_block.min(max_block);
+        let block = if self.largest_block == 0 {
+            max_block.min(FIRST_BLOCK_GUESS)
+        } else {
+            // The floor `note_block` set for this block, so the same block reports nothing new.
+            self.largest_block.max(FIRST_BLOCK_GUESS)
+        };
+        self.hub.set_fill_floor(floor_frames(block, self.sample_rate));
+    }
+
+    /// Raise the BUFFER floor when `block` is larger than any block seen before.
     fn note_block(&mut self, block: usize) {
         if block > self.largest_block {
             self.largest_block = block;
@@ -317,6 +335,54 @@ mod tests {
         assert_eq!(plugin.hub.fill_frames(), floor_frames(8192, 48_000.0));
         plugin.note_block(128);
         assert_eq!(plugin.hub.fill_frames(), floor_frames(8192, 48_000.0), "the floor does not drop back");
+    }
+
+    /// Issue #4: a restart (`initialize` again) after a big block keeps the floor that block set, so
+    /// the next block of that size changes no latency and causes no further restart.
+    #[test]
+    fn a_restart_keeps_the_largest_block_seen() {
+        let mut plugin = VxtEmulator::default();
+        plugin.sample_rate = 44_100.0;
+        plugin.start_floor(4096);
+        assert_eq!(plugin.hub.fill_frames(), Buffer::DEFAULT.frames(), "a new instance starts from the guess");
+        plugin.note_block(4096);
+        let after_block = plugin.hub.fill_frames();
+        assert_eq!(after_block, floor_frames(4096, 44_100.0));
+        assert!(after_block > Buffer::DEFAULT.frames(), "the block raises the latency once");
+        plugin.start_floor(4096);
+        assert_eq!(plugin.hub.fill_frames(), after_block, "the restart reports the same fill");
+        plugin.note_block(4096);
+        assert_eq!(plugin.hub.fill_frames(), after_block);
+    }
+
+    /// A host that lowers its maximum block after a restart gets a floor for that maximum.
+    #[test]
+    fn a_lower_maximum_block_clamps_the_kept_floor() {
+        let mut plugin = VxtEmulator::default();
+        plugin.sample_rate = 44_100.0;
+        plugin.start_floor(8192);
+        plugin.note_block(8192);
+        assert_eq!(plugin.hub.fill_frames(), floor_frames(8192, 44_100.0));
+        plugin.start_floor(4096);
+        assert_eq!(plugin.hub.fill_frames(), floor_frames(4096, 44_100.0));
+        plugin.start_floor(256);
+        assert_eq!(plugin.hub.fill_frames(), Buffer::DEFAULT.frames());
+        assert_eq!(plugin.largest_block, 256);
+    }
+
+    /// A new instance starts from `max_block.min(FIRST_BLOCK_GUESS)`, as before the fix.
+    #[test]
+    fn a_new_instance_starts_from_the_guess() {
+        let mut plugin = VxtEmulator::default();
+        plugin.sample_rate = 22_050.0;
+        plugin.hub.set_buffer(Buffer::Lowest);
+        plugin.start_floor(8192);
+        assert_eq!(plugin.hub.fill_frames(), Buffer::Lowest.frames().max(floor_frames(FIRST_BLOCK_GUESS, 22_050.0)));
+        let mut small = VxtEmulator::default();
+        small.sample_rate = 22_050.0;
+        small.hub.set_buffer(Buffer::Lowest);
+        small.start_floor(128);
+        assert_eq!(small.hub.fill_frames(), Buffer::Lowest.frames().max(floor_frames(128, 22_050.0)));
     }
 
     #[test]
