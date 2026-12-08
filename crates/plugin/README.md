@@ -143,6 +143,17 @@ Changes (search for "Patched in by vxt-plugin" or "vxt-plugin" in `vendor/`):
   the counter never returned to 0, every later click took the capture and never released it, and the
   host's window could not be moved or clicked. The state is stored before `ReleaseCapture`, whose
   nested `WM_CAPTURECHANGED` then finds nothing down. macOS and X11 have no such counter.
+- `vendor/baseview/src/close.rs` (new), `src/win/window.rs`, `Cargo.toml` (winapi
+  `processthreadsapi`): the Windows `WindowHandle::close`, which the editor handle calls when the
+  host closes the editor, destroys the window at once instead of posting it a message to destroy
+  itself. The window's state owns the handler, and through the GUI context the plugin instance and
+  its threads, and was freed only when the host next dispatched messages: a host that destroyed the
+  plugin and unloaded the library first left all of that running in unmapped code, and the process
+  crashed. The close is still posted when it comes from another thread or while the window's
+  procedure is on the stack (counted per window for the whole of `wnd_proc`), where destroying would
+  free the state under that call; nothing is done if the window is already gone. A window destroyed
+  by a posted close no longer has its freed state read by the rest of that `wnd_proc` call. macOS
+  already closes at once; X11 still only sets a flag for its window thread.
 - `vendor/egui-baseview/src/window.rs`: handles `WillClose` by calling `Renderer::destroy`.
 - `vendor/egui-baseview/src/renderer/opengl/renderer.rs`: `Renderer::destroy` deletes the painter's GL
   objects while the window's own context is current, then restores the previous one. The painter is

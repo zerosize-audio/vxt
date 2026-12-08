@@ -14,6 +14,10 @@ mod deferred;
 #[cfg(any(target_os = "windows", test))]
 mod capture;
 
+// Patched in by vxt-plugin: whether the Windows `WindowHandle::close` destroys the window at once.
+#[cfg(any(target_os = "windows", test))]
+mod close;
+
 mod clipboard;
 mod event;
 mod keyboard;

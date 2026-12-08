@@ -18,6 +18,9 @@ use winapi::um::winuser::{
     WS_CAPTION, WS_CHILD, WS_CLIPSIBLINGS, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUPWINDOW,
     WS_SIZEBOX, WS_VISIBLE, XBUTTON1, XBUTTON2,
 };
+// vxt-plugin: for `WindowHandle::close`.
+use winapi::um::processthreadsapi::GetCurrentThreadId;
+use winapi::um::winuser::{GetWindowThreadProcessId, IsWindow};
 
 use std::cell::{Cell, Ref, RefCell};
 use std::collections::VecDeque;
@@ -39,6 +42,7 @@ use crate::{
 };
 
 use crate::capture::PressedButtons;
+use crate::close::{how_to_close, Close, ProcDepth};
 use keyboard_types::Modifiers;
 
 use super::cursor::cursor_to_lpcwstr;
@@ -72,13 +76,29 @@ const WIN_FRAME_TIMER: usize = 4242;
 pub struct WindowHandle {
     hwnd: Option<HWND>,
     is_open: Rc<Cell<bool>>,
+    proc_depth: ProcDepth,
 }
 
 impl WindowHandle {
+    /// vxt-plugin: destroys the window now when that is safe, so its state and the handler it owns
+    /// are freed before this returns; a posted close left them (for a plugin, the whole instance and
+    /// its threads) alive until the host next dispatched messages, which a host unloading the
+    /// library first never did. See `crate::close` for when the close is still posted.
     pub fn close(&mut self) {
         if let Some(hwnd) = self.hwnd.take() {
             unsafe {
-                PostMessageW(hwnd, BV_WINDOW_MUST_CLOSE, 0, 0);
+                let own_thread = GetWindowThreadProcessId(hwnd, null_mut()) == GetCurrentThreadId();
+                // `is_open` belongs to the window's thread, so it is not read from another.
+                let open = IsWindow(hwnd) != 0 && (!own_thread || self.is_open.get());
+                match how_to_close(open, own_thread, self.proc_depth.is_inside()) {
+                    Close::Destroy => {
+                        DestroyWindow(hwnd);
+                    }
+                    Close::Post => {
+                        PostMessageW(hwnd, BV_WINDOW_MUST_CLOSE, 0, 0);
+                    }
+                    Close::Nothing => {}
+                }
             }
         }
     }
@@ -106,10 +126,10 @@ struct ParentHandle {
 }
 
 impl ParentHandle {
-    pub fn new(hwnd: HWND) -> (Self, WindowHandle) {
+    pub fn new(hwnd: HWND, proc_depth: ProcDepth) -> (Self, WindowHandle) {
         let is_open = Rc::new(Cell::new(true));
 
-        let handle = WindowHandle { hwnd: Some(hwnd), is_open: Rc::clone(&is_open) };
+        let handle = WindowHandle { hwnd: Some(hwnd), is_open: Rc::clone(&is_open), proc_depth };
 
         (Self { is_open }, handle)
     }
@@ -130,8 +150,17 @@ unsafe extern "system" fn wnd_proc(
     }
 
     let window_state_ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut WindowState;
+    // vxt-plugin: counts this call, until it returns (the last `DefWindowProcW` included), so
+    // `WindowHandle::close` posts instead of destroying the window and freeing its state under it.
+    let _in_procedure = window_state_ptr.as_ref().map(|state| state.proc_depth.enter());
     if !window_state_ptr.is_null() {
         let result = wnd_proc_inner(hwnd, msg, wparam, lparam, &*window_state_ptr);
+
+        // vxt-plugin: a posted close (`BV_WINDOW_MUST_CLOSE`) destroys the window inside this call,
+        // and the nested `WM_NCDESTROY` frees the state; it must not be read after that.
+        if GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut WindowState != window_state_ptr {
+            return result.unwrap_or(0);
+        }
 
         // If any of the above event handlers caused tasks to be pushed to the deferred tasks list,
         // then we'll try to handle them now
@@ -495,6 +524,8 @@ pub(super) struct WindowState {
     /// GWLP_USERDATA) } as *const WindowState`.
     pub hwnd: HWND,
     window_class: ATOM,
+    /// The calls of `wnd_proc` running for this window. vxt-plugin, see `crate::close`.
+    proc_depth: ProcDepth,
     window_info: RefCell<WindowInfo>,
     _parent_handle: Option<ParentHandle>,
     keyboard_state: RefCell<KeyboardState>,
@@ -733,12 +764,14 @@ impl Window<'_> {
                 GlContext::create(&handle, gl_config).expect("Could not create OpenGL context")
             });
 
-            let (parent_handle, window_handle) = ParentHandle::new(hwnd);
+            let proc_depth = ProcDepth::default();
+            let (parent_handle, window_handle) = ParentHandle::new(hwnd, proc_depth.clone());
             let parent_handle = if parented { Some(parent_handle) } else { None };
 
             let window_state = Rc::new(WindowState {
                 hwnd,
                 window_class,
+                proc_depth,
                 window_info: RefCell::new(window_info),
                 _parent_handle: parent_handle,
                 keyboard_state: RefCell::new(KeyboardState::new()),
