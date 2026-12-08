@@ -1,6 +1,6 @@
 name: cpu-profile
 
-# What crashes the UI stall probe (crates/plugin/examples/ui_stall_probe.rs) after it unloads the
+# Proof of the editor-close fix (1b83f12): what crashes the UI stall probe (crates/plugin/examples/ui_stall_probe.rs) after it unloads the
 # plugin on Windows. Run 47989808294 (709efd0) printed every case's RESULT and shutdown lines, then the
 # probe died (exit 139 or 127), VST3 and CLAP alike; b607c0e, which destroyed its host window before
 # unloading the library, exited 0 with the same plugin code. The probe now takes the plugin down in
