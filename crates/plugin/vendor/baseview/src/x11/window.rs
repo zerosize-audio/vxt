@@ -1,6 +1,10 @@
 use std::cell::Cell;
 use std::error::Error;
 use std::ffi::c_void;
+// vxt-plugin: for `WindowHandle::close`.
+use std::io::Write;
+use std::os::fd::{AsRawFd, RawFd};
+use std::os::unix::net::UnixStream;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::sync::Arc;
@@ -26,6 +30,7 @@ use crate::{
 
 #[cfg(feature = "opengl")]
 use crate::gl::{platform, GlContext};
+use crate::window_thread::{how_to_close, Close, WindowThread, CLOSE_TIMEOUT};
 use crate::x11::event_loop::EventLoop;
 use crate::x11::visual_info::WindowVisualConfig;
 
@@ -33,21 +38,50 @@ pub struct WindowHandle {
     raw_window_handle: Option<RawWindowHandle>,
     close_requested: Arc<AtomicBool>,
     is_open: Arc<AtomicBool>,
+    /// The thread the window runs on. vxt-plugin, see `crate::window_thread`.
+    thread: Option<WindowThread>,
+    /// Wakes the window's event loop from its `poll` (see `ParentHandle::new`).
+    wake: Option<UnixStream>,
 }
 
 impl WindowHandle {
+    /// vxt-plugin: waits until the window's thread has closed the window and returned, so the
+    /// window, its handler and everything the handler holds (for a plugin, the whole instance and
+    /// its threads) are freed before this returns. Only setting the flag left all of that, and the
+    /// thread running the library's code, alive after the host's destroy, when the host may unload
+    /// the library. On the window's own thread it still only sets the flag, and the wait is bounded:
+    /// see `crate::window_thread`.
     pub fn close(&mut self) {
-        if self.raw_window_handle.take().is_some() {
-            // FIXME: This will need to be changed from just setting an atomic to somehow
-            // synchronizing with the window being closed (using a synchronous channel, or
-            // by joining on the event loop thread).
-
-            self.close_requested.store(true, Ordering::Relaxed);
+        let open = self.raw_window_handle.take().is_some();
+        let on_window_thread = self.thread.as_ref().is_some_and(WindowThread::is_current);
+        match how_to_close(open, on_window_thread) {
+            Close::Join => {
+                // Release: the loop reads the flag (Acquire) once the wake-up ends its `poll`.
+                self.close_requested.store(true, Ordering::Release);
+                if let Some(wake) = self.wake.take() {
+                    // One byte into a socket nothing else writes to never blocks. Dropping the
+                    // socket also wakes the loop (end of stream) should the write have failed.
+                    let _ = (&wake).write(&[0]);
+                }
+                if let Some(thread) = self.thread.take() {
+                    thread.join_within(CLOSE_TIMEOUT);
+                }
+            }
+            Close::Flag => self.close_requested.store(true, Ordering::Release),
+            Close::Nothing => {}
         }
     }
 
     pub fn is_open(&self) -> bool {
         self.is_open.load(Ordering::Relaxed)
+    }
+}
+
+/// vxt-plugin: a handle dropped without `close` closes the window the same way. Before, nothing
+/// closed that window or ended its thread.
+impl Drop for WindowHandle {
+    fn drop(&mut self) {
+        self.close();
     }
 }
 
@@ -66,24 +100,40 @@ unsafe impl HasRawWindowHandle for WindowHandle {
 pub(crate) struct ParentHandle {
     close_requested: Arc<AtomicBool>,
     is_open: Arc<AtomicBool>,
+    /// The event loop polls this with the X connection; `WindowHandle::close` makes it readable.
+    /// vxt-plugin, see `crate::window_thread`.
+    wake: Option<UnixStream>,
 }
 
 impl ParentHandle {
     pub fn new() -> (Self, WindowHandle) {
         let close_requested = Arc::new(AtomicBool::new(false));
         let is_open = Arc::new(AtomicBool::new(true));
+        // `close` wakes the loop at once instead of at its next frame or X event, so the host's
+        // wait is short. Without the socket (out of descriptors) the loop still sees the flag
+        // within a frame of sleep.
+        let (wake, wake_reader) = match UnixStream::pair() {
+            Ok((writer, reader)) => (Some(writer), Some(reader)),
+            Err(_) => (None, None),
+        };
 
         let handle = WindowHandle {
             raw_window_handle: None,
             close_requested: Arc::clone(&close_requested),
             is_open: Arc::clone(&is_open),
+            thread: None,
+            wake,
         };
 
-        (Self { close_requested, is_open }, handle)
+        (Self { close_requested, is_open, wake: wake_reader }, handle)
     }
 
     pub fn parent_did_drop(&self) -> bool {
-        self.close_requested.load(Ordering::Relaxed)
+        self.close_requested.load(Ordering::Acquire)
+    }
+
+    pub fn wake_fd(&self) -> Option<RawFd> {
+        self.wake.as_ref().map(AsRawFd::as_raw_fd)
     }
 }
 
@@ -136,13 +186,15 @@ impl<'a> Window<'a> {
 
         let (parent_handle, mut window_handle) = ParentHandle::new();
 
-        thread::spawn(move || {
+        // vxt-plugin: kept in the handle, whose `close` waits for it.
+        let thread = WindowThread::spawn(move || {
             Self::window_thread(Some(parent_id), options, build, tx.clone(), Some(parent_handle))
                 .unwrap();
         });
 
         let raw_window_handle = rx.recv().unwrap().unwrap();
         window_handle.raw_window_handle = Some(raw_window_handle.0);
+        window_handle.thread = Some(thread);
 
         window_handle
     }

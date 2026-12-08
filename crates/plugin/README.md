@@ -159,7 +159,18 @@ Changes (search for "Patched in by vxt-plugin" or "vxt-plugin" in `vendor/`):
   procedure is on the stack (counted per window for the whole of `wnd_proc`), where destroying would
   free the state under that call; nothing is done if the window is already gone. A window destroyed
   by a posted close no longer has its freed state read by the rest of that `wnd_proc` call. macOS
-  already closes at once; X11 still only sets a flag for its window thread.
+  already closes at once; X11 now waits for its window thread (next item).
+- `vendor/baseview/src/window_thread.rs` (new), `src/x11/window.rs`, `src/x11/event_loop.rs`: the X11
+  `WindowHandle::close` waits until the window's thread has closed the window and returned, instead of
+  only setting a flag that the thread read at its next wake-up while nothing waited for it. That thread
+  owns the handler, and through the GUI context the plugin instance and its threads, so all of that,
+  and the thread running the library's code, outlived the host's destroy: the plugin's `Drop` ran at
+  some later time on that thread, possibly after the host had unloaded the library. `close` wakes the
+  thread's `poll` through a socket pair polled with the X connection, then waits for it, at most 2 s:
+  a thread stuck on something the closing thread holds (a host callback waiting for the host's main
+  thread) is left to finish on its own, as before, instead of hanging the host. On the window's own
+  thread `close` still only sets the flag. Dropping the handle without `close` now closes the same way;
+  before, nothing closed that window.
 - `vendor/egui-baseview/src/window.rs`: handles `WillClose` by calling `Renderer::destroy`.
 - `vendor/egui-baseview/src/renderer/opengl/renderer.rs`: `Renderer::destroy` deletes the painter's GL
   objects while the window's own context is current, then restores the previous one. The painter is

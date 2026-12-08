@@ -69,6 +69,11 @@ impl EventLoop {
         use nix::poll::*;
 
         let xcb_fd = self.window.xcb_connection.conn.as_raw_fd();
+        // vxt-plugin: `WindowHandle::close` makes this readable so a loop asleep in `poll` sees its
+        // flag at once (see `crate::window_thread`). `poll` skips a negative descriptor, so a
+        // window without one (`open_blocking`, or no socket could be made) polls the X connection
+        // alone, as before.
+        let wake_fd = self.parent_handle.as_ref().and_then(ParentHandle::wake_fd).unwrap_or(-1);
 
         let mut last_frame = Instant::now();
         self.event_loop_running = true;
@@ -86,7 +91,8 @@ impl EventLoop {
                 last_frame = Instant::max(next_frame, Instant::now() - self.frame_interval);
             }
 
-            let mut fds = [PollFd::new(xcb_fd, PollFlags::POLLIN)];
+            let mut fds =
+                [PollFd::new(xcb_fd, PollFlags::POLLIN), PollFd::new(wake_fd, PollFlags::POLLIN)];
 
             // Check for any events in the internal buffers
             // before going to sleep:
@@ -109,9 +115,8 @@ impl EventLoop {
             // Check if the parents's handle was dropped (such as when the host
             // requested the window to close)
             //
-            // FIXME: This will need to be changed from just setting an atomic to somehow
-            // synchronizing with the window being closed (using a synchronous channel, or
-            // by joining on the event loop thread).
+            // vxt-plugin: the handle's `close` waits for this thread to return after this (see
+            // `crate::window_thread`). The wake-up is not read: the loop ends in this pass.
             if let Some(parent_handle) = &self.parent_handle {
                 if parent_handle.parent_did_drop() {
                     self.handle_must_close();

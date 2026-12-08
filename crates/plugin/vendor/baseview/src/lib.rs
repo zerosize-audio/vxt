@@ -18,6 +18,10 @@ mod capture;
 #[cfg(any(target_os = "windows", test))]
 mod close;
 
+// Patched in by vxt-plugin: the X11 `WindowHandle::close` waits for the window's thread.
+#[cfg(any(target_os = "linux", test))]
+mod window_thread;
+
 mod clipboard;
 mod event;
 mod keyboard;
