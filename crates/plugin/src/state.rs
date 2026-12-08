@@ -18,6 +18,11 @@
 //! - Host load: the stored delta is kept and given to the engine at its next start. It is applied
 //!   only if it was made for the same package and emulator version; otherwise the engine boots as
 //!   it would without one, and the editor says why.
+//! - A saved state is never thrown away. One the engine could not use, and the state of a V-Card
+//!   the user switched away from, are kept in the `machine-state-kept` field (see [`KeptStates`]):
+//!   they stay in the project at every save, and switching back to a card restores its state.
+//! - A write to the internal flash (the firmware's WRITE of a patch, a system setting) is saved
+//!   as soon as the flash has been quiet for [`STORAGE_QUIET`], whatever the other deferrals say.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
@@ -42,6 +47,13 @@ pub const PROGRAM_QUIET: Duration = Duration::from_secs(10);
 pub const NOTE_QUIET: Duration = Duration::from_secs(5);
 /// A changed state is saved within this long, whatever else is going on (notes held, input).
 pub const MAX_STALE: Duration = Duration::from_mins(5);
+/// A write to the internal flash is saved once the flash has been quiet this long (a WRITE
+/// programs several pages in a row).
+pub const STORAGE_QUIET: Duration = Duration::from_secs(1);
+/// At most this many saved states the engine could not use are kept (the newest ones).
+pub const MAX_UNUSED_KEPT: usize = 3;
+/// The tag of a kept state the engine could not use.
+const UNUSED_TAG: &str = "unused";
 
 /// The clock the saved state's times are kept on: nanoseconds from this instant, so they fit the
 /// atomics the audio thread writes. Started by `Hub::new`.
@@ -139,6 +151,35 @@ impl PersistentField<'_, String> for CardField {
     }
 }
 
+/// The persisted `machine-state-kept` field: saved states that are not running but must not be
+/// lost. One line per state, `<tag> <base64>`: the tag is a V-Card's name for the state of a card
+/// the user switched away from, or `unused` for a state the engine could not restore.
+pub struct KeptStates {
+    hub: Arc<Hub>,
+}
+
+impl KeptStates {
+    #[must_use]
+    pub fn new(hub: Arc<Hub>) -> Self {
+        Self { hub }
+    }
+}
+
+impl PersistentField<'_, String> for KeptStates {
+    fn set(&self, text: String) {
+        self.hub.saved.set_kept_text(&text);
+    }
+
+    fn map<F, R>(&self, f: F) -> R
+    where
+        F: Fn(&String) -> R,
+    {
+        // Never waits: the text is built when the kept states change.
+        let text = self.hub.saved.kept_text();
+        f(&text)
+    }
+}
+
 /// The outcome of asking the engine for a delta.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Refresh {
@@ -170,6 +211,16 @@ pub struct SavedState {
     last_program: AtomicU64,
     /// When the last note-on came (any channel), in the same form as `last_program`.
     last_note_on: AtomicU64,
+    /// The card the newest delta belongs to (`None` while there is no delta).
+    newest_card: Mutex<Option<CardMode>>,
+    /// The delta the running engine was started from, encoded, until a refresh finds out whether
+    /// the engine used it.
+    started_from: Mutex<Option<Arc<String>>>,
+    /// States kept in the project that are not running: `(tag, base64)`, and their field text.
+    kept: Mutex<(Vec<(String, Arc<String>)>, Arc<String>)>,
+    /// The engine's count of flash program and erase commands when last seen, and when it last
+    /// changed while no refresh has saved it yet.
+    storage_writes: Mutex<(Option<u64>, Option<Instant>)>,
     /// Held while a refresh runs, so the refresher and a flush never ask the engine at once.
     turn: Mutex<()>,
     refresher_started: AtomicBool,
@@ -181,10 +232,137 @@ impl SavedState {
         m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    /// Keep `delta` as the state to save. Encoded here, before the lock is taken.
-    pub fn store(&self, delta: &[u8]) {
+    /// Keep `delta`, a state of `card`, as the state to save. Encoded here, before the lock is
+    /// taken.
+    pub fn store(&self, delta: &[u8], card: CardMode) {
         let text = Arc::new(encode_base64(delta));
         *Self::lock(&self.newest) = text;
+        *Self::lock(&self.newest_card) = (!delta.is_empty()).then_some(card);
+    }
+
+    /// The newest delta and the card it belongs to, if there is one.
+    fn newest_with_card(&self) -> Option<(Arc<String>, CardMode)> {
+        let text = self.text();
+        let card = (*Self::lock(&self.newest_card))?;
+        (!text.is_empty()).then_some((text, card))
+    }
+
+    /// Make `delta` (a state of `card`), or nothing, the state the next start restores and the
+    /// state to save.
+    fn replace_pending(&self, delta: Option<Vec<u8>>, card: CardMode) {
+        match delta {
+            Some(delta) => self.set_pending(&delta, card),
+            None => {
+                *Self::lock(&self.pending) = None;
+                self.store(&[], card);
+            }
+        }
+        self.note_change();
+    }
+
+    /// The kept states as the `machine-state-kept` field's text. Only clones a pointer.
+    #[must_use]
+    pub fn kept_text(&self) -> Arc<String> {
+        Arc::clone(&Self::lock(&self.kept).1)
+    }
+
+    /// Replace the kept states with the field's text (lines that do not parse are ignored).
+    pub fn set_kept_text(&self, text: &str) {
+        let states = text
+            .lines()
+            .filter_map(|line| {
+                let (tag, data) = line.trim().split_once(' ')?;
+                let data = data.trim();
+                (!tag.is_empty() && !data.is_empty()).then(|| (tag.to_owned(), Arc::new(data.to_owned())))
+            })
+            .collect();
+        self.set_kept(states);
+    }
+
+    fn set_kept(&self, states: Vec<(String, Arc<String>)>) {
+        let mut text = String::new();
+        for (tag, data) in &states {
+            text.push_str(tag);
+            text.push(' ');
+            text.push_str(data);
+            text.push('\n');
+        }
+        *Self::lock(&self.kept) = (states, Arc::new(text));
+    }
+
+    fn kept_states(&self) -> Vec<(String, Arc<String>)> {
+        Self::lock(&self.kept).0.clone()
+    }
+
+    /// How many kept states the engine could not use.
+    #[must_use]
+    pub fn unused_kept(&self) -> usize {
+        Self::lock(&self.kept).0.iter().filter(|(tag, _)| tag == UNUSED_TAG).count()
+    }
+
+    /// Keep the state of `card` while another card runs (replacing an older one of that card).
+    pub fn shelve_card(&self, card: CardMode, text: Arc<String>) {
+        if text.is_empty() {
+            return;
+        }
+        let mut states = self.kept_states();
+        states.retain(|(tag, _)| tag != card.name());
+        states.push((card.name().to_owned(), text));
+        self.set_kept(states);
+    }
+
+    /// Take the kept state of `card`, if there is one.
+    pub fn unshelve_card(&self, card: CardMode) -> Option<Arc<String>> {
+        let mut states = self.kept_states();
+        let at = states.iter().position(|(tag, _)| tag == card.name())?;
+        let (_, text) = states.remove(at);
+        self.set_kept(states);
+        Some(text)
+    }
+
+    /// The engine could not use the delta it was started from: keep it (once), with the newest
+    /// [`MAX_UNUSED_KEPT`] others like it.
+    fn keep_unused_start(&self) {
+        let Some(text) = Self::lock(&self.started_from).take() else {
+            return;
+        };
+        if text.is_empty() {
+            return;
+        }
+        let mut states = self.kept_states();
+        if states.iter().any(|(_, kept)| **kept == *text) {
+            return;
+        }
+        states.push((UNUSED_TAG.to_owned(), text));
+        while states.iter().filter(|(tag, _)| tag == UNUSED_TAG).count() > MAX_UNUSED_KEPT {
+            if let Some(oldest) = states.iter().position(|(tag, _)| tag == UNUSED_TAG) {
+                states.remove(oldest);
+            }
+        }
+        self.set_kept(states);
+    }
+
+    /// The engine used the delta it was started from: nothing to keep.
+    fn forget_start(&self) {
+        Self::lock(&self.started_from).take();
+    }
+
+    /// The engine's count of flash writes, as the refresher sees it. A rise makes the state dirty
+    /// and starts the [`STORAGE_QUIET`] wait; the first count seen (or a lower one, from a new
+    /// engine) is only a baseline.
+    pub fn note_storage_writes(&self, count: u64, now: Instant) {
+        let rose = {
+            let mut seen = Self::lock(&self.storage_writes);
+            let rose = seen.0.is_some_and(|last| count > last);
+            seen.0 = Some(count);
+            if rose {
+                seen.1 = Some(now);
+            }
+            rose
+        };
+        if rose {
+            self.note_change();
+        }
     }
 
     /// The newest delta as base64 text (empty when there is none). Only clones a pointer.
@@ -194,8 +372,8 @@ impl SavedState {
     }
 
     /// Queue `delta` for the next engine start, and keep it as the state to save.
-    pub fn set_pending(&self, delta: &[u8]) {
-        self.store(delta);
+    pub fn set_pending(&self, delta: &[u8], card: CardMode) {
+        self.store(delta, card);
         *Self::lock(&self.pending) = Some(delta.to_vec());
     }
 
@@ -203,6 +381,7 @@ impl SavedState {
     pub fn take_pending(&self) -> Option<Vec<u8>> {
         let delta = Self::lock(&self.pending).take();
         *Self::lock(&self.applied) = delta.as_deref().map(fingerprint);
+        *Self::lock(&self.started_from) = delta.as_deref().map(|d| Arc::new(encode_base64(d)));
         delta
     }
 
@@ -297,6 +476,10 @@ impl SavedState {
         if dirty_for >= MAX_STALE {
             return true;
         }
+        // A write to the flash (a WRITE of a patch) is saved once the flash is quiet.
+        if Self::lock(&self.storage_writes).1.is_some_and(|t| now.duration_since(t) >= STORAGE_QUIET) {
+            return true;
+        }
         let quiet = Self::lock(&self.last_input).is_none_or(|t| now.duration_since(t) >= INPUT_QUIET);
         let spaced = Self::lock(&self.last_refresh).is_none_or(|t| now.duration_since(t) >= REFRESH_EVERY);
         let recent = Self::within(&self.last_program, now, PROGRAM_QUIET) || Self::within(&self.last_note_on, now, NOTE_QUIET);
@@ -307,6 +490,7 @@ impl SavedState {
     /// dirty again, so it is saved by the next refresh.
     fn begin_refresh(&self) {
         self.dirty.store(false, Ordering::Relaxed);
+        Self::lock(&self.storage_writes).1 = None;
     }
 
     fn refreshed(&self, now: Instant) {
@@ -363,12 +547,19 @@ impl Hub {
     /// Ask the running engine for a fresh delta within `timeout` and keep it as the newest. Blocks
     /// for up to `timeout`, so only the refresher and the flush helper call it, never a host callback.
     pub(crate) fn take_delta(&self, timeout: Duration) -> Refresh {
-        let Some(requester) = self.ready_requester() else {
+        let Some((requester, card)) = self.ready_requester() else {
             return Refresh::NotReady;
         };
+        // The delta the engine was started from is about to be replaced as the state to save: if
+        // the engine could not use it, it is kept, never lost.
+        match self.engine_restore_report() {
+            Some(vxt_engine::RestoreReport::Fresh(_)) => self.saved.keep_unused_start(),
+            Some(_) => self.saved.forget_start(),
+            None => {}
+        }
         match requester.request_timed(timeout) {
             Ok((delta, timing)) => {
-                self.saved.store(&delta);
+                self.saved.store(&delta, card);
                 Refresh::Taken(timing)
             }
             Err(e) => {
@@ -440,10 +631,35 @@ impl Hub {
         });
     }
 
+    /// Before the engine switches to `card`: keep the running card's state (a fresh one when the
+    /// engine can give it), and queue the chosen card's kept state, or none, for the start. The
+    /// state is kept before it stops being the state to save, so a save in between finds it in
+    /// one field or the other.
+    pub(crate) fn swap_card_states(&self, card: CardMode) {
+        let _turn = SavedState::lock(&self.saved.turn);
+        if self.take_delta(REFRESH_TIMEOUT) == Refresh::Failed {
+            log::warn!("VXT Emulator: the card's newest changes were not taken before the switch");
+        }
+        match self.saved.newest_with_card() {
+            // The state to save is already the chosen card's: it is the one to start from.
+            Some((_, owner)) if owner == card => return,
+            Some((text, owner)) => self.saved.shelve_card(owner, text),
+            None => {}
+        }
+        let restore = self.saved.unshelve_card(card).and_then(|text| match decode_base64(&text) {
+            Ok(delta) => Some(delta),
+            Err(e) => {
+                nih_error!("VXT Emulator: a kept state for {} is not valid base64: {e}", card.label());
+                None
+            }
+        });
+        self.saved.replace_pending(restore, card);
+    }
+
     /// The host gave the plugin a saved state: restore the engine from it now if it runs another
     /// state, or at its next start.
     pub fn offer_restore(&self, delta: &[u8]) {
-        self.saved.set_pending(delta);
+        self.saved.set_pending(delta, self.card());
         if self.has_engine()
             && !self.saved.applied_is(delta)
             && let Some(package) = self.package()
@@ -476,6 +692,9 @@ impl Hub {
                 // A parked engine (deactivated, within its grace period) is neither refreshed nor
                 // logged: it does no work, and its counters would only repeat.
                 let parked = hub.is_parked();
+                if !parked && let Some(stats) = hub.engine_stats() {
+                    hub.saved.note_storage_writes(stats.storage_writes, now);
+                }
                 if !parked && hub.saved.refresh_due(now) {
                     hub.run_refresh(now);
                 }
@@ -507,9 +726,10 @@ impl Hub {
     #[must_use]
     pub fn restore_note(&self) -> Option<String> {
         match self.engine_restore_report()? {
-            vxt_engine::RestoreReport::Fresh(reason) => {
-                Some(format!("Saved state not used: {reason}. Started fresh."))
-            }
+            vxt_engine::RestoreReport::Fresh(reason) => Some(format!(
+                "Saved state not used: {reason}. Started fresh. The old state is kept in the project \
+                 file, not lost."
+            )),
             _ => None,
         }
     }
@@ -744,7 +964,65 @@ mod tests {
     fn a_saved_delta_is_served_as_encoded_text() {
         let saved = SavedState::default();
         assert!(saved.text().is_empty());
-        saved.store(&[1, 2, 3, 4]);
+        saved.store(&[1, 2, 3, 4], CardMode::VSynth);
         assert_eq!(*saved.text(), encode_base64(&[1, 2, 3, 4]));
+    }
+
+    /// A start the engine could not use is kept in the kept-states field (once, newest three),
+    /// and the field's text round-trips.
+    #[test]
+    fn an_unused_saved_state_is_kept_not_lost() {
+        let saved = SavedState::default();
+        for delta in [[1u8, 1], [2, 2], [2, 2], [3, 3], [4, 4]] {
+            saved.set_pending(&delta, CardMode::VSynth);
+            assert_eq!(saved.take_pending().as_deref(), Some(&delta[..]));
+            saved.keep_unused_start();
+        }
+        assert_eq!(saved.unused_kept(), MAX_UNUSED_KEPT, "a repeat is kept once, and only the newest three");
+        let text = saved.kept_text();
+        assert!(!text.contains(&encode_base64(&[1, 1])), "the oldest is dropped");
+        assert!(text.contains(&encode_base64(&[4, 4])));
+
+        let other = SavedState::default();
+        other.set_kept_text(&format!("{text}garbage\n"));
+        assert_eq!(*other.kept_text(), *text, "the field's text round-trips; a bad line is ignored");
+
+        saved.set_pending(&[9, 9], CardMode::VSynth);
+        saved.take_pending();
+        saved.forget_start();
+        saved.keep_unused_start();
+        assert!(!saved.kept_text().contains(&encode_base64(&[9, 9])), "a start the engine used is not kept");
+    }
+
+    /// A switched-away card's state is kept per card and handed back once.
+    #[test]
+    fn a_card_state_is_shelved_and_unshelved() {
+        let saved = SavedState::default();
+        saved.shelve_card(CardMode::Vc1, Arc::new("old".into()));
+        saved.shelve_card(CardMode::Vc1, Arc::new("new".into()));
+        assert_eq!(saved.unshelve_card(CardMode::Vc1).as_deref().map(String::as_str), Some("new"));
+        assert!(saved.unshelve_card(CardMode::Vc1).is_none());
+        assert!(saved.kept_text().is_empty());
+    }
+
+    /// A WRITE to the flash is saved once the flash has been quiet for [`STORAGE_QUIET`], even
+    /// with a note held and right after the last refresh. The first count is only a baseline.
+    #[test]
+    fn a_flash_write_is_saved_within_a_second() {
+        let saved = SavedState::default();
+        let t0 = Instant::now();
+        saved.refreshed(t0);
+        saved.note_midi(&[0x90, 60, 100]);
+        saved.note_storage_writes(40, t0);
+        assert!(!saved.refresh_due(t0 + Duration::from_secs(2)), "the first count is a baseline, not a write");
+
+        saved.note_storage_writes(43, t0);
+        assert!(!saved.refresh_due(t0 + Duration::from_millis(500)), "the flash may still be writing");
+        assert!(saved.refresh_due(t0 + STORAGE_QUIET), "due one second after the write, note held or not");
+
+        saved.begin_refresh();
+        saved.note_storage_writes(43, t0);
+        saved.note_change();
+        assert!(!saved.refresh_due(t0 + Duration::from_secs(2)), "saved: no write since, the usual deferrals apply");
     }
 }

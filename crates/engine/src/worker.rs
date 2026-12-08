@@ -740,6 +740,9 @@ fn play(
                 }
             }
             shared.skipped_cycles.store(m.skipped_cycles, Ordering::Relaxed);
+            let flash = &m.board.nand_stats.commands;
+            let writes = [0x10, 0xD0].iter().filter_map(|c| flash.get(c)).sum::<u64>();
+            shared.storage_writes.store(writes, Ordering::Relaxed);
             publish_dsp(m, shared, &mut last_dsp);
             publish_display(m, shared, &config.framebuffer, synth_sync, &mut last_fb);
         }

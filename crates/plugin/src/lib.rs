@@ -185,6 +185,9 @@ pub struct VxtParams {
     /// The emulator's state as a delta against the cached boot snapshot (base64). See `state`.
     #[persist = "machine-state"]
     pub machine_state: state::MachineState,
+    /// Saved states that are not running (a switched-away V-Card's, one the engine could not use).
+    #[persist = "machine-state-kept"]
+    pub machine_state_kept: state::KeptStates,
 }
 
 /// Cap logging at warnings for the whole process. The JIT's code generator (Cranelift) logs
@@ -222,6 +225,7 @@ impl Default for VxtEmulator {
                     EguiState::from_size(width, height)
                 },
                 machine_state: state::MachineState::new(Arc::clone(&hub)),
+                machine_state_kept: state::KeptStates::new(Arc::clone(&hub)),
             }),
             hub,
             audio: None,
