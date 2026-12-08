@@ -16,7 +16,6 @@
 use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
 use std::ops::Deref;
-use std::path::Path;
 use std::ptr::{self, NonNull};
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
@@ -38,7 +37,8 @@ use vst3_sys::vst::{
 use vst3_sys::{ComInterface, IID, RawVstPtr, VST3, VstPtr};
 
 use super::{
-    AudioClock, Blocks, Note, Options, Plugin, Probe, Queue, SHARED, drive, ms, nanos, on_main_thread, peak, request_restart, sample_rate,
+    AudioClock, Blocks, Note, Options, Plugin, Probe, Queue, SHARED, checkpoint, drive, ms, nanos, on_main_thread, peak, request_restart,
+    sample_rate,
 };
 #[cfg(windows)]
 use super::{now_ns, secs};
@@ -678,7 +678,8 @@ fn module_entry(library: &libloading::Library) -> Result<(), String> {
     Ok(())
 }
 
-fn module_exit(library: &libloading::Library) {
+/// The module's exit function (`ExitDll` on Windows), called by the shared unload step.
+pub fn module_exit(library: &libloading::Library) {
     #[cfg(windows)]
     const EXIT: &[u8] = b"ExitDll\0";
     #[cfg(target_os = "macos")]
@@ -773,13 +774,13 @@ fn bus_counts(component: &VstPtr<dyn IComponent>) -> (i32, i32, i32) {
 
 /// The VST3 lifecycle, as Maschine-like hosts do it: module entry, factory, component (initialized
 /// with the host application), processor and controller, component handler, bus arrangements,
-/// `setupProcessing`, `setActive(true)`, `setProcessing(true)`, the run, then the way down.
+/// `setupProcessing`, `setActive(true)`, `setProcessing(true)`, the run, then the way down to the
+/// last reference released (the module's exit function and the unload are the caller's, in the
+/// teardown mode's order).
 #[allow(clippy::too_many_lines, reason = "one host lifecycle, step by step, reads best in one place")]
 #[cfg_attr(not(windows), allow(unused_variables, reason = "the editor is Windows only"))]
-pub fn run(binary: &Path, options: Options, gui_ok: bool, queue: &Queue) -> Result<bool, String> {
-    // SAFETY: loading the plugin runs its initialisers, which is what a host does too.
-    let library = unsafe { libloading::Library::new(binary) }.map_err(|e| format!("load: {e}"))?;
-    module_entry(&library)?;
+pub fn run(library: &libloading::Library, options: Options, gui_ok: bool, queue: &Queue) -> Result<bool, String> {
+    module_entry(library)?;
     let factory = {
         // SAFETY: `GetPluginFactory` is the VST3 factory entry point; it returns an owned reference.
         unsafe {
@@ -907,6 +908,7 @@ pub fn run(binary: &Path, options: Options, gui_ok: bool, queue: &Queue) -> Resu
 
         #[cfg(windows)]
         close_editor(&mut probe);
+        checkpoint("after-editor-close");
         SHARED.stop_audio.store(true, Ordering::Release);
         let _ = audio.join();
         let Plugin::Vst3(instance) = probe.plugin else { unreachable!("a VST3 run holds a VST3 instance") };
@@ -916,8 +918,6 @@ pub fn run(binary: &Path, options: Options, gui_ok: bool, queue: &Queue) -> Resu
         stalled
     };
     drop(factory);
-    module_exit(&library);
-    drop(library);
     Ok(stalled)
 }
 

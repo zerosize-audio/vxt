@@ -57,7 +57,19 @@
 //!                      even when another window is under it (the first CI runs did this)
 //!   --phases           do not load the plugin: boot the engine directly with the plugin's cache
 //!                      folder and print its status changes with times (time to Ready)
+//!   --teardown MODE    the way down after the plugin is destroyed: unload-first (default: unload
+//!                      the library, then destroy the host window), pump (dispatch the main
+//!                      thread's messages first), host-first (destroy the host window, dispatch,
+//!                      then unload)
+//!   --teardown-pump-ms N  how long pump and host-first dispatch messages (default 200)
 //! ```
+//!
+//! The way down prints `probe: checkpoint <name>` at each step (`after-editor-close`,
+//! `after-plugin-destroy`, `after-pump`, `after-unload`, `after-host-destroy`, `exit`), so the log
+//! shows the last step reached. On Windows each checkpoint also lists the process's windows and
+//! threads with the module their procedure or start address is in, and a vectored exception handler
+//! reports the first faults with their address and thread, and whether the address lies in the
+//! plugin's image as it was mapped (see `ui_stall_probe/diag.rs`).
 //!
 //! The package is the plugin's own lookup: `VXT_PACKAGE` (no project state is loaded here). The
 //! cache is the plugin's: `%APPDATA%\VXT Emulator\cache` on Windows, `$HOME/Library/Application
@@ -78,6 +90,9 @@ use std::time::{Duration, Instant};
 
 #[path = "ui_stall_probe/vst3.rs"]
 mod vst3;
+#[cfg(windows)]
+#[path = "ui_stall_probe/diag.rs"]
+mod diag;
 
 use clap_sys::audio_buffer::clap_audio_buffer;
 use clap_sys::entry::clap_plugin_entry;
@@ -185,6 +200,35 @@ struct Options {
     /// the host-band click sent even when another window is under that point.
     old_placement: bool,
     phases: bool,
+    /// The order of the way down after the plugin is destroyed (see [`Teardown`]).
+    teardown: Teardown,
+    /// How long the `pump` and `host-first` teardowns dispatch the main thread's messages.
+    teardown_pump: Duration,
+}
+
+/// The order of the way down once the plugin is shut down (`--teardown`). The editor is closed and
+/// the plugin destroyed the same way in every mode; the modes differ in when the main thread's
+/// messages are dispatched, the library unloaded and the host window destroyed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Teardown {
+    /// Unload the library (VST3: `ExitDll` first), then destroy the host window, no message
+    /// dispatched in between (what 709efd0 did).
+    UnloadFirst,
+    /// Dispatch the main thread's messages for `--teardown-pump-ms`, then unload, then destroy the
+    /// host window.
+    Pump,
+    /// Remove the hooks and destroy the host window, dispatch messages, then unload (b607c0e's order).
+    HostFirst,
+}
+
+impl Teardown {
+    const fn name(self) -> &'static str {
+        match self {
+            Self::UnloadFirst => "unload-first",
+            Self::Pump => "pump",
+            Self::HostFirst => "host-first",
+        }
+    }
 }
 
 fn default_bundle(format: Format) -> PathBuf {
@@ -206,6 +250,8 @@ fn parse_options() -> Result<Options, String> {
         capture_steal: false,
         old_placement: false,
         phases: false,
+        teardown: Teardown::UnloadFirst,
+        teardown_pump: Duration::from_millis(200),
     };
     let mut args = std::env::args_os().skip(1);
     let number = |v: Option<std::ffi::OsString>, what: &str| -> Result<u64, String> {
@@ -248,6 +294,15 @@ fn parse_options() -> Result<Options, String> {
             Some("--capture-steal") => o.capture_steal = true,
             Some("--old-placement") => o.old_placement = true,
             Some("--phases") => o.phases = true,
+            Some("--teardown") => {
+                o.teardown = match args.next().as_ref().and_then(|v| v.to_str()) {
+                    Some("unload-first") => Teardown::UnloadFirst,
+                    Some("pump") => Teardown::Pump,
+                    Some("host-first") => Teardown::HostFirst,
+                    _ => return Err("--teardown needs unload-first, pump or host-first".into()),
+                };
+            }
+            Some("--teardown-pump-ms") => o.teardown_pump = Duration::from_millis(number(args.next(), "--teardown-pump-ms")?),
             Some(s) if s.starts_with("--") => return Err(format!("unknown option {s}")),
             _ => bundle = Some(PathBuf::from(arg)),
         }
@@ -1622,7 +1677,7 @@ impl Probe {
             String::new()
         };
         println!(
-            "probe: RESULT stall={} ready(state)={} audio={} input_missed={} input_not_judged={} capture_kept={} host_click_missed={} host_click_not_sent={} format={} restarts={}{set_state}",
+            "probe: RESULT stall={} ready(state)={} audio={} input_missed={} input_not_judged={} capture_kept={} host_click_missed={} host_click_not_sent={} format={} restarts={} teardown={}{set_state}",
             if stalled { "yes" } else { "no" },
             at(self.state_ready_at),
             at(self.audio_at),
@@ -1633,6 +1688,7 @@ impl Probe {
             self.input.host_clicks_blocked,
             self.options.format.name(),
             t.restarts,
+            self.options.teardown.name(),
         );
         stalled
     }
@@ -1903,7 +1959,7 @@ mod win {
         }
     }
 
-    fn class_name(hwnd: HWND) -> String {
+    pub fn class_name(hwnd: HWND) -> String {
         let mut buf = [0u16; 128];
         // SAFETY: a buffer of the length given.
         let n = unsafe { GetClassNameW(hwnd, buf.as_mut_ptr(), 128) };
@@ -2637,24 +2693,131 @@ fn run(options: Options) -> Result<bool, String> {
         rx
     };
 
-    let stalled = match options.format {
-        Format::Clap => run_clap(&binary, options, gui_ok, &queue),
-        Format::Vst3 => vst3::run(&binary, options, gui_ok, &queue),
+    // The library stays loaded (and, for VST3, `ExitDll` uncalled) until the teardown mode says so.
+    // SAFETY: loading the plugin runs its initialisers, which is what a host does too.
+    let library = match unsafe { libloading::Library::new(&binary) } {
+        Ok(library) => library,
+        Err(e) => {
+            destroy_host(&queue);
+            return Err(format!("load: {e}"));
+        }
     };
     #[cfg(windows)]
-    {
-        SHARED.host_hwnd.store(0, Ordering::Release);
-        win::remove_hooks();
-        win::destroy(queue);
+    let library = {
+        // The image's range, for the census and the crash reporter after the unload.
+        let raw = libloading::os::windows::Library::from(library).into_raw();
+        diag::note_plugin_image(raw);
+        // SAFETY: the handle just taken from the library, given back to it unchanged.
+        libloading::Library::from(unsafe { libloading::os::windows::Library::from_raw(raw) })
+    };
+
+    let (format, teardown, pump) = (options.format, options.teardown, options.teardown_pump);
+    let stalled = match format {
+        Format::Clap => run_clap(&library, &binary, options, gui_ok, &queue),
+        Format::Vst3 => vst3::run(&library, options, gui_ok, &queue),
+    };
+    if let Err(e) = &stalled {
+        println!("probe: the run failed: {e}");
     }
+    checkpoint("after-plugin-destroy");
+    tear_down(teardown, pump, library, format, &queue);
     stalled
 }
 
-/// The CLAP lifecycle: entry, factory, plugin, activate, the run, then the way down.
+/// A named step of the way down: the line first (so the log shows the last step reached), then, on
+/// Windows, the census of the process's windows and threads; flushed.
+fn checkpoint(name: &str) {
+    println!("probe: checkpoint {name}");
+    #[cfg(windows)]
+    diag::census(name);
+    let _ = std::io::Write::flush(&mut std::io::stdout());
+}
+
+/// The rest of the way down once the plugin is destroyed, in the order `mode` gives.
+#[cfg_attr(windows, allow(clippy::trivially_copy_pass_by_ref, reason = "the queue is a window handle here, a channel elsewhere"))]
+fn tear_down(mode: Teardown, pump: Duration, library: libloading::Library, format: Format, queue: &Queue) {
+    println!("probe: teardown {}", mode.name());
+    match mode {
+        Teardown::UnloadFirst => {
+            unload(library, format);
+            checkpoint("after-unload");
+            destroy_host(queue);
+            checkpoint("after-host-destroy");
+        }
+        Teardown::Pump => {
+            pump_messages(pump);
+            checkpoint("after-pump");
+            unload(library, format);
+            checkpoint("after-unload");
+            destroy_host(queue);
+            checkpoint("after-host-destroy");
+        }
+        Teardown::HostFirst => {
+            destroy_host(queue);
+            checkpoint("after-host-destroy");
+            pump_messages(pump);
+            checkpoint("after-pump");
+            unload(library, format);
+            checkpoint("after-unload");
+        }
+    }
+}
+
+/// Unload the plugin: the module's exit function for VST3 (`ExitDll` on Windows), then the library.
+/// The one unload step both formats share.
+fn unload(library: libloading::Library, format: Format) {
+    if format == Format::Vst3 {
+        println!("probe: teardown step: the module's exit function");
+        let _ = std::io::Write::flush(&mut std::io::stdout());
+        vst3::module_exit(&library);
+    }
+    println!("probe: teardown step: unload the library");
+    let _ = std::io::Write::flush(&mut std::io::stdout());
+    drop(library);
+}
+
+/// Remove the message hooks and destroy the host window (Windows; there is none elsewhere).
+#[cfg_attr(windows, allow(clippy::trivially_copy_pass_by_ref, reason = "the queue is a window handle here, a channel elsewhere"))]
+fn destroy_host(queue: &Queue) {
+    #[cfg(windows)]
+    {
+        println!("probe: teardown step: remove the hooks, destroy the host window");
+        let _ = std::io::Write::flush(&mut std::io::stdout());
+        SHARED.host_hwnd.store(0, Ordering::Release);
+        win::remove_hooks();
+        win::destroy(*queue);
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = queue;
+        println!("probe: teardown step: no host window to destroy off Windows");
+    }
+}
+
+/// Dispatch the main thread's messages for `time`, as a host's UI thread does between closing a
+/// plugin and unloading it (macOS: the main run loop, where nih-plug's VST3 wrapper posts its tasks).
+fn pump_messages(time: Duration) {
+    println!("probe: teardown step: dispatch messages for {} ms", time.as_millis());
+    let _ = std::io::Write::flush(&mut std::io::stdout());
+    #[cfg(windows)]
+    println!("probe: teardown pump: {}", diag::pump(time));
+    #[cfg(not(windows))]
+    {
+        let until = Instant::now() + time;
+        let mut turns = 0u32;
+        while Instant::now() < until {
+            vst3::pump_main_run_loop();
+            turns += 1;
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        println!("probe: teardown pump: ran the main run loop {turns} times in {} ms", time.as_millis());
+    }
+}
+
+/// The CLAP lifecycle: entry, factory, plugin, activate, the run, then the way down to `deinit`
+/// (the library is unloaded by [`tear_down`]).
 #[cfg_attr(not(windows), allow(unused_variables, reason = "the editor and the host window are Windows only"))]
-fn run_clap(binary: &Path, options: Options, gui_ok: bool, queue: &Queue) -> Result<bool, String> {
-    // SAFETY: loading the plugin runs its initialisers, which is what a host does too.
-    let library = unsafe { libloading::Library::new(binary) }.map_err(|e| format!("load: {e}"))?;
+fn run_clap(library: &libloading::Library, binary: &Path, options: Options, gui_ok: bool, queue: &Queue) -> Result<bool, String> {
     let entry: *const clap_plugin_entry = {
         // SAFETY: `clap_entry` is the CLAP entry point, a static `clap_plugin_entry`.
         let symbol = unsafe { library.get::<*const clap_plugin_entry>(b"clap_entry\0") }.map_err(|e| format!("clap_entry: {e}"))?;
@@ -2734,6 +2897,7 @@ fn run_clap(binary: &Path, options: Options, gui_ok: bool, queue: &Queue) -> Res
                 probe.gui_call("destroy", || f(plugin));
             }
         }
+        checkpoint("after-editor-close");
         SHARED.stop_audio.store(true, Ordering::Release);
         let _ = audio.join();
         (p.deactivate.ok_or("no deactivate")?)(plugin);
@@ -2743,7 +2907,6 @@ fn run_clap(binary: &Path, options: Options, gui_ok: bool, queue: &Queue) -> Res
         (entry.deinit.ok_or("no deinit")?)();
         stalled
     };
-    drop(library);
     Ok(stalled)
 }
 
@@ -2772,6 +2935,8 @@ impl Probe {
 }
 
 fn main() -> ExitCode {
+    #[cfg(windows)]
+    diag::install_crash_reporter();
     let options = match parse_options() {
         Ok(o) => o,
         Err(e) => {
@@ -2788,12 +2953,14 @@ fn main() -> ExitCode {
             }
         };
     }
-    match run(options) {
+    let code = match run(options) {
         Ok(false) => ExitCode::SUCCESS,
         Ok(true) => ExitCode::FAILURE,
         Err(e) => {
             eprintln!("probe: {e}");
             ExitCode::from(2)
         }
-    }
+    };
+    checkpoint("exit");
+    code
 }

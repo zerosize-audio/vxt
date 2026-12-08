@@ -82,8 +82,10 @@ libc = "0.2"
 
 [target.'cfg(windows)'.dev-dependencies]
 # The UI stall probe (examples/ui_stall_probe.rs): its Win32 host window, message loop, synthetic
-# mouse input and OpenGL check. Examples only; the plugin itself does not use these features.
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging", "Win32_UI_Input_KeyboardAndMouse", "Win32_System_LibraryLoader", "Win32_Graphics_Gdi", "Win32_Graphics_OpenGL"] }
+# mouse input and OpenGL check, and its teardown diagnostics (ui_stall_probe/diag.rs: the vectored
+# exception handler, the window and thread census). Examples only; the plugin itself does not use
+# these features.
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging", "Win32_UI_Input_KeyboardAndMouse", "Win32_System_LibraryLoader", "Win32_Graphics_Gdi", "Win32_Graphics_OpenGL", "Win32_System_Diagnostics_Debug", "Win32_System_Kernel", "Win32_System_Diagnostics_ToolHelp", "Win32_System_ProcessStatus", "Win32_System_Threading"] }
 
 [lints.rust]
 unsafe_code = "allow"

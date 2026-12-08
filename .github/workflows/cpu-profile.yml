@@ -1,15 +1,19 @@
 name: cpu-profile
 
-# Issue #4 ("GUI becomes unresponsive", Maschine 2 / Windows 10): the UI stall probe
-# (crates/plugin/examples/ui_stall_probe.rs) hosts the plugin on Windows as Maschine 2 does, the VST3
-# build (ui_stall_probe/vst3.rs) and, as a cross-check with the earlier runs, the CLAP build. It
-# opens the editor in a Win32 window when the runner has OpenGL 3.2, drives it with synthetic input
-# and measures how long the host's UI thread could not answer, the main-thread plugin calls, the
-# restarts the plugin asks for, the engine state and whether input reaches the plugin. Two builds
-# are compared: base = release 0.1.9 (the plugin's sources, vendored baseview and README as at
-# e524ad1) and fix = this tree. Cases, on one cache the first (cold) run fills: per build, warm,
-# mouse capture taken mid-drag, 4096-frame blocks at 44.1 kHz (the latency restart loop), large and
-# varying blocks, 512-frame blocks, and a state load (`setState`) every 5 s while processing.
+# What crashes the UI stall probe (crates/plugin/examples/ui_stall_probe.rs) after it unloads the
+# plugin on Windows. Run 47989808294 (709efd0) printed every case's RESULT and shutdown lines, then the
+# probe died (exit 139 or 127), VST3 and CLAP alike; b607c0e, which destroyed its host window before
+# unloading the library, exited 0 with the same plugin code. The probe now takes the plugin down in
+# one of three orders (`--teardown`): unload-first (unload, then destroy the host window, nothing
+# dispatched in between: 709efd0), pump (dispatch the main thread's messages for 200 ms, then
+# unload, then destroy the host window) and host-first (destroy the host window, dispatch, unload:
+# b607c0e). It prints `probe: checkpoint <name>` at each step of the way down, with a census of the
+# process's windows and threads (each window's procedure and each thread's start address, and the
+# module they are in, marked `[plugin +0x...]` when in the plugin's image), and a vectored exception
+# handler prints `probe: CRASH ...` for the first faults: code, address, module, thread, and whether
+# the address lies in the plugin's image as it was mapped. One build of this tree, one cache the cold
+# run fills; per format, each teardown order; the VST3 without the editor; the VST3 without the OS
+# package.
 # The OS package is downloaded from Roland at run time and checked by SHA-256; it, the bundles, the
 # cache folder and the boot snapshot built from it stay on the runner and are never cached or
 # uploaded. Only the probe's text output is uploaded.
@@ -19,9 +23,6 @@ on:
       cold_seconds:
         description: Seconds for the cold run (the boot must finish inside it)
         default: "240"
-      warm_seconds:
-        description: Seconds for the warm run
-        default: "60"
       mesa_url:
         description: Optional URL of a pinned Mesa for Windows 7z (software OpenGL for the editor); empty = no Mesa
         default: ""
@@ -52,9 +53,6 @@ jobs:
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
-        with:
-          # The base build is restored from release 0.1.9's commit.
-          fetch-depth: 0
 
       - uses: dtolnay/rust-toolchain@stable
 
@@ -78,31 +76,15 @@ jobs:
             exit 1
           fi
 
-      - name: Build the probe and the two bundles (base = 0.1.9, fix = this tree)
+      - name: Build the probe and the bundles (this tree)
         working-directory: crates/plugin
-        env:
-          BASE: e524ad1
         run: |
           set -euo pipefail
-          mkdir -p "$RUNNER_TEMP/probe" "$RUNNER_TEMP/fix" "$RUNNER_TEMP/base"
-          # The probe once, from this tree; it hosts either bundle.
+          mkdir -p "$RUNNER_TEMP/probe" "$RUNNER_TEMP/fix"
           cargo build --release --example ui_stall_probe
           cp target/release/examples/ui_stall_probe.exe "$RUNNER_TEMP/probe/"
-          # fix: this tree.
           cargo xtask bundle vxt-plugin --release
           cp -R "target/bundled/VXT Emulator.vst3" "target/bundled/VXT Emulator.clap" "$RUNNER_TEMP/fix/"
-          # base: 0.1.9. The fix is exactly this diff (the capture fix in the vendored baseview, the
-          # restart-loop fix in buffer.rs and lib.rs, their README notes): restore those paths as
-          # they were at 0.1.9 and drop the file the fix added.
-          git diff --stat "$BASE" HEAD -- src vendor README.md
-          git checkout "$BASE" -- src vendor/baseview README.md
-          rm vendor/baseview/src/capture.rs
-          git status --short
-          cargo xtask bundle vxt-plugin --release
-          cp -R "target/bundled/VXT Emulator.vst3" "target/bundled/VXT Emulator.clap" "$RUNNER_TEMP/base/"
-          # Back to this tree.
-          git checkout HEAD -- src vendor/baseview README.md
-          git status --short
 
       - name: Software OpenGL (Mesa llvmpipe, pinned)
         # The runner's display driver has no OpenGL 3.2, and baseview needs it for the editor. Mesa's
@@ -127,55 +109,64 @@ jobs:
       - name: Probe
         env:
           COLD_SECONDS: ${{ inputs.cold_seconds || '240' }}
-          WARM_SECONDS: ${{ inputs.warm_seconds || '60' }}
         run: |
-          # A stall is the expected result for the reproduction, so a failing case does not stop the
-          # later ones; the step fails at the end if any case failed to run at all.
+          # A crash is the expected result for some orders, so a failing case does not stop the later
+          # ones; the step fails at the end if any case ended other than 0, 1 or 3.
           set +e
           set -uo pipefail
           out="$RUNNER_TEMP/out"
           mkdir -p "$out"
           probe="$RUNNER_TEMP/probe/ui_stall_probe.exe"
           zip="$(cygpath -w "$RUNNER_TEMP/os/VSYNTHXTv202.zip")"
-          vst3() { cygpath -w "$RUNNER_TEMP/$1/VXT Emulator.vst3"; }
-          clap() { cygpath -w "$RUNNER_TEMP/$1/VXT Emulator.clap"; }
+          vst3="$(cygpath -w "$RUNNER_TEMP/fix/VXT Emulator.vst3")"
+          clap="$(cygpath -w "$RUNNER_TEMP/fix/VXT Emulator.clap")"
           # One fresh, empty APPDATA for every case (the plugin's cache is %APPDATA%\VXT Emulator\cache),
           # filled by the cold run.
           mkdir -p "$RUNNER_TEMP/appdata"
           appdata="$(cygpath -w "$RUNNER_TEMP/appdata")"
           broken=0
+          # run NAME ARGS...: one case; NOPKG=1 runs it without the OS package (env -u VXT_PACKAGE).
           run() {
             local name=$1; shift
+            local package=(VXT_PACKAGE="$zip")
+            if [ "${NOPKG:-}" = 1 ]; then package=(-u VXT_PACKAGE); fi
             echo "== $name: $*" | tee "$out/$name.txt"
             # The probe ends itself; the timeout only catches a host that never comes back.
-            timeout 1200 env VXT_PACKAGE="$zip" APPDATA="$appdata" "$probe" "$@" >> "$out/$name.txt" 2>&1
+            timeout 1200 env "${package[@]}" APPDATA="$appdata" "$probe" "$@" >> "$out/$name.txt" 2>&1
             local code=$?
+            echo "exit=$code" >> "$out/$name.txt"
             echo "RESULT case=$name exit=$code" | tee -a "$out/$name.txt"
-            grep -E '^probe: (RESULT|ready|summary|host callbacks|setState x)|^phases: READY|stall' "$out/$name.txt" | tail -6
+            grep -E '^probe: (RESULT|ready|summary|host callbacks|setState x|CRASH|checkpoint|census [a-z-]+:|teardown pump)|^phases: READY|stall' "$out/$name.txt" | tail -24
             # 0 = no stall, 1 = stall, 3 = main thread never came back; anything else is a broken run.
             case $code in 0|1|3) ;; *) broken=1 ;; esac
           }
           gpu() { powershell -NoProfile -Command "Get-CimInstance Win32_VideoController | Format-List Name,DriverVersion"; nproc; }
           gpu > "$out/runner.txt" 2>&1
-          run cold "$(vst3 fix)" --seconds "$COLD_SECONDS"
-          for b in base fix; do
-            bundle="$(vst3 "$b")"
-            run "$b-warm" "$bundle" --seconds "$WARM_SECONDS"
-            # Mouse capture taken from the editor mid-drag (the capture fix).
-            run "$b-capture" "$bundle" --seconds 30 --capture-steal
-            # 4096-frame blocks at 44.1 kHz: in 0.1.9 every block above ~3776 frames raised the
-            # latency after `initialize` reset it, so each restart asked for the next (the
-            # restart-loop fix).
-            run "$b-block4096-44k" "$bundle" --seconds 30 --block 4096 --rate 44100
-            run "$b-vary8192" "$bundle" --seconds 45 --block vary --max-block 8192
-            run "$b-block512" "$bundle" --seconds 30 --block 512
-            # A host loading state while processing (preset, undo, project switch): VST3 `setState`
-            # runs `initialize` again on the host's main thread.
-            run "$b-setstate" "$bundle" --seconds 60 --set-state-every 5
+          run cold "$vst3" --seconds "$COLD_SECONDS" --teardown unload-first
+          for mode in unload-first pump host-first; do
+            run "vst3-$mode" "$vst3" --seconds 30 --teardown "$mode"
           done
-          # The CLAP build, as a cross-check with the earlier runs.
-          run fix-capture-clap "$(clap fix)" --seconds 30 --capture-steal
+          for mode in unload-first pump host-first; do
+            run "clap-$mode" "$clap" --seconds 30 --teardown "$mode"
+          done
+          # No editor: nothing of baseview's in the host window when the library goes.
+          run vst3-nogui-unload-first "$vst3" --seconds 30 --no-gui --teardown unload-first
+          # No OS package: the engine never starts, the editor is open.
+          NOPKG=1 run nopkg-vst3-unload-first "$vst3" --seconds 30 --teardown unload-first
           exit $broken
+
+      - name: Summary
+        if: always()
+        run: |
+          # Per case: the result, the exit code, every checkpoint with its census line and the windows
+          # and threads in the plugin's image under it, the pump, and any fault the handler reported.
+          for f in "$RUNNER_TEMP/out"/*.txt; do
+            case "$(basename "$f")" in runner.txt) continue ;; esac
+            echo "=== $(basename "$f" .txt)"
+            grep -E '^probe: (RESULT|CRASH|checkpoint|census [a-z-]+:|teardown|crash reporter|plugin image)|^probe: census (window|thread) .*\[plugin|^exit=' "$f" || echo "(no probe lines)"
+            echo "last checkpoint: $(grep -E '^probe: checkpoint' "$f" | tail -1)"
+            echo
+          done
 
       - uses: actions/upload-artifact@v4
         if: always()
