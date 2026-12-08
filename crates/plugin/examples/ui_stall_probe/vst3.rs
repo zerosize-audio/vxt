@@ -1,6 +1,9 @@
 //! The UI stall probe's VST3 host (Maschine 2 loads the VST3 build): the module and its factory, the
 //! component and its controller, the audio thread's `process`, the state calls, the restart a strict
-//! host does for `restartComponent`, and (Windows) the editor's `IPlugView` in the host window.
+//! host does for `restartComponent`, and (Windows, Linux) the editor's `IPlugView` in the host window.
+//! On Linux the host's `IPlugFrame` is also its `Steinberg::Linux::IRunLoop`: nih-plug's wrapper
+//! registers a socket there and posts its GUI-thread tasks through it while the editor is open, and
+//! the main thread's loop services it (see [`run_loop`]).
 //!
 //! The interfaces come from `vst3-sys`, the bindings nih-plug's VST3 wrapper implements, at the same
 //! commit: the vtables, IIDs and structs the probe calls are the ones the plugin was built against.
@@ -40,8 +43,10 @@ use super::{
     AudioClock, Blocks, Note, Options, Plugin, Probe, Queue, SHARED, checkpoint, drive, ms, nanos, on_main_thread, peak, request_restart,
     sample_rate,
 };
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 use super::{now_ns, secs};
+#[cfg(target_os = "linux")]
+use vst3_sys::gui::linux::{FileDescriptor, IEventHandler, IRunLoop, ITimerHandler, TimerInterval};
 
 /// `ProcessContext` state flags (the bindings do not have them): tempo, time signature and the
 /// continuous time are valid; the transport is stopped.
@@ -199,8 +204,14 @@ impl IComponentHandler for ComponentHandler {
     }
 }
 
-/// The editor's frame: `resizeView` resizes the host window and tells the view its new size.
+/// The editor's frame: `resizeView` resizes the host window and tells the view its new size. On
+/// Linux it is also the host's run loop (nih-plug asks the frame for `IRunLoop`).
+#[cfg(not(target_os = "linux"))]
 #[VST3(implements(IPlugFrame))]
+struct PlugFrame {}
+
+#[cfg(target_os = "linux")]
+#[VST3(implements(IPlugFrame, IRunLoop))]
 struct PlugFrame {}
 
 impl IPlugFrame for PlugFrame {
@@ -218,12 +229,185 @@ impl IPlugFrame for PlugFrame {
                 super::win::set_client_size(host as super::win::HWND, r.right - r.left, r.bottom - r.top + super::HOST_BAND);
             }
         }
+        #[cfg(target_os = "linux")]
+        {
+            // SAFETY: the plugin's rectangle, valid for the call.
+            let r = unsafe { *new_size };
+            super::lin::set_host_size(u32::try_from(r.right - r.left).unwrap_or(1), u32::try_from(r.bottom - r.top).unwrap_or(1));
+        }
         if let Some(view) = view.upgrade() {
             // SAFETY: the view the plugin passed, with its rectangle.
             unsafe { view.on_size(new_size) };
         }
         kResultOk
     }
+}
+
+#[cfg(target_os = "linux")]
+impl IRunLoop for PlugFrame {
+    unsafe fn register_event_handler(&self, handler: SharedVstPtr<dyn IEventHandler>, fd: FileDescriptor) -> tresult {
+        run_loop::register_handler(handler, fd)
+    }
+
+    unsafe fn unregister_event_handler(&self, handler: SharedVstPtr<dyn IEventHandler>) -> tresult {
+        run_loop::unregister_handler(handler)
+    }
+
+    unsafe fn register_timer(&self, timer: SharedVstPtr<dyn ITimerHandler>, ms: TimerInterval) -> tresult {
+        run_loop::register_timer(timer, ms)
+    }
+
+    unsafe fn unregister_timer(&self, timer: SharedVstPtr<dyn ITimerHandler>) -> tresult {
+        run_loop::unregister_timer(timer)
+    }
+}
+
+/// The host's run loop on Linux (`Steinberg::Linux::IRunLoop`), the least a host must do: the
+/// plugin registers file descriptors with an event handler and timers with an interval, and the
+/// main thread's loop calls `onFDIsSet` for a descriptor that is readable and `onTimer` for a timer
+/// that is due ([`service`]). The handlers are not reference-counted here: the plugin unregisters
+/// each before it goes (nih-plug does, when the frame is unset).
+#[cfg(target_os = "linux")]
+pub mod run_loop {
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{Duration, Instant};
+
+    use vst3_sys::base::{kInvalidArgument, kResultOk, tresult};
+    use vst3_sys::gui::linux::{FileDescriptor, IEventHandler, ITimerHandler, TimerInterval};
+    use vst3_sys::utils::SharedVstPtr;
+    use vst3_sys::{ComInterface, RawVstPtr};
+
+    type HandlerPtr = *mut *mut <dyn IEventHandler as ComInterface>::VTable;
+    type TimerPtr = *mut *mut <dyn ITimerHandler as ComInterface>::VTable;
+
+    /// Registered handlers (interface pointer as an integer, descriptor) and timers (pointer,
+    /// interval, next time due).
+    static HANDLERS: Mutex<Vec<(usize, FileDescriptor)>> = Mutex::new(Vec::new());
+    static TIMERS: Mutex<Vec<(usize, Duration, Instant)>> = Mutex::new(Vec::new());
+    static REGISTERED: AtomicU64 = AtomicU64::new(0);
+    static UNREGISTERED: AtomicU64 = AtomicU64::new(0);
+    static FD_CALLS: AtomicU64 = AtomicU64::new(0);
+    static TIMERS_REGISTERED: AtomicU64 = AtomicU64::new(0);
+    static TIMER_CALLS: AtomicU64 = AtomicU64::new(0);
+
+    pub fn register_handler(handler: SharedVstPtr<dyn IEventHandler>, fd: FileDescriptor) -> tresult {
+        let mut handler = handler;
+        if handler.is_null() || fd < 0 {
+            return kInvalidArgument;
+        }
+        let Ok(mut handlers) = HANDLERS.lock() else { return kInvalidArgument };
+        handlers.push((handler.as_ptr() as usize, fd));
+        REGISTERED.fetch_add(1, Ordering::Relaxed);
+        println!("probe: run loop: the plugin registered an event handler for fd {fd}");
+        kResultOk
+    }
+
+    pub fn unregister_handler(handler: SharedVstPtr<dyn IEventHandler>) -> tresult {
+        let mut handler = handler;
+        let key = handler.as_ptr() as usize;
+        let Ok(mut handlers) = HANDLERS.lock() else { return kInvalidArgument };
+        let before = handlers.len();
+        handlers.retain(|&(h, _)| h != key);
+        if handlers.len() == before {
+            return kInvalidArgument;
+        }
+        UNREGISTERED.fetch_add(1, Ordering::Relaxed);
+        println!("probe: run loop: the plugin unregistered its event handler");
+        kResultOk
+    }
+
+    pub fn register_timer(timer: SharedVstPtr<dyn ITimerHandler>, ms: TimerInterval) -> tresult {
+        let mut timer = timer;
+        if timer.is_null() {
+            return kInvalidArgument;
+        }
+        let every = Duration::from_millis(ms.max(1));
+        let Ok(mut timers) = TIMERS.lock() else { return kInvalidArgument };
+        timers.push((timer.as_ptr() as usize, every, Instant::now() + every));
+        TIMERS_REGISTERED.fetch_add(1, Ordering::Relaxed);
+        println!("probe: run loop: the plugin registered a timer every {ms} ms");
+        kResultOk
+    }
+
+    pub fn unregister_timer(timer: SharedVstPtr<dyn ITimerHandler>) -> tresult {
+        let mut timer = timer;
+        let key = timer.as_ptr() as usize;
+        let Ok(mut timers) = TIMERS.lock() else { return kInvalidArgument };
+        let before = timers.len();
+        timers.retain(|&(t, _, _)| t != key);
+        if timers.len() == before { kInvalidArgument } else { kResultOk }
+    }
+
+    /// Call the handlers whose descriptor is readable and the timers that are due, without waiting.
+    /// On the main thread. A handler or timer unregistered by an earlier call is skipped.
+    pub fn service() {
+        let handlers = HANDLERS.lock().map(|h| h.clone()).unwrap_or_default();
+        if !handlers.is_empty() {
+            let mut fds: Vec<libc::pollfd> = handlers.iter().map(|&(_, fd)| libc::pollfd { fd, events: libc::POLLIN, revents: 0 }).collect();
+            let count = libc::nfds_t::try_from(fds.len()).unwrap_or(0);
+            // SAFETY: an array of `count` pollfd structs; no wait.
+            let ready = unsafe { libc::poll(fds.as_mut_ptr(), count, 0) };
+            if ready > 0 {
+                for (&(handler, fd), polled) in handlers.iter().zip(&fds) {
+                    let still = HANDLERS.lock().is_ok_and(|h| h.iter().any(|&(p, f)| p == handler && f == fd));
+                    if polled.revents & libc::POLLIN == 0 || !still {
+                        continue;
+                    }
+                    // SAFETY: a handler the plugin registered and has not unregistered.
+                    if let Some(handler) = unsafe { RawVstPtr::<dyn IEventHandler>::new(handler as HandlerPtr) } {
+                        FD_CALLS.fetch_add(1, Ordering::Relaxed);
+                        // SAFETY: on the host's UI thread, as the plugin expects.
+                        unsafe { handler.on_fd_is_set(fd) };
+                    }
+                }
+            }
+        }
+        let now = Instant::now();
+        let due: Vec<usize> = TIMERS
+            .lock()
+            .map(|mut timers| {
+                timers
+                    .iter_mut()
+                    .filter(|t| t.2 <= now)
+                    .map(|t| {
+                        t.2 = now + t.1;
+                        t.0
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        for timer in due {
+            let still = TIMERS.lock().is_ok_and(|t| t.iter().any(|&(p, _, _)| p == timer));
+            // SAFETY: a timer the plugin registered and has not unregistered.
+            if still && let Some(timer) = unsafe { RawVstPtr::<dyn ITimerHandler>::new(timer as TimerPtr) } {
+                TIMER_CALLS.fetch_add(1, Ordering::Relaxed);
+                // SAFETY: on the host's UI thread.
+                unsafe { timer.on_timer() };
+            }
+        }
+    }
+
+    /// The run loop's counts, for the lines.
+    pub fn line() -> String {
+        let n = |c: &AtomicU64| c.load(Ordering::Relaxed);
+        format!(
+            "run loop (IRunLoop): event handlers registered {} unregistered {} still registered {}, onFDIsSet calls {}, timers registered {} still registered {}, onTimer calls {}",
+            n(&REGISTERED),
+            n(&UNREGISTERED),
+            HANDLERS.lock().map_or(0, |h| h.len()),
+            n(&FD_CALLS),
+            n(&TIMERS_REGISTERED),
+            TIMERS.lock().map_or(0, |t| t.len()),
+            n(&TIMER_CALLS),
+        )
+    }
+}
+
+/// The run loop's counts (Linux), for the summary and the teardown pump.
+#[cfg(target_os = "linux")]
+pub fn run_loop_line() -> String {
+    run_loop::line()
 }
 
 /// A memory `IBStream`, as hosts give `getState` and `setState`.
@@ -477,11 +661,11 @@ pub struct Instance {
     controller: VstPtr<dyn IEditController>,
     /// The two connection points when the controller is its own object (not so with nih-plug).
     connected: Option<(VstPtr<dyn IConnectionPoint>, VstPtr<dyn IConnectionPoint>)>,
-    #[cfg_attr(not(windows), allow(dead_code))]
+    #[cfg_attr(not(any(windows, target_os = "linux")), allow(dead_code))]
     view: Option<VstPtr<dyn IPlugView>>,
     host: Own<HostApplication>,
     handler: Own<ComponentHandler>,
-    #[cfg_attr(not(windows), allow(dead_code))]
+    #[cfg_attr(not(any(windows, target_os = "linux")), allow(dead_code))]
     frame: Own<PlugFrame>,
     /// The last state `getState` gave, for `setState`.
     last_state: Option<Vec<u8>>,
@@ -713,7 +897,15 @@ pub fn pump_main_run_loop() {
     unsafe { CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.0, 0) };
 }
 
-#[cfg(all(not(windows), not(target_os = "macos")))]
+/// Service the main thread's side of the host on Linux: the VST3 run loop's descriptors and timers,
+/// and the X11 host window's events.
+#[cfg(target_os = "linux")]
+pub fn pump_main_run_loop() {
+    run_loop::service();
+    super::lin::pump_x_events();
+}
+
+#[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
 pub fn pump_main_run_loop() {}
 
 /// The audio-module class's id and name, from the factory.
@@ -778,7 +970,7 @@ fn bus_counts(component: &VstPtr<dyn IComponent>) -> (i32, i32, i32) {
 /// last reference released (the module's exit function and the unload are the caller's, in the
 /// teardown mode's order).
 #[allow(clippy::too_many_lines, reason = "one host lifecycle, step by step, reads best in one place")]
-#[cfg_attr(not(windows), allow(unused_variables, reason = "the editor is Windows only"))]
+#[cfg_attr(not(any(windows, target_os = "linux")), allow(unused_variables, reason = "the editor is Windows and Linux only"))]
 pub fn run(library: &libloading::Library, options: Options, gui_ok: bool, queue: &Queue) -> Result<bool, String> {
     module_entry(library)?;
     let factory = {
@@ -901,12 +1093,14 @@ pub fn run(library: &libloading::Library, options: Options, gui_ok: bool, queue:
 
         #[cfg(windows)]
         let editor_open = gui_ok && open_editor(&mut probe, *queue);
-        #[cfg(not(windows))]
+        #[cfg(target_os = "linux")]
+        let editor_open = gui_ok && open_editor_x11(&mut probe);
+        #[cfg(not(any(windows, target_os = "linux")))]
         let editor_open = false;
         probe = drive(probe, queue, editor_open)?;
         let stalled = probe.summary();
 
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "linux"))]
         close_editor(&mut probe);
         checkpoint("after-editor-close");
         SHARED.stop_audio.store(true, Ordering::Release);
@@ -982,8 +1176,50 @@ fn open_editor(probe: &mut Probe, host: super::win::HWND) -> bool {
     }
 }
 
-/// `removed()`, the frame unset, the view released.
-#[cfg(windows)]
+/// Open the editor as a VST3 host on Linux does: `createView("editor")`,
+/// `isPlatformTypeSupported("X11EmbedWindowID")`, `setFrame` (the frame is also the run loop),
+/// `getSize`, the host window sized to it, `attached(window, "X11EmbedWindowID")`, each timed, the
+/// threads the open starts named (see `lin::editor_opening`).
+#[cfg(target_os = "linux")]
+fn open_editor_x11(probe: &mut Probe) -> bool {
+    use super::lin;
+    const PLATFORM: &std::ffi::CStr = c"X11EmbedWindowID";
+    let Plugin::Vst3(v) = &probe.plugin else { return false };
+    let (controller, frame) = (v.controller.clone(), v.frame.iface());
+    // SAFETY: the IPlugView calls on the main thread, in their order, with valid arguments.
+    unsafe {
+        let view = probe.gui_call("createView", || controller.create_view(c"editor".as_ptr()));
+        let Some(view) = VstPtr::<dyn IPlugView>::owned(view.cast()) else {
+            println!("probe: createView(\"editor\") gave no view");
+            return false;
+        };
+        if probe.gui_call("isPlatformTypeSupported", || view.is_platform_type_supported(PLATFORM.as_ptr())) != kResultOk {
+            println!("probe: the view does not support X11EmbedWindowID");
+            return false;
+        }
+        probe.gui_call("setFrame", || view.set_frame(frame));
+        let mut rect = ViewRect::default();
+        probe.gui_call("getSize", || view.get_size(&raw mut rect));
+        let (w, h) = (rect.right - rect.left, rect.bottom - rect.top);
+        println!("probe: editor size {w} x {h}");
+        lin::set_host_size(u32::try_from(w).unwrap_or(1), u32::try_from(h).unwrap_or(1));
+        let window = lin::host_window();
+        lin::editor_opening();
+        // The window id is passed as the pointer's value.
+        let parent = ptr::without_provenance_mut::<c_void>(usize::try_from(window).unwrap_or(0));
+        let attached = probe.gui_call("attached", || view.attached(parent, PLATFORM.as_ptr())) == kResultOk;
+        lin::editor_opened();
+        println!("probe: editor attached={attached} in X11 window 0x{window:X}");
+        if let Plugin::Vst3(v) = &mut probe.plugin {
+            v.view = Some(view);
+        }
+        attached
+    }
+}
+
+/// `removed()`, the frame unset (on Linux nih-plug unregisters from the run loop then), the view
+/// released.
+#[cfg(any(windows, target_os = "linux"))]
 fn close_editor(probe: &mut Probe) {
     let view = match &mut probe.plugin {
         Plugin::Vst3(v) => v.view.take(),

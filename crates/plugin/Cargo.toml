@@ -80,6 +80,11 @@ vst3-sys = { git = "https://github.com/robbert-vdh/vst3-sys.git", branch = "fix/
 # The unload smoke host asks the loader whether the library is still mapped after the unload.
 libc = "0.2"
 
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+# The UI stall probe's X11 host window and OpenGL check (examples/ui_stall_probe/linux.rs): Xlib and
+# GLX loaded at run time, the version already in Cargo.lock. Examples only.
+x11-dl = "2.21"
+
 [target.'cfg(windows)'.dev-dependencies]
 # The UI stall probe (examples/ui_stall_probe.rs): its Win32 host window, message loop, synthetic
 # mouse input and OpenGL check, and its teardown diagnostics (ui_stall_probe/diag.rs: the vectored

@@ -1,21 +1,50 @@
 name: cpu-profile
 
-# Proof of the editor-close fix (1b83f12): what crashes the UI stall probe (crates/plugin/examples/ui_stall_probe.rs) after it unloads the
-# plugin on Windows. Run 47989808294 (709efd0) printed every case's RESULT and shutdown lines, then the
-# probe died (exit 139 or 127), VST3 and CLAP alike; b607c0e, which destroyed its host window before
-# unloading the library, exited 0 with the same plugin code. The probe now takes the plugin down in
-# one of three orders (`--teardown`): unload-first (unload, then destroy the host window, nothing
-# dispatched in between: 709efd0), pump (dispatch the main thread's messages for 200 ms, then
-# unload, then destroy the host window) and host-first (destroy the host window, dispatch, unload:
-# b607c0e). It prints `probe: checkpoint <name>` at each step of the way down, with a census of the
-# process's windows and threads (each window's procedure and each thread's start address, and the
-# module they are in, marked `[plugin +0x...]` when in the plugin's image), and a vectored exception
-# handler prints `probe: CRASH ...` for the first faults: code, address, module, thread, and whether
-# the address lies in the plugin's image as it was mapped. One build of this tree, one cache the cold
-# run fills; per format, each teardown order; the VST3 without the editor; the VST3 without the OS
-# package.
+# Two independent jobs around the UI stall probe (crates/plugin/examples/ui_stall_probe.rs), a strict
+# CLAP and VST3 host that opens the plugin's editor and prints `probe: checkpoint <name>` with a
+# census of what is left of the plugin at each step of the way down (after-editor-close,
+# after-plugin-destroy, after-pump, after-unload, after-host-destroy, exit), and `probe: CRASH ...`
+# for a fault (whether the address lies in the plugin's image as it was mapped).
+#
+# windows (windows-latest): the remembered package. Main aed17b1 made the editor's package choice
+# also write `package = <path>` into config.txt in the application support folder
+# (config::save_package, called from editor::apply_package), which config::resolve_package reads
+# when the instance has no saved path and VXT_PACKAGE is unset. It had only run on macOS. Here:
+#   1. `cargo test --lib config`: the Windows path round trip, CRLF files, and the rename over an
+#      existing config.txt (std::fs::rename -> MoveFileExW replace).
+#   2. A fresh APPDATA whose config.txt has a comment, another key and CRLF endings; the real
+#      save_package writes the OS zip's path into it (the ignored test
+#      config::tests::save_package_for_ci, run explicitly); the file is printed before and after.
+#      The editor's CHOOSE... button opens an OS file dialog the CI cannot drive: apply_package is
+#      that save_package call between storing the path in the instance's state and restarting the
+#      engine on it, so the test makes the same call on the same folder.
+#   3. The probe without VXT_PACKAGE, with that APPDATA: VST3, editor open, cold (the cache is
+#      empty), then again warm (a new instance): each must find the package through config.txt and
+#      reach READY. config.txt must still hold the comment and the other key afterwards.
+#   4. vst3-unload-first and clap-unload-first on the warm cache: a regression check of the Windows
+#      editor-close fix (1b83f12/ae88c2e): the probe destroys the plugin and unloads the DLL with
+#      nothing dispatched in between; exit 0 expected.
+#
+# linux (ubuntu-22.04, Xvfb, Mesa llvmpipe): what is still alive after the host closes the editor
+# and destroys the plugin. The vendored baseview's X11 WindowHandle::close
+# (vendor/baseview/src/x11/window.rs) only sets an atomic flag; the editor's own thread (never
+# joined) notices it at its next frame (~15 ms), then destroys its window and drops the handler,
+# which holds the GUI context -> nih-plug's wrapper -> the plugin instance, whose Drop joins the
+# plugin's threads. Two bundles: fix = this tree, base = this tree with vendor/baseview restored
+# from aed17b1 (main's). Per build, 30 s each on a warm cache: clap/vst3 unload-first (destroy,
+# deinit or the last release, then dlclose at once) and clap/vst3 pump (500 ms of the host's loop
+# before dlclose), and one CLAP case without the OS package. Expected on base: at
+# after-editor-close the editor's window thread is ALIVE; at after-plugin-destroy the plugin's
+# threads (vxt-*, bg-worker) may still be alive, the instance now owned by that thread; dlclose
+# right after either unmaps code those threads still run (CRASH, SIGSEGV in the plugin's
+# recorded image) or glibc keeps the .so mapped (it does not unload an object with thread-local
+# destructors still to run on live threads): each case prints which ("after dlclose the loader
+# still has / no longer has the library; its image is ..."). With the fix the editor's thread and
+# the plugin's threads should be gone at after-editor-close and after-plugin-destroy. Base cases
+# may crash without failing the job; a fix case that ends other than 0, 1 or 3 fails it.
+#
 # The OS package is downloaded from Roland at run time and checked by SHA-256; it, the bundles, the
-# cache folder and the boot snapshot built from it stay on the runner and are never cached or
+# cache folders and the boot snapshot built from it stay on the runner and are never cached or
 # uploaded. Only the probe's text output is uploaded.
 on:
   workflow_dispatch:
@@ -59,6 +88,12 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: crates/plugin -> target
+
+      - name: Config tests on Windows (cargo test --lib config)
+        # The Windows path round trip, CRLF files, and save_package's rename over an existing
+        # config.txt (MoveFileExW with replace on Windows).
+        working-directory: crates/plugin
+        run: cargo test --lib config
 
       - name: Download the V-Synth XT OS package
         run: |
@@ -106,12 +141,47 @@ jobs:
           cp "$RUNNER_TEMP/mesa/x/x64/"*.dll "$RUNNER_TEMP/probe/"
           echo "GALLIUM_DRIVER=llvmpipe" >> "$GITHUB_ENV"
 
+      - name: Remembered package - save_package into a fresh APPDATA's config.txt
+        # What the editor's package choice does to config.txt (editor::apply_package ->
+        # config::save_package(app_support_dir(), path)), made by the ignored test
+        # config::tests::save_package_for_ci on the folder APPDATA names, for the OS zip's path (a
+        # runner path; the zip itself is never printed or uploaded). The test asserts that every
+        # other line and the CRLF endings are kept and that resolve_package("") with VXT_PACKAGE
+        # unset gives the path back; the step also compares the whole file with what it must be.
+        working-directory: crates/plugin
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/out"
+          mkdir -p "$out"
+          dir="$RUNNER_TEMP/appdata/VXT Emulator"
+          mkdir -p "$dir"
+          appdata="$(cygpath -w "$RUNNER_TEMP/appdata")"
+          zipw="$(cygpath -w "$RUNNER_TEMP/os/VSYNTHXTv202.zip")"
+          # As a user might have it: a comment line, another key, CRLF line endings.
+          printf '# VXT Emulator settings, edited by hand\r\nexample_key = kept\r\n' > "$dir/config.txt"
+          {
+            echo "== config.txt before (cat -A: ^M\$ ends a CRLF line)"
+            cat -A "$dir/config.txt"
+            echo "== save_package (config::tests::save_package_for_ci), APPDATA=$appdata, VXT_PACKAGE unset"
+            env -u VXT_PACKAGE APPDATA="$appdata" VXT_CI_PACKAGE="$zipw" \
+              cargo test --lib config::tests::save_package_for_ci -- --ignored --exact --nocapture
+            echo "== config.txt after"
+            cat -A "$dir/config.txt"
+            if cmp -s <(printf '# VXT Emulator settings, edited by hand\r\nexample_key = kept\r\npackage = %s\r\n' "$zipw") "$dir/config.txt"; then
+              echo "CHECK config.txt after save_package: comment kept, other key kept, CRLF kept, package line added: ok"
+            else
+              echo "CHECK config.txt after save_package: FAILED (not the expected file)"
+              exit 1
+            fi
+          } 2>&1 | tee "$out/config-save.txt"
+
       - name: Probe
         env:
           COLD_SECONDS: ${{ inputs.cold_seconds || '240' }}
         run: |
           # A crash is the expected result for some orders, so a failing case does not stop the later
-          # ones; the step fails at the end if any case ended other than 0, 1 or 3.
+          # ones; the step fails at the end if any case ended other than 0, 1 or 3, or a check of the
+          # remembered package failed.
           set +e
           set -uo pipefail
           out="$RUNNER_TEMP/out"
@@ -120,11 +190,12 @@ jobs:
           zip="$(cygpath -w "$RUNNER_TEMP/os/VSYNTHXTv202.zip")"
           vst3="$(cygpath -w "$RUNNER_TEMP/fix/VXT Emulator.vst3")"
           clap="$(cygpath -w "$RUNNER_TEMP/fix/VXT Emulator.clap")"
-          # One fresh, empty APPDATA for every case (the plugin's cache is %APPDATA%\VXT Emulator\cache),
-          # filled by the cold run.
-          mkdir -p "$RUNNER_TEMP/appdata"
+          # The APPDATA the previous step wrote config.txt into (the plugin's cache is
+          # %APPDATA%\VXT Emulator\cache): still empty, so the first case is a cold boot that fills it.
           appdata="$(cygpath -w "$RUNNER_TEMP/appdata")"
+          config="$RUNNER_TEMP/appdata/VXT Emulator/config.txt"
           broken=0
+          failed=0
           # run NAME ARGS...: one case; NOPKG=1 runs it without the OS package (env -u VXT_PACKAGE).
           run() {
             local name=$1; shift
@@ -136,34 +207,60 @@ jobs:
             local code=$?
             echo "exit=$code" >> "$out/$name.txt"
             echo "RESULT case=$name exit=$code" | tee -a "$out/$name.txt"
-            grep -E '^probe: (RESULT|ready|summary|host callbacks|setState x|CRASH|checkpoint|census [a-z-]+:|teardown pump)|^phases: READY|stall' "$out/$name.txt" | tail -24
+            grep -E '^probe: (RESULT|ready|summary|host callbacks|setState x|CRASH|checkpoint|census [a-z-]+:|teardown pump|VXT_PACKAGE unset)|^probe: t=.*READY|^phases: READY|stall' "$out/$name.txt" | tail -24
             # 0 = no stall, 1 = stall, 3 = main thread never came back; anything else is a broken run.
             case $code in 0|1|3) ;; *) broken=1 ;; esac
           }
+          # config_case NAME: the plugin found the package through config.txt (VXT_PACKAGE unset, no
+          # saved state: the only other source) and the engine reached READY.
+          config_case() {
+            local f="$out/$1.txt"
+            if grep -q "^probe: .*VXT_PACKAGE=(none)" "$f" \
+              && grep -q "^probe: VXT_PACKAGE unset: the plugin's package comes from .*config.txt: package = " "$f" \
+              && grep -q '^probe: t=.* READY' "$f"; then
+              echo "CHECK $1: VXT_PACKAGE unset, the package from config.txt, READY at $(grep -m1 '^probe: t=.* READY' "$f" | sed -E 's/^probe: t=([0-9.]+s).*/\1/'): ok" | tee -a "$f"
+            else
+              echo "CHECK $1: FAILED (no package from config.txt, or no READY)" | tee -a "$f"
+              failed=1
+            fi
+          }
           gpu() { powershell -NoProfile -Command "Get-CimInstance Win32_VideoController | Format-List Name,DriverVersion"; nproc; }
           gpu > "$out/runner.txt" 2>&1
-          run cold "$vst3" --seconds "$COLD_SECONDS" --teardown unload-first
-          for mode in unload-first pump host-first; do
-            run "vst3-$mode" "$vst3" --seconds 30 --teardown "$mode"
-          done
-          for mode in unload-first pump host-first; do
-            run "clap-$mode" "$clap" --seconds 30 --teardown "$mode"
-          done
-          # No editor: nothing of baseview's in the host window when the library goes.
-          run vst3-nogui-unload-first "$vst3" --seconds 30 --no-gui --teardown unload-first
-          # No OS package: the engine never starts, the editor is open.
-          NOPKG=1 run nopkg-vst3-unload-first "$vst3" --seconds 30 --teardown unload-first
-          exit $broken
+          # The remembered package: no VXT_PACKAGE, VST3 with the editor open. Cold (the boot fills the
+          # cache; it took about 110 s on this runner, so the cold run gets cold_seconds), then a new
+          # instance on the warm cache.
+          NOPKG=1 run config-cold "$vst3" --seconds "$COLD_SECONDS" --teardown unload-first
+          config_case config-cold
+          NOPKG=1 run config-warm "$vst3" --seconds 60 --teardown unload-first
+          config_case config-warm
+          {
+            echo "== config.txt after both runs"
+            cat -A "$config"
+            if grep -q $'^# VXT Emulator settings, edited by hand\r$' "$config" && grep -q $'^example_key = kept\r$' "$config" && grep -q $'^package = .*VSYNTHXTv202.zip\r$' "$config"; then
+              echo "CHECK config.txt after the runs: comment, other key and package line still there: ok"
+            else
+              echo "CHECK config.txt after the runs: FAILED"
+            fi
+          } 2>&1 | tee -a "$out/config-save.txt"
+          grep -q 'after the runs: comment, other key and package line still there: ok' "$out/config-save.txt" || failed=1
+          # The editor-close fix, as a regression check on the warm cache (VXT_PACKAGE set).
+          run vst3-unload-first "$vst3" --seconds 30 --teardown unload-first
+          run clap-unload-first "$clap" --seconds 30 --teardown unload-first
+          exit $(( broken | failed ))
 
       - name: Summary
         if: always()
         run: |
-          # Per case: the result, the exit code, every checkpoint with its census line and the windows
-          # and threads in the plugin's image under it, the pump, and any fault the handler reported.
+          # The remembered package's checks, then per case: the result, the exit code, every checkpoint
+          # with its census line and the windows and threads in the plugin's image under it, the pump,
+          # and any fault the handler reported.
+          echo "=== remembered package"
+          grep -h -E '^CHECK|^config: ' "$RUNNER_TEMP/out/config-save.txt" "$RUNNER_TEMP/out"/config-*.txt 2> /dev/null || echo "(no checks)"
+          echo
           for f in "$RUNNER_TEMP/out"/*.txt; do
-            case "$(basename "$f")" in runner.txt) continue ;; esac
+            case "$(basename "$f")" in runner.txt|config-save.txt) continue ;; esac
             echo "=== $(basename "$f" .txt)"
-            grep -E '^probe: (RESULT|CRASH|checkpoint|census [a-z-]+:|teardown|crash reporter|plugin image)|^probe: census (window|thread) .*\[plugin|^exit=' "$f" || echo "(no probe lines)"
+            grep -E '^probe: (RESULT|CRASH|checkpoint|census [a-z-]+:|teardown|crash reporter|plugin image|VXT_PACKAGE unset)|^probe: t=.* READY|^probe: census (window|thread) .*\[plugin|^CHECK|^exit=' "$f" || echo "(no probe lines)"
             echo "last checkpoint: $(grep -E '^probe: checkpoint' "$f" | tail -1)"
             echo
           done
@@ -173,6 +270,163 @@ jobs:
         with:
           name: ui-stall-probe
           # Only the probe's text output: never the OS package, the APPDATA/cache folders or the snapshot.
+          path: ${{ runner.temp }}/out/*.txt
+          retention-days: 14
+          if-no-files-found: warn
+
+  linux:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # The base build restores vendor/baseview from main's aed17b1.
+          fetch-depth: 0
+
+      - name: Linux packages
+        # release.yml's Linux build packages, plus the X server, Mesa's software OpenGL and glxinfo.
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libasound2-dev libgl-dev libjack-dev \
+            libx11-xcb-dev libxcb1-dev libxcb-dri2-0-dev libxcb-icccm4-dev libxcursor-dev \
+            libxkbcommon-dev libxcb-shape0-dev libxcb-xfixes0-dev libwayland-dev \
+            xvfb x11-utils mesa-utils libgl1-mesa-dri
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: crates/plugin -> target
+
+      - name: Download the V-Synth XT OS package
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/os"
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/os/VSYNTHXTv202.zip" "$OS_URL"
+          sum=$(sha256sum < "$RUNNER_TEMP/os/VSYNTHXTv202.zip" | cut -d' ' -f1)
+          if [ "$sum" != "$OS_SHA256" ]; then
+            echo "SHA-256 mismatch: $sum"
+            exit 1
+          fi
+
+      - name: Build the probe and the bundles (fix = this tree, base = vendor/baseview from aed17b1)
+        working-directory: crates/plugin
+        env:
+          BASE: aed17b1220a63685eec372805e1f5f89be1ab80e
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/probe" "$RUNNER_TEMP/fix" "$RUNNER_TEMP/base"
+          cargo build --release --example ui_stall_probe
+          cp target/release/examples/ui_stall_probe "$RUNNER_TEMP/probe/"
+          cargo xtask bundle vxt-plugin --release
+          cp -R "target/bundled/VXT Emulator.vst3" "target/bundled/VXT Emulator.clap" "$RUNNER_TEMP/fix/"
+          git cat-file -e "$BASE^{commit}" 2> /dev/null || git fetch --no-tags origin "$BASE"
+          echo "vendor/baseview, $BASE -> this tree ($(git rev-parse --short HEAD)):"
+          if git diff --quiet "$BASE" -- vendor/baseview; then
+            echo "  identical: the base and fix bundles have the same baseview"
+          else
+            git diff --stat "$BASE" -- vendor/baseview
+          fi
+          # Exactly the base's files (restore removes files the base does not have), then back.
+          git restore --source="$BASE" --worktree -- vendor/baseview
+          cargo xtask bundle vxt-plugin --release
+          cp -R "target/bundled/VXT Emulator.vst3" "target/bundled/VXT Emulator.clap" "$RUNNER_TEMP/base/"
+          git restore --source=HEAD --worktree -- vendor/baseview
+          git status --short -- vendor/baseview
+
+      - name: Probe (Xvfb, Mesa llvmpipe)
+        env:
+          COLD_SECONDS: ${{ inputs.cold_seconds || '240' }}
+          LIBGL_ALWAYS_SOFTWARE: "1"
+          GALLIUM_DRIVER: llvmpipe
+        run: |
+          # A crash is the expected result for the base build, so a failing case does not stop the
+          # later ones; the step fails at the end if the cold run or a fix case ended other than 0, 1
+          # or 3.
+          set +e
+          set -uo pipefail
+          ulimit -c 0
+          out="$RUNNER_TEMP/out"
+          mkdir -p "$out"
+          probe="$RUNNER_TEMP/probe/ui_stall_probe"
+          zip="$RUNNER_TEMP/os/VSYNTHXTv202.zip"
+          # The plugin's application support folder on Linux is $XDG_DATA_HOME/VXT Emulator (cache
+          # and config.txt): one empty folder for every case, filled by the cold run.
+          xdg="$RUNNER_TEMP/xdg"
+          mkdir -p "$xdg"
+          Xvfb :99 -screen 0 1280x1024x24 -nolisten tcp > "$RUNNER_TEMP/xvfb.log" 2>&1 &
+          xvfb=$!
+          export DISPLAY=:99
+          for _ in $(seq 50); do xdpyinfo > /dev/null 2>&1 && break; sleep 0.2; done
+          { echo "== glxinfo -B"; glxinfo -B; echo "== nproc $(nproc)"; uname -a; ldd --version | head -1; } > "$out/runner.txt" 2>&1
+          echo "OpenGL (baseview needs 3.2 core):"
+          grep -E 'OpenGL (renderer|core profile version|version) string' "$out/runner.txt" || cat "$out/runner.txt"
+          broken=0
+          # run NAME BUILD ARGS...: one case; NOPKG=1 runs it without the OS package.
+          run() {
+            local name=$1 build=$2; shift 2
+            local package=(VXT_PACKAGE="$zip")
+            if [ "${NOPKG:-}" = 1 ]; then package=(-u VXT_PACKAGE); fi
+            echo "== $name ($build build): $*" | tee "$out/$name.txt"
+            # The probe ends itself; the timeout only catches a host that never comes back.
+            timeout 900 env "${package[@]}" XDG_DATA_HOME="$xdg" "$probe" "$@" >> "$out/$name.txt" 2>&1
+            local code=$?
+            echo "exit=$code" >> "$out/$name.txt"
+            echo "RESULT case=$name exit=$code" | tee -a "$out/$name.txt"
+            grep -E '^probe: (RESULT|CRASH|checkpoint|census [a-z-]+:|teardown pump|threads started while|after dlclose|run loop|OpenGL|the editor is not)|^probe: t=.* READY' "$out/$name.txt" | tail -30
+            # 0 = no stall, 1 = stall, 3 = main thread never came back; anything else (a signal:
+            # 139 SIGSEGV, 135 SIGBUS, 132 SIGILL, 134 SIGABRT; 124 timeout) is a broken run, which
+            # fails the step for this tree's bundles only.
+            case $code in 0|1|3) ;; *) [ "$build" = base ] || broken=1 ;; esac
+          }
+          # Fill the cache (no editor: only the boot matters here).
+          run cold fix "$RUNNER_TEMP/fix/VXT Emulator.clap" --seconds "$COLD_SECONDS" --no-gui --teardown unload-first
+          for build in base fix; do
+            dir="$RUNNER_TEMP/$build"
+            run "$build-clap-unload-first" "$build" "$dir/VXT Emulator.clap" --seconds 30 --teardown unload-first
+            run "$build-vst3-unload-first" "$build" "$dir/VXT Emulator.vst3" --seconds 30 --teardown unload-first
+            run "$build-clap-pump" "$build" "$dir/VXT Emulator.clap" --seconds 30 --teardown pump --teardown-pump-ms 500
+            run "$build-vst3-pump" "$build" "$dir/VXT Emulator.vst3" --seconds 30 --teardown pump --teardown-pump-ms 500
+            NOPKG=1 run "$build-nopkg-clap-unload-first" "$build" "$dir/VXT Emulator.clap" --seconds 30 --teardown unload-first
+          done
+          kill "$xvfb" 2> /dev/null
+          exit $broken
+
+      - name: Summary
+        if: always()
+        run: |
+          # One table (per case: exit code; the editor's window thread at after-editor-close; the
+          # plugin's threads alive at after-plugin-destroy; the loader and the image after dlclose;
+          # faults), then per case the checkpoint lines, the plugin's threads under each census, and
+          # any fault the handler reported.
+          field() { grep -m1 -E "$2" "$1" | sed -E "s/$3/\1/"; }
+          row() { printf '%-30s %-5s %-21s %-50s %-56s %s\n' "$@"; }
+          row case exit "editor thread at" "the plugin's threads alive at" "after dlclose the loader" faults
+          row "" "" "after-editor-close" "after-plugin-destroy" "" ""
+          for f in "$RUNNER_TEMP/out"/*.txt; do
+            case "$(basename "$f")" in runner.txt) continue ;; esac
+            row "$(basename "$f" .txt)" \
+              "$(field "$f" '^exit=' '^exit=(.*)$')" \
+              "$(field "$f" '^probe: census after-editor-close:' ".*the editor's window thread ([A-Za-z]+);.*")" \
+              "$(field "$f" '^probe: census after-plugin-destroy:' ".*the plugin's alive: ([0-9]+ \\([^)]*\\)).*")" \
+              "$(field "$f" '^probe: after dlclose' '^probe: after dlclose the loader (.*)$')" \
+              "$(grep -c '^probe: CRASH' "$f")"
+          done
+          echo
+          for f in "$RUNNER_TEMP/out"/*.txt; do
+            case "$(basename "$f")" in runner.txt) continue ;; esac
+            echo "=== $(basename "$f" .txt)"
+            grep -E '^== |^probe: (RESULT|CRASH|checkpoint|census [a-z-]+:|teardown|crash reporter|plugin image|threads started while|after dlclose|run loop|OpenGL|the editor is not)|^probe: census thread .*\[plugin|^exit=' "$f" || echo "(no probe lines)"
+            echo "last checkpoint: $(grep -E '^probe: checkpoint' "$f" | tail -1)"
+            echo
+          done
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: ui-stall-probe-linux
+          # Only the probe's text output: never the OS package, the cache folder or the snapshot.
           path: ${{ runner.temp }}/out/*.txt
           retention-days: 14
           if-no-files-found: warn

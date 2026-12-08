@@ -205,4 +205,70 @@ mod tests {
         assert_eq!(fs::read_dir(&dir).unwrap().count(), 1, "no temporary file is left behind");
         let _ = fs::remove_dir_all(&root);
     }
+
+    #[test]
+    fn save_package_keeps_comments_other_keys_and_crlf_on_disk() {
+        let dir = std::env::temp_dir().join(format!("vxt-config-crlf-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("config.txt");
+        fs::write(&file, "# settings\r\nother = 1\r\n").unwrap();
+        assert!(save_package(&dir, Path::new(r"C:\Packages\one.zip")).unwrap());
+        assert_eq!(fs::read_to_string(&file).unwrap(), "# settings\r\nother = 1\r\npackage = C:\\Packages\\one.zip\r\n");
+        // The second save renames its file over the existing one.
+        assert!(save_package(&dir, Path::new(r"D:\two.zip")).unwrap());
+        assert_eq!(fs::read_to_string(&file).unwrap(), "# settings\r\nother = 1\r\npackage = D:\\two.zip\r\n");
+        assert_eq!(read_config_package(&file), Some(PathBuf::from(r"D:\two.zip")));
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1, "no temporary file is left behind");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// The cpu-profile workflow's proof of the remembered package (Windows job): what the editor's
+    /// package choice does to `config.txt` (`editor::apply_package` calls `save_package` with
+    /// `app_support_dir()`), on the real folder the environment names (`APPDATA` on Windows), for the
+    /// path in `VXT_CI_PACKAGE`; then the file is read back as a new instance reads it. Prints the
+    /// file before and after. Run explicitly:
+    /// `cargo test --lib config::tests::save_package_for_ci -- --ignored --exact --nocapture`.
+    #[test]
+    #[ignore = "CI only: writes config.txt in the application support folder the environment names"]
+    fn save_package_for_ci() {
+        let package = PathBuf::from(std::env::var_os("VXT_CI_PACKAGE").expect("VXT_CI_PACKAGE names the package path to save"));
+        let dir = app_support_dir().expect("an application support folder (APPDATA, HOME or XDG_DATA_HOME)");
+        let file = dir.join("config.txt");
+        let before = fs::read_to_string(&file).unwrap_or_default();
+        println!("config: file {}", file.display());
+        println!("config: before {before:?}");
+        assert!(save_package(&dir, &package).unwrap(), "save_package could not store {}", package.display());
+        let after = fs::read_to_string(&file).unwrap();
+        println!("config: after  {after:?}");
+        // Every line that is not the active package line is still there, ending and all.
+        let mut kept = 0;
+        for line in before.split_inclusive('\n') {
+            let active_package = line.split('#').next().and_then(|l| l.split_once('=')).is_some_and(|(k, _)| k.trim() == "package");
+            if !active_package {
+                assert!(after.contains(line), "the line {line:?} was lost");
+                kept += 1;
+            }
+        }
+        if before.contains("\r\n") {
+            assert_eq!(after.matches('\n').count(), after.matches("\r\n").count(), "a line lost its CRLF ending");
+        }
+        assert_eq!(read_config_package(&file), Some(package.clone()));
+        let leftovers: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .map(|e| e.file_name())
+            .collect();
+        assert!(leftovers.is_empty(), "temporary files left behind: {leftovers:?}");
+        if std::env::var_os(PACKAGE_ENV).is_none() {
+            assert_eq!(resolve_package(""), Some(package.clone()), "a new instance (no saved path, {PACKAGE_ENV} unset) does not find it");
+            println!("config: resolve_package(\"\") with {PACKAGE_ENV} unset: {}", package.display());
+        }
+        println!(
+            "config: CHECK saved: {kept} other lines kept, CRLF endings kept {}, read back {}",
+            if before.contains("\r\n") { "yes" } else { "n/a" },
+            package.display()
+        );
+    }
 }

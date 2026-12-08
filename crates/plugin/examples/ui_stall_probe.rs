@@ -49,7 +49,7 @@
 //!   --max-block N      the host's maximum block (default: the block, or 1024 for vary)
 //!   --rate N           the host's sample rate (default 48000)
 //!   --stall-ms N       a main-thread stall above this fails the run (default 500)
-//!   --no-gui           do not open the editor (always so off Windows)
+//!   --no-gui           do not open the editor (always so off Windows and Linux)
 //!   --no-input         no synthetic mouse input
 //!   --capture-steal    on the second drag, take the mouse capture away mid-drag (as a host that
 //!                      reacts to the click would) and send the button-up to the host window
@@ -69,13 +69,25 @@
 //! shows the last step reached. On Windows each checkpoint also lists the process's windows and
 //! threads with the module their procedure or start address is in, and a vectored exception handler
 //! reports the first faults with their address and thread, and whether the address lies in the
-//! plugin's image as it was mapped (see `ui_stall_probe/diag.rs`).
+//! plugin's image as it was mapped (see `ui_stall_probe/diag.rs`). On Linux each checkpoint lists
+//! the process's threads by name, the plugin's and the editor's window thread marked, and whether
+//! the plugin's `.so` is still mapped, and a signal handler reports `SIGSEGV`/`SIGBUS`/`SIGILL` the
+//! same way (see `ui_stall_probe/linux.rs`).
 //!
-//! The package is the plugin's own lookup: `VXT_PACKAGE` (no project state is loaded here). The
-//! cache is the plugin's: `%APPDATA%\VXT Emulator\cache` on Windows, `$HOME/Library/Application
-//! Support/VXT Emulator/cache` on macOS, so pointing `APPDATA` (or `HOME`) at an empty folder gives a
-//! cold first boot. The editor is Windows only (baseview needs a native parent window and, on
-//! Windows, an OpenGL 3.2 context, which the probe checks for before it opens the editor).
+//! **Linux (X11)**: the editor is opened in a plain top-level X11 window of the probe's (CLAP
+//! `set_parent` with `CLAP_WINDOW_API_X11`, VST3 `attached` with `X11EmbedWindowID`), and the main
+//! thread's loop drains that window's events. For VST3 the host's `IPlugFrame` is also the
+//! `Steinberg::Linux::IRunLoop` nih-plug's wrapper asks for: the probe services the file descriptors
+//! and timers the plugin registers from the same loop. There is no synthetic input on Linux.
+//!
+//! The package is the plugin's own lookup: `VXT_PACKAGE`, else the `package` line of `config.txt`
+//! in the application support folder (no project state is loaded here); with `VXT_PACKAGE` unset
+//! the probe prints the line the plugin will find. The cache is the plugin's:
+//! `%APPDATA%\VXT Emulator\cache` on Windows, `$HOME/Library/Application Support/VXT
+//! Emulator/cache` on macOS, `$XDG_DATA_HOME/VXT Emulator/cache` (or `$HOME/.local/share/...`) on
+//! Linux, so pointing `APPDATA`, `HOME` or `XDG_DATA_HOME` at an empty folder gives a cold first
+//! boot. The editor is opened on Windows and Linux (baseview needs a native parent window and an
+//! OpenGL 3.2 context, which the probe checks for before it opens the editor).
 
 #![allow(unsafe_code, clippy::print_stdout, clippy::print_stderr)]
 
@@ -93,6 +105,9 @@ mod vst3;
 #[cfg(windows)]
 #[path = "ui_stall_probe/diag.rs"]
 mod diag;
+#[cfg(target_os = "linux")]
+#[path = "ui_stall_probe/linux.rs"]
+mod lin;
 
 use clap_sys::audio_buffer::clap_audio_buffer;
 use clap_sys::entry::clap_plugin_entry;
@@ -245,7 +260,7 @@ fn parse_options() -> Result<Options, String> {
         blocks: Blocks::Fixed(512),
         max_block: 0,
         stall: Duration::from_millis(500),
-        gui: cfg!(windows),
+        gui: cfg!(any(windows, target_os = "linux")),
         input: true,
         capture_steal: false,
         old_placement: false,
@@ -323,7 +338,7 @@ fn parse_options() -> Result<Options, String> {
             Blocks::Vary => 1024,
         };
     }
-    if !cfg!(windows) {
+    if !cfg!(any(windows, target_os = "linux")) {
         o.gui = false;
     }
     Ok(o)
@@ -1092,7 +1107,7 @@ struct ClapPlugin {
     plugin: *const clap_plugin,
     params: Option<&'static clap_plugin_params>,
     state: Option<&'static clap_plugin_state>,
-    #[cfg_attr(not(windows), allow(dead_code))]
+    #[cfg_attr(not(any(windows, target_os = "linux")), allow(dead_code))]
     gui: Option<&'static clap_plugin_gui>,
 }
 
@@ -1310,7 +1325,19 @@ impl Probe {
         }
     }
 
-    #[cfg(not(windows))]
+    /// CLAP `request_resize` (Linux): the X11 host window, then `set_size`.
+    #[cfg(target_os = "linux")]
+    fn resize(&mut self, w: u32, h: u32) {
+        let Plugin::Clap(c) = &self.plugin else { return };
+        let (plugin, gui) = (c.plugin, c.gui);
+        lin::set_host_size(w, h);
+        if let Some(set_size) = gui.and_then(|g| g.set_size) {
+            // SAFETY: on the main thread, with the editor open.
+            self.gui_call("set_size", || unsafe { set_size(plugin, w, h) });
+        }
+    }
+
+    #[cfg(not(any(windows, target_os = "linux")))]
     #[allow(clippy::unused_self)]
     fn resize(&mut self, _w: u32, _h: u32) {}
 
@@ -1733,6 +1760,8 @@ impl Probe {
             n(&SHARED.vst3_end_edits),
             n(&SHARED.resize_requests),
         );
+        #[cfg(target_os = "linux")]
+        println!("probe: {}", vst3::run_loop_line());
         if self.options.set_state_every.is_some() {
             println!(
                 "probe: setState x{} (failed {}): longest {:.1} ms, mean {:.1} ms; setComponentState longest {:.1} ms; longest ping delay from just before a setState to 1 s after it {:.0} ms",
@@ -2581,6 +2610,41 @@ fn editor_opened(probe: &Probe, host: win::HWND) {
     println!("probe: layout: {}", win::layout_line(host, probe.editor));
 }
 
+/// Open the editor inside the X11 host window: `create`, `set_scale`, `get_size`, `set_parent`,
+/// `show`, each timed, the threads the open starts named (see `lin::editor_opening`). Returns
+/// whether it is parented.
+#[cfg(target_os = "linux")]
+fn open_editor(probe: &mut Probe, g: &clap_plugin_gui, plugin: *const clap_plugin) -> bool {
+    use clap_sys::ext::gui::{CLAP_WINDOW_API_X11, clap_window, clap_window_handle};
+    let api = CLAP_WINDOW_API_X11.as_ptr();
+    // SAFETY: the CLAP gui calls on the main thread, in their order, with valid arguments.
+    unsafe {
+        if !(g.is_api_supported.is_some_and(|f| f(plugin, api, false))
+            && probe.gui_call("create", || g.create.is_some_and(|f| f(plugin, api, false))))
+        {
+            println!("probe: the plugin refused an x11 editor");
+            return false;
+        }
+        if let Some(f) = g.set_scale {
+            probe.gui_call("set_scale", || f(plugin, 1.0));
+        }
+        let (mut w, mut h) = (0u32, 0u32);
+        if let Some(f) = g.get_size {
+            probe.gui_call("get_size", || f(plugin, &raw mut w, &raw mut h));
+        }
+        println!("probe: editor size {w} x {h}");
+        lin::set_host_size(w, h);
+        let window = clap_window { api, specific: clap_window_handle { x11: lin::host_window() } };
+        lin::editor_opening();
+        let parented = probe.gui_call("set_parent", || g.set_parent.is_some_and(|f| f(plugin, &raw const window)));
+        let shown = probe.gui_call("show", || g.show.is_some_and(|f| f(plugin)));
+        lin::editor_opened();
+        // nih-plug's CLAP `gui.show` always returns false (the editor is shown by `set_parent`).
+        println!("probe: editor parented={parented} show returned {shown} in X11 window 0x{:X}", lin::host_window());
+        parented
+    }
+}
+
 /// The main thread's queue: the host window's (Windows), else a channel.
 #[cfg(windows)]
 type Queue = win::HWND;
@@ -2615,8 +2679,9 @@ fn drive(probe: Probe, queue: &Queue, editor_open: bool) -> Result<Probe, String
     let probe = {
         let mut probe = probe;
         // nih-plug's VST3 wrapper posts its main-thread tasks (restartComponent among them) to the
-        // main run loop on macOS: pump it, as a host's UI thread does.
-        let pump = cfg!(target_os = "macos") && matches!(probe.plugin, Plugin::Vst3(_));
+        // main run loop on macOS: pump it, as a host's UI thread does. On Linux the loop services
+        // the X11 host window's events and the VST3 run loop's file descriptors and timers.
+        let pump = cfg!(target_os = "linux") || (cfg!(target_os = "macos") && matches!(probe.plugin, Plugin::Vst3(_)));
         let wait = if pump { Duration::from_millis(5) } else { Duration::from_millis(100) };
         loop {
             if pump {
@@ -2657,6 +2722,9 @@ fn run(options: Options) -> Result<bool, String> {
     let package = std::env::var("VXT_PACKAGE").unwrap_or_else(|_| "(none)".into());
     let cache = app_support_dir().map_or_else(|| "(none)".into(), |d| d.join("cache").display().to_string());
     println!("probe: {} VXT_PACKAGE={package} cache={cache}", binary.display());
+    if std::env::var_os("VXT_PACKAGE").is_none_or(|v| v.is_empty()) {
+        println!("probe: {}", config_line());
+    }
     println!("probe: {options:?} rate={}", sample_rate());
     let _ = SHARED.main_thread.set(std::thread::current().id());
     epoch();
@@ -2676,7 +2744,20 @@ fn run(options: Options) -> Result<bool, String> {
     } else {
         false
     };
-    #[cfg(not(windows))]
+    // The OpenGL check, then the host window the editor goes in (it needs the X display too).
+    #[cfg(target_os = "linux")]
+    let gui_ok = options.gui
+        && match lin::gl_check().and_then(|renderer| lin::create_host_window(800, 600).map(|_| renderer)) {
+            Ok(renderer) => {
+                println!("probe: OpenGL 3.2 core available: {renderer}");
+                true
+            }
+            Err(e) => {
+                println!("probe: the editor is not opened: {e}");
+                false
+            }
+        };
+    #[cfg(not(any(windows, target_os = "linux")))]
     let gui_ok = false;
 
     // The main thread's queue exists before the plugin is created, so its first requests land.
@@ -2710,6 +2791,9 @@ fn run(options: Options) -> Result<bool, String> {
         // SAFETY: the handle just taken from the library, given back to it unchanged.
         libloading::Library::from(unsafe { libloading::os::windows::Library::from_raw(raw) })
     };
+    // The mapping's range, for the census and the crash reporter after the unload.
+    #[cfg(target_os = "linux")]
+    lin::note_plugin_image(&binary);
 
     let (format, teardown, pump) = (options.format, options.teardown, options.teardown_pump);
     let stalled = match format {
@@ -2720,8 +2804,25 @@ fn run(options: Options) -> Result<bool, String> {
         println!("probe: the run failed: {e}");
     }
     checkpoint("after-plugin-destroy");
-    tear_down(teardown, pump, library, format, &queue);
+    tear_down(teardown, pump, library, format, &binary, &queue);
     stalled
+}
+
+/// What the plugin finds in `config.txt` when `VXT_PACKAGE` is unset: its first uncommented
+/// `package` line, read the way the plugin reads it (`config::read_config_package`).
+fn config_line() -> String {
+    let Some(file) = app_support_dir().map(|d| d.join("config.txt")) else { return "no application support folder".into() };
+    let Ok(text) = std::fs::read_to_string(&file) else {
+        return format!("VXT_PACKAGE unset and no {}: no package for the plugin", file.display());
+    };
+    let package = text.lines().find_map(|line| {
+        let (key, value) = line.split('#').next()?.trim().split_once('=')?;
+        (key.trim() == "package" && !value.trim().is_empty()).then(|| value.trim().to_owned())
+    });
+    match package {
+        Some(p) => format!("VXT_PACKAGE unset: the plugin's package comes from {}: package = {p}", file.display()),
+        None => format!("VXT_PACKAGE unset and no package line in {}", file.display()),
+    }
 }
 
 /// A named step of the way down: the line first (so the log shows the last step reached), then, on
@@ -2730,16 +2831,18 @@ fn checkpoint(name: &str) {
     println!("probe: checkpoint {name}");
     #[cfg(windows)]
     diag::census(name);
+    #[cfg(target_os = "linux")]
+    lin::census(name);
     let _ = std::io::Write::flush(&mut std::io::stdout());
 }
 
 /// The rest of the way down once the plugin is destroyed, in the order `mode` gives.
 #[cfg_attr(windows, allow(clippy::trivially_copy_pass_by_ref, reason = "the queue is a window handle here, a channel elsewhere"))]
-fn tear_down(mode: Teardown, pump: Duration, library: libloading::Library, format: Format, queue: &Queue) {
+fn tear_down(mode: Teardown, pump: Duration, library: libloading::Library, format: Format, binary: &Path, queue: &Queue) {
     println!("probe: teardown {}", mode.name());
     match mode {
         Teardown::UnloadFirst => {
-            unload(library, format);
+            unload(library, format, binary);
             checkpoint("after-unload");
             destroy_host(queue);
             checkpoint("after-host-destroy");
@@ -2747,7 +2850,7 @@ fn tear_down(mode: Teardown, pump: Duration, library: libloading::Library, forma
         Teardown::Pump => {
             pump_messages(pump);
             checkpoint("after-pump");
-            unload(library, format);
+            unload(library, format, binary);
             checkpoint("after-unload");
             destroy_host(queue);
             checkpoint("after-host-destroy");
@@ -2757,7 +2860,7 @@ fn tear_down(mode: Teardown, pump: Duration, library: libloading::Library, forma
             checkpoint("after-host-destroy");
             pump_messages(pump);
             checkpoint("after-pump");
-            unload(library, format);
+            unload(library, format, binary);
             checkpoint("after-unload");
         }
     }
@@ -2765,7 +2868,8 @@ fn tear_down(mode: Teardown, pump: Duration, library: libloading::Library, forma
 
 /// Unload the plugin: the module's exit function for VST3 (`ExitDll` on Windows), then the library.
 /// The one unload step both formats share.
-fn unload(library: libloading::Library, format: Format) {
+#[cfg_attr(not(target_os = "linux"), allow(unused_variables, reason = "the loader is asked about the library on Linux only"))]
+fn unload(library: libloading::Library, format: Format, binary: &Path) {
     if format == Format::Vst3 {
         println!("probe: teardown step: the module's exit function");
         let _ = std::io::Write::flush(&mut std::io::stdout());
@@ -2773,7 +2877,11 @@ fn unload(library: libloading::Library, format: Format) {
     }
     println!("probe: teardown step: unload the library");
     let _ = std::io::Write::flush(&mut std::io::stdout());
-    drop(library);
+    if let Err(e) = library.close() {
+        println!("probe: the unload failed: {e}");
+    }
+    #[cfg(target_os = "linux")]
+    lin::after_unload(binary);
 }
 
 /// Remove the message hooks and destroy the host window (Windows; there is none elsewhere).
@@ -2787,10 +2895,17 @@ fn destroy_host(queue: &Queue) {
         win::remove_hooks();
         win::destroy(*queue);
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
     {
         let _ = queue;
-        println!("probe: teardown step: no host window to destroy off Windows");
+        println!("probe: teardown step: destroy the X11 host window");
+        let _ = std::io::Write::flush(&mut std::io::stdout());
+        lin::destroy_host();
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
+    {
+        let _ = queue;
+        println!("probe: teardown step: no host window to destroy here");
     }
 }
 
@@ -2810,13 +2925,23 @@ fn pump_messages(time: Duration) {
             turns += 1;
             std::thread::sleep(Duration::from_millis(5));
         }
+        #[cfg(target_os = "linux")]
+        println!(
+            "probe: teardown pump: serviced the X11 host window's events and the VST3 run loop {turns} times in {} ms; {}",
+            time.as_millis(),
+            vst3::run_loop_line()
+        );
+        #[cfg(not(target_os = "linux"))]
         println!("probe: teardown pump: ran the main run loop {turns} times in {} ms", time.as_millis());
     }
 }
 
 /// The CLAP lifecycle: entry, factory, plugin, activate, the run, then the way down to `deinit`
 /// (the library is unloaded by [`tear_down`]).
-#[cfg_attr(not(windows), allow(unused_variables, reason = "the editor and the host window are Windows only"))]
+#[cfg_attr(
+    not(any(windows, target_os = "linux")),
+    allow(unused_variables, reason = "the editor and the host window are Windows and Linux only")
+)]
 fn run_clap(library: &libloading::Library, binary: &Path, options: Options, gui_ok: bool, queue: &Queue) -> Result<bool, String> {
     let entry: *const clap_plugin_entry = {
         // SAFETY: `clap_entry` is the CLAP entry point, a static `clap_plugin_entry`.
@@ -2884,7 +3009,9 @@ fn run_clap(library: &libloading::Library, binary: &Path, options: Options, gui_
         // The editor, inside the host window.
         #[cfg(windows)]
         let editor_open = gui_ok && gui.is_some_and(|g| open_editor(&mut probe, g, plugin, *queue));
-        #[cfg(not(windows))]
+        #[cfg(target_os = "linux")]
+        let editor_open = gui_ok && gui.is_some_and(|g| open_editor(&mut probe, g, plugin));
+        #[cfg(not(any(windows, target_os = "linux")))]
         let editor_open = gui_ok;
         probe = drive(probe, queue, editor_open)?;
         let stalled = probe.summary();
@@ -2937,6 +3064,8 @@ impl Probe {
 fn main() -> ExitCode {
     #[cfg(windows)]
     diag::install_crash_reporter();
+    #[cfg(target_os = "linux")]
+    lin::install_crash_reporter();
     let options = match parse_options() {
         Ok(o) => o,
         Err(e) => {
