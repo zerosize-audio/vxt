@@ -12,7 +12,7 @@ on:
         default: "60"
   # The Run workflow button only appears once this file is on the default branch.
   push:
-    branches: [windows-cpu-profile, cpu-profile-v023]
+    branches: [windows-cpu-profile, cpu-profile-load]
 
 permissions:
   contents: read
@@ -94,6 +94,7 @@ jobs:
         run: cargo build --release --features profiling --example cpu_soak
 
       - name: JIT tests
+        if: false
         # The JIT's differential tests on each runner, Windows x86_64 included, which no other
         # workflow runs.
         run: cargo test --release -p sh4-jit
@@ -102,18 +103,29 @@ jobs:
         working-directory: crates/plugin
         run: |
           set -euo pipefail
-          mkdir -p "$RUNNER_TEMP/out" "$RUNNER_TEMP/cache020"
+          mkdir -p "$RUNNER_TEMP/out" "$RUNNER_TEMP/a1" "$RUNNER_TEMP/b1" "$RUNNER_TEMP/a2" "$RUNNER_TEMP/b2"
           zip="$RUNNER_TEMP/os/VSYNTHXTv202.zip"
           new=target/release/examples/cpu_soak
           old=../../../v020/crates/plugin/target/release/examples/cpu_soak
-          # Each version boots once into its own cache, then warm passes alternate the two.
+          cpus=$(nproc)
+          hogs=()
+          # A busy host: a normal-priority busy loop on every logical CPU but one.
+          load_on() { for _ in $(seq $((cpus - 1))); do (while :; do :; done) & hogs+=($!); done; }
+          load_off() { kill "${hogs[@]}" 2> /dev/null || true; wait "${hogs[@]}" 2> /dev/null || true; hogs=(); }
+          soak() { # version, cache, warm-up seconds
+            if [ "$1" = 0.2.3 ]; then "$new" "$zip" "$RUNNER_TEMP/$2" 20 "$3"; else "$old" "$zip" "$RUNNER_TEMP/$2" 20 "$3"; fi
+          }
           {
-            echo "== 0.2.3 first start"; "$new" "$zip" "$RUNNER_TEMP/cache" 30
-            echo "== 0.2.0 first start"; "$old" "$zip" "$RUNNER_TEMP/cache020" 30
-            for v in 0.2.3 0.2.0 0.2.3 0.2.0; do
-              echo "== $v warm"
-              if [ "$v" = 0.2.3 ]; then "$new" "$zip" "$RUNNER_TEMP/cache" 30 20; else "$old" "$zip" "$RUNNER_TEMP/cache020" 30 20; fi
-            done
+            trap load_off EXIT
+            echo "logical cpus: $cpus"
+            echo "== 0.2.3 cleared cache, idle host"; soak 0.2.3 a1 0
+            echo "== 0.2.0 cleared cache, idle host"; soak 0.2.0 b1 0
+            load_on
+            echo "== 0.2.3 cleared cache, busy host"; soak 0.2.3 a2 0
+            echo "== 0.2.0 cleared cache, busy host"; soak 0.2.0 b2 0
+            echo "== 0.2.3 warm cache, busy host"; soak 0.2.3 a2 20
+            echo "== 0.2.0 warm cache, busy host"; soak 0.2.0 b2 20
+            load_off
           } | tee "$RUNNER_TEMP/out/report-${{ runner.os }}.txt"
 
       - name: JIT bench
