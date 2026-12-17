@@ -400,7 +400,15 @@ fn run() -> Result<(), Box<dyn Error>> {
     let (os, arch) = (std::env::consts::OS, std::env::consts::ARCH);
     println!("os {os} arch {arch} cores {cores}");
 
-    let mut engine = Engine::start(Config::new(&args[1], &args[2]))?;
+    // Probe only: the V-Card mode from VXT_SOAK_CARD (vsynth, vc1 or vc2).
+    let mut config = Config::new(&args[1], &args[2]);
+    config.card = match std::env::var("VXT_SOAK_CARD").as_deref() {
+        Ok("vc1") => vxt_engine::CardMode::Vc1,
+        Ok("vc2") => vxt_engine::CardMode::Vc2,
+        _ => vxt_engine::CardMode::VSynth,
+    };
+    println!("card {:?}", config.card);
+    let mut engine = Engine::start(config)?;
     match engine.wait_ready(BOOT_TIMEOUT) {
         Status::Ready { from_cache, elapsed } => {
             println!("ready: from_cache {from_cache}, elapsed {elapsed:.1?}");
