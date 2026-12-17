@@ -12,7 +12,7 @@ on:
         default: "60"
   # The Run workflow button only appears once this file is on the default branch.
   push:
-    branches: [windows-cpu-profile]
+    branches: [windows-cpu-profile, cpu-profile-v023]
 
 permissions:
   contents: read
@@ -35,9 +35,9 @@ jobs:
       fail-fast: false
       matrix:
         # Linux x86_64 tells an x86 cost apart from a Windows one.
-        os: [windows-latest, macos-latest, ubuntu-22.04]
+        os: [windows-latest, ubuntu-22.04]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 60
+    timeout-minutes: 150
     steps:
       - uses: actions/checkout@v4
 
@@ -74,6 +74,20 @@ jobs:
             exit 1
           fi
 
+      - name: CPU model
+        run: |
+          if [ "$RUNNER_OS" = Windows ]; then powershell -NoProfile -Command "Get-CimInstance Win32_Processor | Format-List Name,NumberOfCores,NumberOfLogicalProcessors,MaxClockSpeed"; else lscpu | grep -E "Model name|^CPU\\(s\\)|MHz"; fi
+
+      - name: Build 0.2.0's soak runner
+        # 0.2.0 in a worktree beside this checkout (relative paths: Git Bash on Windows), to measure
+        # it on the same runner as this commit.
+        run: |
+          set -euo pipefail
+          git fetch --no-tags --depth=1 origin 81de2b5e2a563420d925859eccaa4463580620f9
+          git worktree add --detach ../v020 FETCH_HEAD
+          cd ../v020/crates/plugin
+          cargo build --release --features profiling --example cpu_soak
+
       - name: Build the soak runner
         working-directory: crates/plugin
         # The `profiling` feature holds the sampler and the example; release builds never enable it.
@@ -86,16 +100,24 @@ jobs:
 
       - name: Measure
         working-directory: crates/plugin
-        env:
-          SECONDS_PER_CASE: ${{ inputs.seconds || '60' }}
         run: |
           set -euo pipefail
-          mkdir -p "$RUNNER_TEMP/out"
-          # The first start boots the OS and writes the snapshot; the cases run after it.
-          target/release/examples/cpu_soak "$RUNNER_TEMP/os/VSYNTHXTv202.zip" "$RUNNER_TEMP/cache" "$SECONDS_PER_CASE" \
-            | tee "$RUNNER_TEMP/out/report-${{ runner.os }}.txt"
+          mkdir -p "$RUNNER_TEMP/out" "$RUNNER_TEMP/cache020"
+          zip="$RUNNER_TEMP/os/VSYNTHXTv202.zip"
+          new=target/release/examples/cpu_soak
+          old=../../../v020/crates/plugin/target/release/examples/cpu_soak
+          # Each version boots once into its own cache, then warm passes alternate the two.
+          {
+            echo "== 0.2.3 first start"; "$new" "$zip" "$RUNNER_TEMP/cache" 30
+            echo "== 0.2.0 first start"; "$old" "$zip" "$RUNNER_TEMP/cache020" 30
+            for v in 0.2.3 0.2.0 0.2.3 0.2.0; do
+              echo "== $v warm"
+              if [ "$v" = 0.2.3 ]; then "$new" "$zip" "$RUNNER_TEMP/cache" 30 20; else "$old" "$zip" "$RUNNER_TEMP/cache020" 30 20; fi
+            done
+          } | tee "$RUNNER_TEMP/out/report-${{ runner.os }}.txt"
 
       - name: JIT bench
+        if: false
         # The emulator flat out while chords play, on the snapshot the measure step wrote: block
         # timing (as the engine runs) with regions off and on (`SH4_JIT_REGION_HOT`), alternated,
         # then exact timing.
@@ -111,10 +133,12 @@ jobs:
           done | tee "$RUNNER_TEMP/out/bench-${{ runner.os }}.txt"
 
       - name: Install samply
+        if: false
         continue-on-error: true
         run: cargo install samply --version 0.13.1 --locked
 
       - name: Profile
+        if: false
         continue-on-error: true
         working-directory: crates/plugin
         run: |
