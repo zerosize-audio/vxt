@@ -12,7 +12,7 @@ on:
         default: "60"
   # The Run workflow button only appears once this file is on the default branch.
   push:
-    branches: [windows-cpu-profile]
+    branches: [windows-cpu-profile, cpu-profile-v020]
 
 permissions:
   contents: read
