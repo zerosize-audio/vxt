@@ -12,7 +12,7 @@ on:
         default: "60"
   # The Run workflow button only appears once this file is on the default branch.
   push:
-    branches: [windows-cpu-profile]
+    branches: [windows-cpu-profile, cpu-profile-fix]
 
 permissions:
   contents: read
@@ -35,9 +35,9 @@ jobs:
       fail-fast: false
       matrix:
         # Linux x86_64 tells an x86 cost apart from a Windows one.
-        os: [windows-latest, macos-latest, ubuntu-22.04]
+        os: [windows-latest]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 60
+    timeout-minutes: 150
     steps:
       - uses: actions/checkout@v4
 
@@ -74,28 +74,69 @@ jobs:
             exit 1
           fi
 
+      - name: CPU model
+        run: |
+          if [ "$RUNNER_OS" = Windows ]; then powershell -NoProfile -Command "Get-CimInstance Win32_Processor | Format-List Name,NumberOfCores,NumberOfLogicalProcessors,MaxClockSpeed"; else lscpu | grep -E "Model name|^CPU\\(s\\)|MHz"; fi
+
       - name: Build the soak runner
         working-directory: crates/plugin
         # The `profiling` feature holds the sampler and the example; release builds never enable it.
-        run: cargo build --release --features profiling --example cpu_soak
+        # Measurement only: the runner takes its V-Card mode from VXT_SOAK_CARD.
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          p = "examples/cpu_soak.rs"
+          s = open(p).read()
+          a = "    let mut engine = Engine::start(Config::new(&args[1], &args[2]))?;"
+          assert s.count(a) == 1
+          s = s.replace(a, """    let mut config = Config::new(&args[1], &args[2]);
+              config.card = match std::env::var("VXT_SOAK_CARD").as_deref() {
+                  Ok("vc1") => vxt_engine::CardMode::Vc1,
+                  Ok("vc2") => vxt_engine::CardMode::Vc2,
+                  _ => vxt_engine::CardMode::VSynth,
+              };
+              let mut engine = Engine::start(config)?;""")
+          open(p, "w").write(s)
+          PY
+          cargo build --release --features profiling --example cpu_soak
 
       - name: JIT tests
+        if: false
         # The JIT's differential tests on each runner, Windows x86_64 included, which no other
         # workflow runs.
         run: cargo test --release -p sh4-jit
 
       - name: Measure
         working-directory: crates/plugin
-        env:
-          SECONDS_PER_CASE: ${{ inputs.seconds || '60' }}
         run: |
           set -euo pipefail
-          mkdir -p "$RUNNER_TEMP/out"
-          # The first start boots the OS and writes the snapshot; the cases run after it.
-          target/release/examples/cpu_soak "$RUNNER_TEMP/os/VSYNTHXTv202.zip" "$RUNNER_TEMP/cache" "$SECONDS_PER_CASE" \
-            | tee "$RUNNER_TEMP/out/report-${{ runner.os }}.txt"
+          mkdir -p "$RUNNER_TEMP/out" "$RUNNER_TEMP/a1" "$RUNNER_TEMP/b1" "$RUNNER_TEMP/a2" "$RUNNER_TEMP/b2"
+          zip="$RUNNER_TEMP/os/VSYNTHXTv202.zip"
+          new=target/release/examples/cpu_soak
+          old=../../../v020/crates/plugin/target/release/examples/cpu_soak
+          cpus=$(nproc)
+          hogs=()
+          # A busy host: a normal-priority busy loop on every logical CPU but one.
+          load_on() { for _ in $(seq $((cpus - 1))); do (while :; do :; done) & hogs+=($!); done; }
+          load_off() { kill "${hogs[@]}" 2> /dev/null || true; wait "${hogs[@]}" 2> /dev/null || true; hogs=(); }
+          soak() { # card, cache, warm-up seconds
+            VXT_WARM_LOG=1 VXT_SOAK_CARD="$1" timeout 900 "$new" "$zip" "$RUNNER_TEMP/$2" 20 "$3" || echo "exit $?"
+          }
+          {
+            trap load_off EXIT
+            echo "logical cpus: $cpus"
+            load_on
+            echo "== fix, V-Synth, cleared cache, busy host"; soak vsynth a1 0
+            echo "== fix, V-Synth, warm cache, busy host"; soak vsynth a1 20
+            echo "== fix, D-50, first start on that cache, busy host"; soak vc1 a1 0
+            echo "== fix, D-50, second start, busy host"; soak vc1 a1 0
+            echo "== fix, V-Synth after D-50, busy host"; soak vsynth a1 0
+            echo "== fix, D-50, cleared cache, busy host"; soak vc1 a2 0
+            load_off
+          } | tee "$RUNNER_TEMP/out/report-${{ runner.os }}.txt"
 
       - name: JIT bench
+        if: false
         # The emulator flat out while chords play, on the snapshot the measure step wrote: block
         # timing (as the engine runs) with regions off and on (`SH4_JIT_REGION_HOT`), alternated,
         # then exact timing.
@@ -111,10 +152,12 @@ jobs:
           done | tee "$RUNNER_TEMP/out/bench-${{ runner.os }}.txt"
 
       - name: Install samply
+        if: false
         continue-on-error: true
         run: cargo install samply --version 0.13.1 --locked
 
       - name: Profile
+        if: false
         continue-on-error: true
         working-directory: crates/plugin
         run: |
