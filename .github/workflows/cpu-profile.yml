@@ -12,7 +12,7 @@ on:
         default: "60"
   # The Run workflow button only appears once this file is on the default branch.
   push:
-    branches: [windows-cpu-profile]
+    branches: [windows-cpu-profile, cpu-profile-fmac-after]
 
 permissions:
   contents: read
@@ -35,9 +35,9 @@ jobs:
       fail-fast: false
       matrix:
         # Linux x86_64 tells an x86 cost apart from a Windows one.
-        os: [windows-latest, macos-latest, ubuntu-22.04]
+        os: [windows-latest, ubuntu-22.04]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 60
+    timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
 
@@ -74,6 +74,10 @@ jobs:
             exit 1
           fi
 
+      - name: CPU model
+        run: |
+          if [ "$RUNNER_OS" = Windows ]; then powershell -NoProfile -Command "Get-CimInstance Win32_Processor | Format-List Name,NumberOfCores,NumberOfLogicalProcessors,MaxClockSpeed"; else lscpu | grep -E "Model name|^CPU\(s\)|MHz" ; fi
+
       - name: Build the soak runner
         working-directory: crates/plugin
         # The `profiling` feature holds the sampler and the example; release builds never enable it.
@@ -94,6 +98,12 @@ jobs:
           # The first start boots the OS and writes the snapshot; the cases run after it.
           target/release/examples/cpu_soak "$RUNNER_TEMP/os/VSYNTHXTv202.zip" "$RUNNER_TEMP/cache" "$SECONDS_PER_CASE" \
             | tee "$RUNNER_TEMP/out/report-${{ runner.os }}.txt"
+          # Warm passes, compiled as on a CPU without FMA3 (SH4_JIT_NO_FMA=1) and as this CPU allows, alternated.
+          for mode in nofma fma nofma fma; do
+            if [ "$mode" = nofma ]; then export SH4_JIT_NO_FMA=1; else unset SH4_JIT_NO_FMA; fi
+            echo "== fma: $mode"
+            target/release/examples/cpu_soak "$RUNNER_TEMP/os/VSYNTHXTv202.zip" "$RUNNER_TEMP/cache" 30 20
+          done | tee -a "$RUNNER_TEMP/out/report-${{ runner.os }}.txt"
 
       - name: JIT bench
         # The emulator flat out while chords play, on the snapshot the measure step wrote: block
@@ -103,18 +113,19 @@ jobs:
         run: |
           set -euo pipefail
           cargo build --release -p vxt-engine --example jit_bench
-          for mode in block regions block regions exact; do
-            echo "== mode: $mode"
-            if [ "$mode" = exact ]; then export JIT_BENCH_EXACT=1; else unset JIT_BENCH_EXACT; fi
-            if [ "$mode" = regions ]; then export SH4_JIT_REGION_HOT=262144; else unset SH4_JIT_REGION_HOT; fi
+          for mode in nofma fma nofma fma; do
+            echo "== fma: $mode"
+            if [ "$mode" = nofma ]; then export SH4_JIT_NO_FMA=1; else unset SH4_JIT_NO_FMA; fi
             target/release/examples/jit_bench "$RUNNER_TEMP/os/VSYNTHXTv202.zip" "$RUNNER_TEMP/cache" 8 4
           done | tee "$RUNNER_TEMP/out/bench-${{ runner.os }}.txt"
 
       - name: Install samply
+        if: false
         continue-on-error: true
         run: cargo install samply --version 0.13.1 --locked
 
       - name: Profile
+        if: false
         continue-on-error: true
         working-directory: crates/plugin
         run: |
