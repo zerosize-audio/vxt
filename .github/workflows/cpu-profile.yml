@@ -12,7 +12,7 @@ on:
         default: "60"
   # The Run workflow button only appears once this file is on the default branch.
   push:
-    branches: [windows-cpu-profile, cpu-profile-load]
+    branches: [windows-cpu-profile, cpu-profile-prio]
 
 permissions:
   contents: read
@@ -35,7 +35,7 @@ jobs:
       fail-fast: false
       matrix:
         # Linux x86_64 tells an x86 cost apart from a Windows one.
-        os: [windows-latest, ubuntu-22.04]
+        os: [windows-latest]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 150
     steps:
@@ -88,6 +88,24 @@ jobs:
           cd ../v020/crates/plugin
           cargo build --release --features profiling --example cpu_soak
 
+      - name: Build 0.2.3's soak runner with normal-priority compile threads
+        # Measurement only: the same commit with the Windows compile threads left at normal priority,
+        # as in 0.2.0, to tell whether below-normal compile threads starve under load.
+        run: |
+          set -euo pipefail
+          git worktree add --detach ../prio HEAD
+          python - <<'PY'
+          p = "../prio/crates/jit/src/worker.rs"
+          s = open(p).read()
+          a = "let _ = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL) };"
+          assert s.count(a) == 1
+          s = s.replace(a, "let _ = (GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL);")
+          open(p, "w").write(s)
+          PY
+          git -C ../prio diff --stat
+          cd ../prio/crates/plugin
+          cargo build --release --features profiling --example cpu_soak
+
       - name: Build the soak runner
         working-directory: crates/plugin
         # The `profiling` feature holds the sampler and the example; release builds never enable it.
@@ -112,19 +130,22 @@ jobs:
           # A busy host: a normal-priority busy loop on every logical CPU but one.
           load_on() { for _ in $(seq $((cpus - 1))); do (while :; do :; done) & hogs+=($!); done; }
           load_off() { kill "${hogs[@]}" 2> /dev/null || true; wait "${hogs[@]}" 2> /dev/null || true; hogs=(); }
+          prio=../../../prio/crates/plugin/target/release/examples/cpu_soak
           soak() { # version, cache, warm-up seconds
-            if [ "$1" = 0.2.3 ]; then "$new" "$zip" "$RUNNER_TEMP/$2" 20 "$3"; else "$old" "$zip" "$RUNNER_TEMP/$2" 20 "$3"; fi
+            case "$1" in
+              0.2.3) timeout 600 "$new" "$zip" "$RUNNER_TEMP/$2" 20 "$3" || echo "exit $?" ;;
+              prio) "$prio" "$zip" "$RUNNER_TEMP/$2" 20 "$3" ;;
+              *) "$old" "$zip" "$RUNNER_TEMP/$2" 20 "$3" ;;
+            esac
           }
           {
             trap load_off EXIT
             echo "logical cpus: $cpus"
-            echo "== 0.2.3 cleared cache, idle host"; soak 0.2.3 a1 0
-            echo "== 0.2.0 cleared cache, idle host"; soak 0.2.0 b1 0
             load_on
-            echo "== 0.2.3 cleared cache, busy host"; soak 0.2.3 a2 0
-            echo "== 0.2.0 cleared cache, busy host"; soak 0.2.0 b2 0
-            echo "== 0.2.3 warm cache, busy host"; soak 0.2.3 a2 20
-            echo "== 0.2.0 warm cache, busy host"; soak 0.2.0 b2 20
+            echo "== 0.2.3 normal-priority compile threads, cleared cache, busy host"; soak prio a1 0
+            echo "== 0.2.3 normal-priority compile threads, warm cache, busy host"; soak prio a1 20
+            echo "== 0.2.0 cleared cache, busy host"; soak 0.2.0 b1 0
+            echo "== 0.2.3 as released, cleared cache, busy host (10 min limit)"; soak 0.2.3 a2 0
             load_off
           } | tee "$RUNNER_TEMP/out/report-${{ runner.os }}.txt"
 
