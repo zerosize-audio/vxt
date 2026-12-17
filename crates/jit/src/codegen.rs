@@ -77,7 +77,14 @@ pub fn new_module() -> Result<(JITModule, FuncId), String> {
     // in release builds, where it only costs compile time.
     let verifier = if cfg!(any(test, debug_assertions)) { "true" } else { "false" };
     flags.set("enable_verifier", verifier).map_err(|e| e.to_string())?;
-    let isa_builder = cranelift_native::builder()?;
+    #[allow(unused_mut, reason = "measurement switch, x86_64 only")]
+    let mut isa_builder = cranelift_native::builder()?;
+    // Measurement only (profiling branches): compile as if the CPU had no FMA3.
+    #[cfg(target_arch = "x86_64")]
+    if std::env::var_os("SH4_JIT_NO_FMA").is_some() {
+        use cranelift_codegen::settings::Configurable as _;
+        isa_builder.set("has_fma", "false").map_err(|e| e.to_string())?;
+    }
     let isa = isa_builder.finish(settings::Flags::new(flags)).map_err(|e| e.to_string())?;
     let mut builder = JITBuilder::with_isa(isa, cranelift_module::default_libcall_names());
     builder.symbol(HELPER_SYMBOL, (jit_step as *const ()).cast());
