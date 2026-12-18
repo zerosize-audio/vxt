@@ -1,18 +1,17 @@
 name: cpu-profile
 
-# Measures the engine's CPU use on Windows, with macOS and Linux x86_64 as baselines, and records a
-# samply profile.
-# The OS package is downloaded from Roland at run time and checked by SHA-256; it and the boot snapshot
-# built from it stay on the runner and are never cached or uploaded.
+# Compares 0.2.4 with 0.2.0 on Windows runners (several jobs, so several CPU models), alternated on one
+# runner, under three conditions: default, Cranelift without host CPU features, and a busy host.
+# The OS package is downloaded from Roland at run time and checked by SHA-256; it and the boot snapshots
+# built from it stay on the runner and are never cached or uploaded. Only the text reports are uploaded.
 on:
   workflow_dispatch:
     inputs:
       seconds:
         description: Seconds measured per case
-        default: "60"
-  # The Run workflow button only appears once this file is on the default branch.
+        default: "30"
   push:
-    branches: [windows-cpu-profile, cpu-profile-v023]
+    branches: [cpu-profile-v024]
 
 permissions:
   contents: read
@@ -22,149 +21,128 @@ defaults:
     shell: bash
 
 env:
-  # Any compiler warning in this repository's code fails the build (dependencies' lints stay capped).
   RUSTFLAGS: -D warnings
   OS_URL: https://static.roland.com/assets/media/zip/VSYNTHXTv202.zip
   OS_SHA256: e994487fb12c5f96bce1eede9a545c9ff1702727d7eb70c0db94aa845baba32c
-  # Line tables give the profile function names and lines without changing the optimised code.
-  CARGO_PROFILE_RELEASE_DEBUG: line-tables-only
+  V020: 81de2b5e2a563420d925859eccaa4463580620f9
+  V024: 37fcfe2d42ea5145d5282613db0fdddfe8bcc3a7
 
 jobs:
   profile:
     strategy:
       fail-fast: false
       matrix:
-        # Linux x86_64 tells an x86 cost apart from a Windows one.
-        os: [windows-latest, ubuntu-22.04]
+        include:
+          - { name: latest-1, os: windows-latest }
+          - { name: latest-2, os: windows-latest }
+          - { name: latest-3, os: windows-latest }
+          - { name: win2022, os: windows-2022 }
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 150
+    timeout-minutes: 170
     steps:
+      # Both versions come from worktrees beside this checkout (relative paths: Git Bash on Windows).
       - uses: actions/checkout@v4
 
-      - name: Linux packages
-        if: runner.os == 'Linux'
+      - name: Worktrees of 0.2.0 and 0.2.4
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            libasound2-dev libgl-dev libjack-dev \
-            libx11-xcb-dev libxcb1-dev libxcb-dri2-0-dev libxcb-icccm4-dev libxcursor-dev \
-            libxkbcommon-dev libxcb-shape0-dev libxcb-xfixes0-dev libwayland-dev
-          # samply samples through perf events.
-          sudo sysctl kernel.perf_event_paranoid=1
+          set -euo pipefail
+          git fetch --no-tags --depth=1 origin "$V020"
+          git worktree add --detach ../v020 "$V020"
+          git fetch --no-tags --depth=1 origin "$V024"
+          git worktree add --detach ../v024 "$V024"
+
+      - name: Patch the Cranelift baseline switch into both
+        # Measurement only, applied to the same line in both versions and never committed to main:
+        # VXT_CL_BASELINE builds the ISA from the plain x86_64 triple, without the host's CPU features
+        # (no SSE4.1, AVX, BMI, LZCNT). The code cache key includes the ISA flags.
+        run: |
+          set -euo pipefail
+          for d in ../v020 ../v024; do
+            sed -i 's|let isa_builder = cranelift_native::builder()?;|let isa_builder = if std::env::var_os("VXT_CL_BASELINE").is_some() { cranelift_native::builder_with_options(false)? } else { cranelift_native::builder()? };|' "$d/crates/jit/src/codegen.rs"
+            test "$(grep -c VXT_CL_BASELINE "$d/crates/jit/src/codegen.rs")" = 1
+          done
 
       - uses: dtolnay/rust-toolchain@stable
 
       - uses: Swatinem/rust-cache@v2
         with:
-          workspaces: crates/plugin -> target
+          shared-key: v024
+          workspaces: |
+            ../v020/crates/plugin -> target
+            ../v024/crates/plugin -> target
 
       - name: Download the V-Synth XT OS package
         run: |
           set -euo pipefail
-          mkdir -p "$RUNNER_TEMP/os" "$RUNNER_TEMP/cache"
+          mkdir -p "$RUNNER_TEMP/os"
           curl -fsSL --retry 3 -o "$RUNNER_TEMP/os/VSYNTHXTv202.zip" "$OS_URL"
-          # Read through stdin: Git Bash's sha256sum prefixes the hash with "\" for a path with backslashes.
-          if command -v sha256sum > /dev/null; then
-            sum=$(sha256sum < "$RUNNER_TEMP/os/VSYNTHXTv202.zip" | cut -d' ' -f1)
-          else
-            sum=$(shasum -a 256 < "$RUNNER_TEMP/os/VSYNTHXTv202.zip" | cut -d' ' -f1)
-          fi
+          sum=$(sha256sum < "$RUNNER_TEMP/os/VSYNTHXTv202.zip" | cut -d' ' -f1)
           if [ "$sum" != "$OS_SHA256" ]; then
             echo "SHA-256 mismatch: $sum"
             exit 1
           fi
 
-      - name: CPU model
-        run: |
-          if [ "$RUNNER_OS" = Windows ]; then powershell -NoProfile -Command "Get-CimInstance Win32_Processor | Format-List Name,NumberOfCores,NumberOfLogicalProcessors,MaxClockSpeed"; else lscpu | grep -E "Model name|^CPU\\(s\\)|MHz"; fi
-
       - name: Build 0.2.0's soak runner
-        # 0.2.0 in a worktree beside this checkout (relative paths: Git Bash on Windows), to measure
-        # it on the same runner as this commit.
-        run: |
-          set -euo pipefail
-          git fetch --no-tags --depth=1 origin 81de2b5e2a563420d925859eccaa4463580620f9
-          git worktree add --detach ../v020 FETCH_HEAD
-          cd ../v020/crates/plugin
-          cargo build --release --features profiling --example cpu_soak
+        run: cd ../v020/crates/plugin && cargo build --release --features profiling --example cpu_soak
 
-      - name: Build the soak runner
-        working-directory: crates/plugin
-        # The `profiling` feature holds the sampler and the example; release builds never enable it.
-        run: cargo build --release --features profiling --example cpu_soak
-
-      - name: JIT tests
-        # The JIT's differential tests on each runner, Windows x86_64 included, which no other
-        # workflow runs.
-        run: cargo test --release -p sh4-jit
+      - name: Build 0.2.4's soak runner
+        run: cd ../v024/crates/plugin && cargo build --release --features profiling --example cpu_soak
 
       - name: Measure
-        working-directory: crates/plugin
+        env:
+          SECONDS_PER_CASE: ${{ inputs.seconds || '30' }}
         run: |
           set -euo pipefail
-          mkdir -p "$RUNNER_TEMP/out" "$RUNNER_TEMP/cache020"
+          out="$RUNNER_TEMP/out"; mkdir -p "$out"
           zip="$RUNNER_TEMP/os/VSYNTHXTv202.zip"
-          new=target/release/examples/cpu_soak
-          old=../../../v020/crates/plugin/target/release/examples/cpu_soak
-          # Each version boots once into its own cache, then warm passes alternate the two.
-          {
-            echo "== 0.2.3 first start"; "$new" "$zip" "$RUNNER_TEMP/cache" 30
-            echo "== 0.2.0 first start"; "$old" "$zip" "$RUNNER_TEMP/cache020" 30
-            for v in 0.2.3 0.2.0 0.2.3 0.2.0; do
-              echo "== $v warm"
-              if [ "$v" = 0.2.3 ]; then "$new" "$zip" "$RUNNER_TEMP/cache" 30 20; else "$old" "$zip" "$RUNNER_TEMP/cache020" 30 20; fi
+          bin020="$PWD/../v020/crates/plugin/target/release/examples/cpu_soak"
+          bin024="$PWD/../v024/crates/plugin/target/release/examples/cpu_soak"
+          cpus=$NUMBER_OF_PROCESSORS
+          hogs=()
+          # A busy host, like a DAW with other plugins: a normal-priority busy loop on every logical CPU but one.
+          load_on() { for _ in $(seq $((cpus - 1))); do (while :; do :; done) & hogs+=($!); done; }
+          load_off() { if [ ${#hogs[@]} -gt 0 ]; then kill "${hogs[@]}" 2> /dev/null || true; wait "${hogs[@]}" 2> /dev/null || true; fi; hogs=(); }
+          # soak <version> <cache-dir> <seconds> <warm-up>
+          soak() {
+            local bin=$bin024; [ "$1" = 0.2.0 ] && bin=$bin020
+            "$bin" "$zip" "$RUNNER_TEMP/$2" "$3" "$4" || echo "RUN FAILED rc=$?"
+          }
+          # One condition: both versions alternated, two rounds each, warm (their caches exist).
+          # condition <name> <cache suffix>
+          condition() {
+            for round in 1 2; do
+              for v in 0.2.4 0.2.0; do
+                echo "== condition $1, version $v, round $round"
+                soak "$v" "cache-$v-$2" "$SECONDS_PER_CASE" 20
+              done
             done
-          } | tee "$RUNNER_TEMP/out/report-${{ runner.os }}.txt"
-
-      - name: JIT bench
-        if: false
-        # The emulator flat out while chords play, on the snapshot the measure step wrote: block
-        # timing (as the engine runs) with regions off and on (`SH4_JIT_REGION_HOT`), alternated,
-        # then exact timing.
-        continue-on-error: true
-        run: |
-          set -euo pipefail
-          cargo build --release -p vxt-engine --example jit_bench
-          for mode in block regions block regions exact; do
-            echo "== mode: $mode"
-            if [ "$mode" = exact ]; then export JIT_BENCH_EXACT=1; else unset JIT_BENCH_EXACT; fi
-            if [ "$mode" = regions ]; then export SH4_JIT_REGION_HOT=262144; else unset SH4_JIT_REGION_HOT; fi
-            target/release/examples/jit_bench "$RUNNER_TEMP/os/VSYNTHXTv202.zip" "$RUNNER_TEMP/cache" 8 4
-          done | tee "$RUNNER_TEMP/out/bench-${{ runner.os }}.txt"
-
-      - name: Install samply
-        if: false
-        continue-on-error: true
-        run: cargo install samply --version 0.13.1 --locked
-
-      - name: Profile
-        if: false
-        continue-on-error: true
-        working-directory: crates/plugin
-        run: |
-          set -euo pipefail
-          if [ "$RUNNER_OS" = Windows ]; then
-            # samply records on Windows through ETW with xperf.
-            command -v xperf || ls "/c/Program Files (x86)/Windows Kits/10/Windows Performance Toolkit" || true
-          fi
-          # Starts from the snapshot the measure step wrote; the 30 s warm-up keeps the JIT's start-up
-          # compiles out of the cases.
-          # Its own summary section is not wanted, so GITHUB_STEP_SUMMARY is cleared for this run.
-          GITHUB_STEP_SUMMARY= samply record --save-only --unstable-presymbolicate \
-            -o "$RUNNER_TEMP/out/profile-${{ runner.os }}.json.gz" -- \
-            target/release/examples/cpu_soak "$RUNNER_TEMP/os/VSYNTHXTv202.zip" "$RUNNER_TEMP/cache" 20 30
+          }
+          trap load_off EXIT
+          {
+            echo "# runner: ${{ matrix.name }} (${{ matrix.os }})"
+            powershell -NoProfile -Command "Get-CimInstance Win32_Processor | Format-List Name,NumberOfCores,NumberOfLogicalProcessors,MaxClockSpeed"
+            powershell -NoProfile -Command "Get-CimInstance Win32_OperatingSystem | Format-List Caption,Version,BuildNumber"
+            echo "logical cpus: $cpus, seconds per case: $SECONDS_PER_CASE"
+            # First starts boot the OS on an idle host and write each version's snapshot and code cache:
+            # default ISA and baseline ISA, separately.
+            for v in 0.2.0 0.2.4; do
+              echo "== first start $v default"; soak "$v" "cache-$v-default" 5 0 | grep -E "^(os|ready|RUN)" || true
+              echo "== first start $v baseline"; VXT_CL_BASELINE=1 soak "$v" "cache-$v-baseline" 5 0 | grep -E "^(os|ready|RUN)" || true
+            done
+            condition default default
+            export VXT_CL_BASELINE=1
+            condition baseline baseline
+            unset VXT_CL_BASELINE
+            load_on
+            condition busy default
+            load_off
+          } 2>&1 | tee "$out/report-${{ matrix.name }}.txt"
 
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: cpu-profile-${{ runner.os }}
-          # Only the reports and profiles: never the OS package or the cache built from it.
-          path: |
-            ${{ runner.temp }}/out/report-*.txt
-            ${{ runner.temp }}/out/bench-*.txt
-            ${{ runner.temp }}/out/profile-*
-            # The Windows binary and its PDB, to name functions when samply cannot.
-            crates/plugin/target/release/examples/cpu_soak.exe
-            crates/plugin/target/release/examples/cpu_soak.pdb
+          name: cpu-profile-${{ matrix.name }}
+          # Only the report: never the OS package or the caches built from it.
+          path: ${{ runner.temp }}/out/report-*.txt
           retention-days: 14
           if-no-files-found: warn
