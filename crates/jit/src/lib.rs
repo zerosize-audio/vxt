@@ -346,6 +346,9 @@ pub struct Jit {
     suppressed_stops: std::collections::HashSet<u32>,
     /// Loop heads proven idle at least once; always kept in `stops` while `loop_stops` is on.
     proven_idle_stops: std::collections::HashSet<u32>,
+    /// The loop heads of live entries by stop bit: (head, number of live entries with it as a head).
+    /// Lets [`Jit::suppress_loop_stop`] tell whether another head still needs a shared bit.
+    head_bits: HashMap<usize, Vec<(u32, u32)>>,
     /// Fixed host hook PCs that always break blocks/regions and return to the host dispatcher.
     extra_stops: Vec<u32>,
     /// Up to two transient return-PC stops (set/cleared in O(1) without flushing).
@@ -480,6 +483,7 @@ impl Jit {
             loop_stops: false,
             suppressed_stops: std::collections::HashSet::new(),
             proven_idle_stops: std::collections::HashSet::new(),
+            head_bits: HashMap::new(),
             extra_stops: Vec::new(),
             temp_stops: [None, None],
             hot_after: 1,
@@ -576,8 +580,38 @@ impl Jit {
         if !self.loop_stops || self.proven_idle_stops.contains(&pc) {
             return;
         }
-        if self.suppressed_stops.insert(pc) {
-            self.rebuild_stops();
+        if self.suppressed_stops.insert(pc) && !self.bit_needed_by_other(pc) {
+            let bit = stop_index(pc);
+            clear_stop(&mut self.base_stops, pc);
+            if !self.temp_stops.iter().flatten().any(|&t| stop_index(t) == bit) {
+                clear_stop(&mut self.stops, pc);
+            }
+        }
+    }
+
+    /// Whether a stop other than `pc`'s own shares its bit: a live, not suppressed loop head, a
+    /// proven idle head or an extra stop. Stale state is never a reason to clear a bit, so the
+    /// check only ever keeps a bit set.
+    fn bit_needed_by_other(&self, pc: u32) -> bool {
+        let bit = stop_index(pc);
+        let live_head = self.head_bits.get(&bit).is_some_and(|heads| {
+            heads.iter().any(|&(head, _)| head != pc && !self.suppressed_stops.contains(&head))
+        });
+        live_head
+            || self.proven_idle_stops.iter().chain(&self.extra_stops).any(|&p| p != pc && stop_index(p) == bit)
+    }
+
+    /// Stop the suppressed loop heads again (see [`Jit::suppress_loop_stop`]). Compiled code reads
+    /// the bitmap at run time, so no flush or recompile is needed, and the suppressed set is
+    /// empty afterwards: a head that is still an active loop is suppressed again once it is seen
+    /// changing state.
+    pub fn rearm_loop_stops(&mut self) {
+        if !self.loop_stops || self.suppressed_stops.is_empty() {
+            return;
+        }
+        for pc in self.suppressed_stops.drain() {
+            set_stop(&mut self.base_stops, pc);
+            set_stop(&mut self.stops, pc);
         }
     }
 
@@ -587,6 +621,32 @@ impl Jit {
         if self.proven_idle_stops.insert(pc) && self.loop_stops {
             set_stop(&mut self.base_stops, pc);
             set_stop(&mut self.stops, pc);
+        }
+    }
+
+    /// Count `pc` as a loop head of a live entry (see `head_bits`).
+    fn head_add(&mut self, pc: u32) {
+        let heads = self.head_bits.entry(stop_index(pc)).or_default();
+        match heads.iter_mut().find(|(head, _)| *head == pc) {
+            Some((_, n)) => *n += 1,
+            None => heads.push((pc, 1)),
+        }
+    }
+
+    /// Undo [`Jit::head_add`] for an entry that is removed.
+    fn head_del(&mut self, pc: u32) {
+        let bit = stop_index(pc);
+        let Some(heads) = self.head_bits.get_mut(&bit) else {
+            return;
+        };
+        if let Some(i) = heads.iter().position(|(head, _)| *head == pc) {
+            heads[i].1 -= 1;
+            if heads[i].1 == 0 {
+                heads.swap_remove(i);
+            }
+        }
+        if heads.is_empty() {
+            self.head_bits.remove(&bit);
         }
     }
 
@@ -1324,12 +1384,11 @@ impl Jit {
         for st in steps.iter().skip(1) {
             *self.interior.entry(st.pc).or_default() += 1;
         }
-        if self.loop_stops {
-            for pc in codegen::loop_heads(&steps) {
-                if !self.suppressed_stops.contains(&pc) {
-                    set_stop(&mut self.base_stops, pc);
-                    set_stop(&mut self.stops, pc);
-                }
+        for pc in codegen::loop_heads(&steps).collect::<Vec<_>>() {
+            self.head_add(pc);
+            if self.loop_stops && !self.suppressed_stops.contains(&pc) {
+                set_stop(&mut self.base_stops, pc);
+                set_stop(&mut self.stops, pc);
             }
         }
         let entry = Entry {
@@ -1437,6 +1496,9 @@ impl Jit {
             return;
         };
         let key = (entry.pc, entry.key);
+        for pc in codegen::loop_heads(&entry.steps).collect::<Vec<_>>() {
+            self.head_del(pc);
+        }
         for st in entry.steps.iter().skip(1) {
             if let Some(n) = self.interior.get_mut(&st.pc) {
                 *n -= 1;
@@ -1507,6 +1569,7 @@ impl Jit {
         self.pending_regions.clear();
         self.covered.clear();
         self.interior.clear();
+        self.head_bits.clear();
         self.failed.clear();
         self.direct.fill(Direct { pc: 0, key: Key(0), id: EMPTY });
         self.links.fill(Link::default());
@@ -1685,14 +1748,24 @@ fn direct_slot(pc: u32, key: Key) -> usize {
     ((pc >> 1) ^ (pc >> 13) ^ u32::from(key.0)) as usize & (DIRECT_SLOTS - 1)
 }
 
+/// Bit index of `pc` in the stop bitmap. Two PCs 2^17 apart share a bit.
+fn stop_index(pc: u32) -> usize {
+    (pc >> 1) as usize & (runtime::STOP_BITS - 1)
+}
+
 /// Byte offset of `pc` in the stop bitmap.
 fn stop_byte(pc: u32) -> usize {
-    let bit = (pc >> 1) as usize & (runtime::STOP_BITS - 1);
-    bit >> 3
+    stop_index(pc) >> 3
 }
 
 /// Mark `pc` in the loop-stop bitmap (see [`runtime::BlockCtx::stops`]).
 fn set_stop(stops: &mut [u8], pc: u32) {
-    let bit = (pc >> 1) as usize & (runtime::STOP_BITS - 1);
+    let bit = stop_index(pc);
     stops[bit >> 3] |= 1 << (bit & 7);
+}
+
+/// Clear `pc`'s bit in the loop-stop bitmap. The caller checks that no other stop shares it.
+fn clear_stop(stops: &mut [u8], pc: u32) {
+    let bit = stop_index(pc);
+    stops[bit >> 3] &= !(1 << (bit & 7));
 }

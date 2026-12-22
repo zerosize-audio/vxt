@@ -4786,3 +4786,69 @@ fn hand_helper_call_saves_only_the_footprint() {
         }
     }
 }
+
+/// Whether `pc`'s stop bit is set in `stops`, the bitmap that compiled code reads.
+fn stop_set(stops: &[u8], pc: u32) -> bool {
+    let bit = (pc >> 1) as usize & (crate::runtime::STOP_BITS - 1);
+    stops[bit >> 3] & (1 << (bit & 7)) != 0
+}
+
+/// `add #1,r0; add #1,r1; loop: bra loop` at `0x10000`: the native loop's head is `0x10002`.
+const LOOP_CODE: [u16; 4] = [0x7001, 0x7101, 0xAFFD, NOP];
+
+/// A suppressed loop head is armed again by `rearm_loop_stops`, in both bitmaps, without a flush.
+#[test]
+fn suppressed_loop_head_is_armed_again() {
+    let program = [(0x1_0000, LOOP_CODE.to_vec())];
+    let setup = |cpu: &mut Cpu, _: &mut TestBus| cpu.pc = 0x1_0000;
+    let (_, mut jit) = dispatch_runs(Backend::Hand, &program, setup, 2000, None, 0, false, true);
+    let head = 0x1_0002;
+    assert!(stop_set(&jit.stops, head), "the loop head is a stop before suppression");
+    jit.suppress_loop_stop(head);
+    assert!(!stop_set(&jit.stops, head) && !stop_set(&jit.base_stops, head), "suppression cleared the bit");
+    let flushes = jit.stats.flushes;
+    jit.rearm_loop_stops();
+    assert!(stop_set(&jit.stops, head) && stop_set(&jit.base_stops, head), "re-arming set the bit again");
+    assert!(jit.suppressed_stops.is_empty(), "the suppressed set is empty after re-arming");
+    assert_eq!(jit.stats.flushes, flushes, "re-arming flushed the code");
+}
+
+/// A proven idle loop head is never suppressed, so it stays armed through suppress and re-arm.
+#[test]
+fn proven_idle_loop_head_stays_armed_through_suppress_and_rearm() {
+    let program = [(0x1_0000, LOOP_CODE.to_vec())];
+    let setup = |cpu: &mut Cpu, _: &mut TestBus| cpu.pc = 0x1_0000;
+    let (_, mut jit) = dispatch_runs(Backend::Hand, &program, setup, 2000, None, 0, false, true);
+    let head = 0x1_0002;
+    jit.add_idle_stop(head);
+    jit.suppress_loop_stop(head);
+    assert!(stop_set(&jit.stops, head) && stop_set(&jit.base_stops, head), "a proven idle head was suppressed");
+    assert!(!jit.suppressed_stops.contains(&head));
+    jit.rearm_loop_stops();
+    assert!(stop_set(&jit.stops, head) && stop_set(&jit.base_stops, head));
+    assert!(jit.suppressed_stops.is_empty());
+}
+
+/// Two loop heads 2^17 bytes apart share a stop bit. Suppressing one keeps the bit for the other,
+/// and suppressing both clears it; re-arming sets it for both.
+#[test]
+fn suppressing_one_of_two_heads_sharing_a_bit_keeps_the_bit() {
+    let program = [(0x1_0000, LOOP_CODE.to_vec()), (0x3_0000, LOOP_CODE.to_vec())];
+    let (cpu, mut bus) = start_state(&program, &|_: &mut Cpu, _: &mut TestBus| {});
+    let mut jit = Jit::with_backend(Backend::Hand).expect("JIT");
+    jit.set_loop_stops(true);
+    for pc in [0x1_0000, 0x3_0000] {
+        assert!(jit.lookup(&mut bus, pc, Key::of_cpu(&cpu)).is_some(), "{pc:#x} compiles");
+    }
+    let (a, b) = (0x1_0002, 0x3_0002);
+    assert!(stop_set(&jit.stops, a) && stop_set(&jit.stops, b), "both heads are stops");
+
+    jit.suppress_loop_stop(a);
+    assert!(stop_set(&jit.stops, a) && stop_set(&jit.base_stops, a), "the bit is still needed by head {b:#x}");
+    jit.suppress_loop_stop(b);
+    assert!(!stop_set(&jit.stops, a) && !stop_set(&jit.base_stops, a), "no head needs the bit any more");
+
+    jit.rearm_loop_stops();
+    assert!(stop_set(&jit.stops, a) && stop_set(&jit.stops, b), "both heads are armed again");
+    assert!(jit.suppressed_stops.is_empty());
+}

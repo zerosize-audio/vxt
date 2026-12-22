@@ -91,6 +91,10 @@ pub struct Machine {
     /// Loop-head records, the proof counts and the profile. Transient.
     #[serde(skip)]
     pub idle: idle::Detector,
+    /// The cycle at which the JIT's suppressed loop heads are armed again (see [`REARM_CYCLES`]).
+    /// Transient.
+    #[serde(skip)]
+    rearm_at: u64,
     /// The caller's step limit, as an absolute step count: neither the interpreter nor the
     /// skipper executes past it. Transient; `u64::MAX` for none.
     #[serde(skip, default = "no_step_limit")]
@@ -176,6 +180,12 @@ pub const HOT_PERIOD: u64 = 997;
 /// armed; this cap still catches any newly-entered idle loop that lacked a static stop.
 const IDLE_UNIT: u64 = 4096;
 
+/// Cycles between re-arming the JIT's suppressed loop heads while idle skipping is on: a quarter
+/// of an emulated second at 240 MHz. A head is suppressed after it changes state repeatedly, which
+/// a wait loop that was busy once can do, so this lets it be skipped again later. A re-armed head
+/// that is still busy is suppressed again after a few visits.
+const REARM_CYCLES: u64 = 60_000_000;
+
 const fn no_step_limit() -> u64 {
     u64::MAX
 }
@@ -198,6 +208,7 @@ impl Machine {
             idle_profile: false,
             stop_at: u64::MAX,
             idle: idle::Detector::default(),
+            rearm_at: 0,
             step_limit: u64::MAX,
             hot: None,
             jit: None,
@@ -986,6 +997,14 @@ impl Machine {
             jit.set_loop_stops(self.idle_skip);
         }
         if self.idle_skip {
+            // A state load can move the clock back, so a re-arm point too far ahead is reset too.
+            if self.cycles >= self.rearm_at || self.rearm_at > self.cycles + REARM_CYCLES {
+                self.rearm_at = self.cycles + REARM_CYCLES;
+                if let Some(jit) = self.jit.as_deref_mut() {
+                    jit.rearm_loop_stops();
+                }
+                self.idle.reset();
+            }
             max_steps = max_steps.min(IDLE_UNIT);
             if let Some(steps) = self.try_idle_unit() {
                 return steps;
@@ -1697,6 +1716,34 @@ mod idle_skip_tests {
             assert_eq!(stepped.state_bytes(), block.state_bytes(), "stop {stop}: block timing differs");
         }
         assert!(passed > 0, "no run ended past its stop point");
+    }
+
+    /// `head: cmp/eq r1,r0; bt skip; add #1,r0; skip: bra head; nop`, with JIT. While r0 counts up
+    /// to r1 the iteration changes r0; once they are equal the iteration changes nothing.
+    fn busy_then_wait(limit: u32) -> Machine {
+        let mut m = machine(&[0x3010, 0x8900, 0x7001, bra(HEAD + 6, HEAD), 0x0009], 0x0C00_2000);
+        m.cpu.r[1] = limit;
+        m.enable_jit().expect("JIT");
+        m
+    }
+
+    /// A loop that was busy at its head and then becomes a wait loop at the same head is skipped
+    /// once it is a wait loop, and the run matches one without idle skipping: the same machine
+    /// state, cycles, steps and retired count. The loop runs past the first re-arm point.
+    #[test]
+    fn busy_loop_that_becomes_a_wait_loop_is_skipped_again() {
+        let mut a = busy_then_wait(2_000);
+        let mut b = busy_then_wait(2_000);
+        b.idle_skip = true;
+        a.run_cycles(50_000);
+        b.run_cycles(50_000);
+        assert_eq!(b.cpu.r[0], 2_000, "the loop counts to its limit first");
+        let stop = REARM_CYCLES + 1_000_000;
+        a.run_cycles(stop);
+        b.run_cycles(stop);
+        assert_eq!(a.state_bytes(), b.state_bytes(), "skipping changed the machine state");
+        assert_eq!((a.steps, a.cycles, a.cpu.retired), (b.steps, b.cycles, b.cpu.retired));
+        assert!(b.skipped_cycles > 500_000, "the wait loop is skipped after the re-arm: {} cycles", b.skipped_cycles);
     }
 
     #[test]
