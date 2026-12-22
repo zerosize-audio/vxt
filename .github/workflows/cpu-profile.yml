@@ -1,23 +1,12 @@
 name: cpu-profile
 
-# Measures the engine's CPU use on Windows, with macOS and Linux x86_64 as baselines, and records a
-# samply profile.
-# The OS package is downloaded from Roland at run time and checked by SHA-256; it and the boot snapshot
-# built from it stay on the runner and are never cached or uploaded.
+# Compares the engine's CPU use on Windows across versions, on one runner, with the wider cases of
+# examples/cpu_sweep.rs.
+# The OS package is downloaded from Roland at run time and checked by SHA-256; it and the boot
+# snapshots built from it stay on the runner and are never cached or uploaded.
 on:
-  workflow_dispatch:
-    inputs:
-      seconds:
-        description: Seconds measured per case
-        default: "60"
-      backend:
-        description: JIT code generator
-        type: choice
-        options: [hand, cranelift]
-        default: hand
-  # The Run workflow button only appears once this file is on the default branch.
   push:
-    branches: [windows-cpu-profile]
+    branches: [cpu-profile-wide]
 
 permissions:
   contents: read
@@ -27,138 +16,65 @@ defaults:
     shell: bash
 
 env:
-  # Any compiler warning in this repository's code fails the build (dependencies' lints stay capped).
-  RUSTFLAGS: -D warnings
   OS_URL: https://static.roland.com/assets/media/zip/VSYNTHXTv202.zip
   OS_SHA256: e994487fb12c5f96bce1eede9a545c9ff1702727d7eb70c0db94aa845baba32c
-  # Line tables give the profile function names and lines without changing the optimised code.
-  CARGO_PROFILE_RELEASE_DEBUG: line-tables-only
-  # The JIT's code generator for every step (a push run has no inputs and uses the default).
-  SH4_JIT_BACKEND: ${{ inputs.backend || 'hand' }}
 
 jobs:
-  profile:
-    strategy:
-      fail-fast: false
-      matrix:
-        # Linux x86_64 tells an x86 cost apart from a Windows one.
-        os: [windows-latest, macos-latest, ubuntu-22.04]
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 60
+  sweep:
+    runs-on: windows-latest
+    timeout-minutes: 210
     steps:
       - uses: actions/checkout@v4
-
-      - name: Linux packages
-        if: runner.os == 'Linux'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            libasound2-dev libgl-dev libjack-dev \
-            libx11-xcb-dev libxcb1-dev libxcb-dri2-0-dev libxcb-icccm4-dev libxcursor-dev \
-            libxkbcommon-dev libxcb-shape0-dev libxcb-xfixes0-dev libwayland-dev
-          # samply samples through perf events.
-          sudo sysctl kernel.perf_event_paranoid=1
-
       - uses: dtolnay/rust-toolchain@stable
 
-      - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: crates/plugin -> target
+      - name: CPU model
+        run: powershell -NoProfile -Command "Get-CimInstance Win32_Processor | Format-List Name,NumberOfCores,NumberOfLogicalProcessors,MaxClockSpeed"
 
       - name: Download the V-Synth XT OS package
         run: |
           set -euo pipefail
-          mkdir -p "$RUNNER_TEMP/os" "$RUNNER_TEMP/cache"
+          mkdir -p "$RUNNER_TEMP/os" "$RUNNER_TEMP/bin" "$RUNNER_TEMP/out"
           curl -fsSL --retry 3 -o "$RUNNER_TEMP/os/VSYNTHXTv202.zip" "$OS_URL"
-          # Read through stdin: Git Bash's sha256sum prefixes the hash with "\" for a path with backslashes.
-          if command -v sha256sum > /dev/null; then
-            sum=$(sha256sum < "$RUNNER_TEMP/os/VSYNTHXTv202.zip" | cut -d' ' -f1)
-          else
-            sum=$(shasum -a 256 < "$RUNNER_TEMP/os/VSYNTHXTv202.zip" | cut -d' ' -f1)
-          fi
-          if [ "$sum" != "$OS_SHA256" ]; then
-            echo "SHA-256 mismatch: $sum"
-            exit 1
-          fi
+          sum=$(sha256sum < "$RUNNER_TEMP/os/VSYNTHXTv202.zip" | cut -d' ' -f1)
+          if [ "$sum" != "$OS_SHA256" ]; then echo "SHA-256 mismatch: $sum"; exit 1; fi
 
-      - name: Build the soak runner
-        working-directory: crates/plugin
-        # The `profiling` feature holds the sampler and the example; release builds never enable it.
-        run: cargo build --release --features profiling --example cpu_soak
-
-      - name: JIT tests
-        # The JIT's differential tests on each runner, Windows x86_64 included, which no other
-        # workflow runs.
-        run: cargo test --release -p sh4-jit
+      - name: Build every version
+        # Older versions in worktrees beside this checkout. One target folder, so the shared
+        # dependencies build once; each binary is copied out before the next build replaces it.
+        run: |
+          set -euo pipefail
+          export CARGO_TARGET_DIR="$PWD/target-sweep"
+          sweep="$PWD/crates/plugin/examples/cpu_sweep.rs"
+          build() {
+            (cd "$2/crates/plugin" && cargo build --release --features profiling --example cpu_sweep)
+            cp "$CARGO_TARGET_DIR/release/examples/cpu_sweep.exe" "$RUNNER_TEMP/bin/$1.exe"
+          }
+          build fix .
+          for v in 0.2.0:81de2b5e2a563420d925859eccaa4463580620f9 0.2.1:07210f6be5695b3cea75d0b2a9753e1f42292da5 0.2.5:85623082444d6418f43584bcaeb5e700cf7b568d; do
+            name=${v%%:*}
+            git fetch --no-tags --depth=1 origin "${v##*:}"
+            git worktree add --detach "../v$name" FETCH_HEAD
+            cp "$sweep" "../v$name/crates/plugin/examples/"
+            build "$name" "../v$name"
+          done
+          sha256sum "$RUNNER_TEMP"/bin/*.exe
 
       - name: Measure
-        working-directory: crates/plugin
-        env:
-          SECONDS_PER_CASE: ${{ inputs.seconds || '60' }}
+        # Each version has its own cache. The first pass boots the OS, the second starts from the
+        # snapshot and the code cache the first one wrote, in the opposite order.
         run: |
-          set -euo pipefail
-          mkdir -p "$RUNNER_TEMP/out"
-          # The first start boots the OS and writes the snapshot; the cases run after it.
-          target/release/examples/cpu_soak "$RUNNER_TEMP/os/VSYNTHXTv202.zip" "$RUNNER_TEMP/cache" "$SECONDS_PER_CASE" \
-            | tee "$RUNNER_TEMP/out/report-${{ runner.os }}.txt"
-
-      - name: JIT bench
-        # The emulator flat out while chords play, on the snapshot the measure step wrote: block
-        # timing (as the engine runs) with regions off and on (`SH4_JIT_REGION_HOT`), then exact
-        # timing, for both code generators alternated on this runner, so they compare on one CPU.
-        continue-on-error: true
-        run: |
-          set -euo pipefail
-          cargo build --release -p vxt-engine --example jit_bench
-          {
-            case "$RUNNER_OS" in
-              Linux) echo "cpu: $(grep -m1 'model name' /proc/cpuinfo | cut -d: -f2-)" ;;
-              Windows) echo "cpu: $(powershell -NoProfile -Command '(Get-CimInstance Win32_Processor).Name')" ;;
-              macOS) echo "cpu: $(sysctl -n machdep.cpu.brand_string)" ;;
-            esac
-            for round in 1 2; do
-              for backend in hand cranelift; do
-                for mode in block regions exact; do
-                  echo "== round: $round, mode: $mode, backend: $backend"
-                  if [ "$mode" = exact ]; then export JIT_BENCH_EXACT=1; else unset JIT_BENCH_EXACT; fi
-                  if [ "$mode" = regions ]; then export SH4_JIT_REGION_HOT=262144; else unset SH4_JIT_REGION_HOT; fi
-                  SH4_JIT_BACKEND=$backend target/release/examples/jit_bench "$RUNNER_TEMP/os/VSYNTHXTv202.zip" "$RUNNER_TEMP/cache" 8 4
-                done
-              done
-            done
-          } | tee "$RUNNER_TEMP/out/bench-${{ runner.os }}.txt"
-
-      - name: Install samply
-        continue-on-error: true
-        run: cargo install samply --version 0.13.1 --locked
-
-      - name: Profile
-        continue-on-error: true
-        working-directory: crates/plugin
-        run: |
-          set -euo pipefail
-          if [ "$RUNNER_OS" = Windows ]; then
-            # samply records on Windows through ETW with xperf.
-            command -v xperf || ls "/c/Program Files (x86)/Windows Kits/10/Windows Performance Toolkit" || true
-          fi
-          # Starts from the snapshot the measure step wrote; the 30 s warm-up keeps the JIT's start-up
-          # compiles out of the cases.
-          # Its own summary section is not wanted, so GITHUB_STEP_SUMMARY is cleared for this run.
-          GITHUB_STEP_SUMMARY= samply record --save-only --unstable-presymbolicate \
-            -o "$RUNNER_TEMP/out/profile-${{ runner.os }}.json.gz" -- \
-            target/release/examples/cpu_soak "$RUNNER_TEMP/os/VSYNTHXTv202.zip" "$RUNNER_TEMP/cache" 20 30
+          set -uo pipefail
+          for run in 1:0.2.0 1:0.2.1 1:0.2.5 1:fix 2:fix 2:0.2.5 2:0.2.1 2:0.2.0; do
+            v=${run##*:}
+            mkdir -p "$RUNNER_TEMP/cache-$v"
+            echo "== $v pass ${run%%:*}"
+            "$RUNNER_TEMP/bin/$v.exe" "$RUNNER_TEMP/os/VSYNTHXTv202.zip" "$RUNNER_TEMP/cache-$v" 32 || echo "== $v FAILED ($?)"
+          done 2>&1 | tee "$RUNNER_TEMP/out/sweep-windows.txt"
 
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: cpu-profile-${{ runner.os }}
-          # Only the reports and profiles: never the OS package or the cache built from it.
-          path: |
-            ${{ runner.temp }}/out/report-*.txt
-            ${{ runner.temp }}/out/bench-*.txt
-            ${{ runner.temp }}/out/profile-*
-            # The Windows binary and its PDB, to name functions when samply cannot.
-            crates/plugin/target/release/examples/cpu_soak.exe
-            crates/plugin/target/release/examples/cpu_soak.pdb
+          name: cpu-sweep-windows
+          # Only the text report: never the OS package or the caches built from it.
+          path: ${{ runner.temp }}/out/sweep-*.txt
           retention-days: 14
-          if-no-files-found: warn
