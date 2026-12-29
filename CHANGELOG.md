@@ -2,6 +2,12 @@
 
 Each release's notes. The section of a version also goes into its GitHub release.
 
+## 0.3.1
+
+### Fixed
+
+- The HD editor's HOME page shows the patch categories by the names the V-Synth XT OS uses.
+
 ## 0.3.0
 
 ### Changed
