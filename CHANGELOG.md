@@ -2,7 +2,7 @@
 
 Each release's notes. The section of a version also goes into its GitHub release.
 
-## 0.4.0
+## Unreleased
 
 ### New
 
