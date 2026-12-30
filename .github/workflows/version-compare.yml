@@ -1,6 +1,7 @@
 name: version-compare
 
-# Compares this branch with a released version on Windows and Intel Macs: the same sound and machine
+# Compares this branch with a released version on every platform (Windows and Intel Macs ran on the
+# commit before; this one runs Linux and Apple silicon): the same sound and machine
 # state on every patch, and the time taken. Both versions are built and run on the same runner.
 # The OS package is downloaded from Roland at run time and checked by SHA-256; it and the boot snapshot
 # built from it stay on the runner and are never cached or uploaded. Only hashes and times are printed.
@@ -27,7 +28,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, macos-15-intel]
+        os: [ubuntu-22.04, macos-latest]
         package: [esp-native, sh4-jit]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
@@ -41,7 +42,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, macos-15-intel]
+        os: [ubuntu-22.04, macos-latest]
         what: [sound 0, sound 256, speed]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 120
@@ -54,6 +55,15 @@ jobs:
           ref: ${{ env.BASE_REF }}
           path: base
       - uses: dtolnay/rust-toolchain@stable
+
+      - name: Linux packages
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libasound2-dev libgl-dev libjack-dev \
+            libx11-xcb-dev libxcb1-dev libxcb-dri2-0-dev libxcb-icccm4-dev libxcursor-dev \
+            libxkbcommon-dev libxcb-shape0-dev libxcb-xfixes0-dev libwayland-dev
 
       - name: Download the V-Synth XT OS package
         run: |
@@ -106,6 +116,7 @@ jobs:
         run: |
           set -euo pipefail
           case "$RUNNER_OS" in
+            Linux) echo "cpu: $(grep -m1 'model name' /proc/cpuinfo | cut -d: -f2-), $(nproc) cores" ;;
             Windows) echo "cpu: $(powershell -NoProfile -Command '(Get-CimInstance Win32_Processor).Name')" ;;
             macOS) echo "cpu: $(sysctl -n machdep.cpu.brand_string), $(sysctl -n hw.ncpu) cores" ;;
           esac
