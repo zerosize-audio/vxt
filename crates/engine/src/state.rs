@@ -744,6 +744,7 @@ fn capture(
     captures.paused = true;
     let started = Instant::now();
     let card_flushed = card.settle_for_save(m);
+    m.settle_voice_mod();
     // The larger buffer of the request's and the spare (one kept from a reply nobody took), so the
     // encode does not grow one to a few hundred MB here. An exchange: nothing is freed.
     let mut payload = request.buffer;

@@ -20,6 +20,7 @@ pub mod load_mute;
 mod machine_id;
 mod sealed;
 pub mod p00;
+pub mod patchbay;
 pub mod pc_card;
 pub mod patch_waves;
 pub mod setup;

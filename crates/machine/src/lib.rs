@@ -19,6 +19,7 @@ pub mod snapshot;
 pub mod uart16550;
 pub mod delta;
 pub mod video;
+pub mod voice_mod;
 #[cfg(test)]
 mod lazy_tests;
 #[cfg(test)]
@@ -117,6 +118,9 @@ pub struct Machine {
     /// same instruction when `observe_and_skip` steps from `run_unit`. Transient.
     #[serde(skip, default = "no_step_limit")]
     hd_observed_step: u64,
+    /// Modulation of the voices from outside. `None` when off (see [`Machine::set_voice_mod`]). Transient.
+    #[serde(skip)]
+    voice_mod: Option<Box<voice_mod::VoiceMod>>,
     /// How `run_unit` spent its units (profiling builds only). Transient.
     #[cfg(feature = "profiling")]
     #[serde(skip)]
@@ -208,6 +212,7 @@ impl Machine {
             block_timing: false,
             hd_recorder: None,
             hd_observed_step: u64::MAX,
+            voice_mod: None,
             #[cfg(feature = "profiling")]
             dispatch: DispatchStats::default(),
         }
@@ -222,17 +227,62 @@ impl Machine {
                 self.hd_recorder = Some(hd_gfx::HdDrawRecorder::new());
                 self.hd_observed_step = u64::MAX;
             }
-            if let Some(jit) = self.jit.as_mut() {
-                jit.set_extra_stops(&hd_gfx::pc::ALL);
-            }
         } else {
             self.hd_recorder = None;
             self.hd_observed_step = u64::MAX;
             if let Some(jit) = self.jit.as_mut() {
                 jit.set_temp_stops(None, None);
-                jit.set_extra_stops(&[]);
             }
         }
+        self.set_hook_stops();
+    }
+
+    /// Let the voices be modulated from outside, or stop it (see [`voice_mod`]). Compiled code then stops at
+    /// eleven more addresses. That changes no result, but compiled code without the stops is dropped, so turn
+    /// it on before the machine plays, and leave it on.
+    pub fn set_voice_mod(&mut self, on: bool) {
+        if on == self.voice_mod.is_some() {
+            return;
+        }
+        self.settle_voice_mod();
+        self.voice_mod = on.then(Box::default);
+        self.set_hook_stops();
+    }
+
+    /// The modulation of the voices, if it is on.
+    pub fn voice_mod_mut(&mut self) -> Option<&mut voice_mod::VoiceMod> {
+        self.voice_mod.as_deref_mut()
+    }
+
+    /// Put every value that modulation holds changed back to the OS's own. Call it before the state is encoded:
+    /// a run may end inside a voice's renderer.
+    pub fn settle_voice_mod(&mut self) {
+        if let Some(voice_mod) = self.voice_mod.as_deref_mut() {
+            voice_mod.settle(&mut self.board);
+        }
+    }
+
+    /// The JIT has one list of stops, for all hooks together.
+    fn set_hook_stops(&mut self) {
+        let mut stops = Vec::new();
+        if self.hd_recorder.is_some() {
+            stops.extend_from_slice(&hd_gfx::pc::ALL);
+        }
+        if self.voice_mod.is_some() {
+            stops.extend_from_slice(&voice_mod::pc::ALL);
+        }
+        if let Some(jit) = self.jit.as_mut() {
+            jit.set_extra_stops(&stops);
+        }
+    }
+
+    /// Show the next instruction to the hooks.
+    #[inline]
+    fn observe(&mut self) {
+        if let Some(voice_mod) = self.voice_mod.as_deref_mut() {
+            voice_mod.observe(&mut self.cpu, &mut self.board, self.steps, self.cycles);
+        }
+        self.observe_hd_gfx();
     }
 
     #[inline]
@@ -262,10 +312,8 @@ impl Machine {
     pub fn enable_jit(&mut self) -> Result<(), String> {
         let mut jit = Jit::new()?;
         jit.set_block_timing(self.block_timing);
-        if self.hd_recorder.is_some() {
-            jit.set_extra_stops(&hd_gfx::pc::ALL);
-        }
         self.jit = Some(Box::new(jit));
+        self.set_hook_stops();
         Ok(())
     }
 
@@ -388,6 +436,12 @@ impl Machine {
         m.board.card.clone_from(&self.board.card);
         m.board.ptea = self.board.ptea;
         m.board.soc.card_present = self.board.soc.card_present;
+        if self.voice_mod.is_some() {
+            // The copy gets the OS's own values back, and offsets of its own.
+            m.voice_mod.clone_from(&self.voice_mod);
+            m.settle_voice_mod();
+            m.voice_mod = Some(Box::default());
+        }
         Ok(m)
     }
 
@@ -528,7 +582,7 @@ impl Machine {
 
     pub fn step(&mut self) {
         self.enter();
-        self.observe_hd_gfx();
+        self.observe();
         self.step_inner();
         self.leave();
     }
@@ -588,7 +642,7 @@ impl Machine {
 
     /// [`Machine::step_recorded`] inside a run call.
     fn step_recorded_inner(&mut self, obs: &mut idle::Observation) {
-        self.observe_hd_gfx();
+        self.observe();
         self.sample();
         let from = self.cpu.pc;
         self.board.pc = from;
@@ -976,7 +1030,7 @@ impl Machine {
         if max_steps == 0 {
             return 0;
         }
-        self.observe_hd_gfx();
+        self.observe();
         if self.jit.is_none() {
             let before = self.steps;
             self.step_inner();

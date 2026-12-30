@@ -13,6 +13,7 @@ use anyhow::{Context, Result};
 use machine::Machine;
 use machine::dsp::{CPU_HZ, SAMPLE_RATE};
 
+use crate::patchbay::Patch;
 use crate::controllers::CONTROLLER_SETTLE_CYCLES;
 use crate::disk::DiskWorker;
 use crate::flow::{FlowRunner, Restored};
@@ -181,6 +182,8 @@ pub(crate) fn run(
         } else {
             prepare(&mut m, &config.options)?;
         }
+        // Before any code is compiled, because it is compiled around the stops that this needs.
+        let patch = Patch::take(&config.patchbay, &mut m, config.options.chunk_cycles);
         attach_code_cache(&mut m, config, &hash);
         let warm = crate::warm::warm_up(
             &mut m,
@@ -233,7 +236,7 @@ pub(crate) fn run(
             panel: inputs.panel,
             state: state_queue,
         };
-        play(&mut m, origin, config, shared, stop, queues, ring, &mut synth_sync, &mut card, &mut card_slot, &mut holds, learner, peek);
+        play(&mut m, origin, config, shared, stop, queues, ring, &mut synth_sync, &mut card, &mut card_slot, &mut holds, learner, peek, patch);
         // The card's last changes reach its file, and the file is released, before the engine ends.
         card_slot.shutdown(Some(&mut m));
         Ok(())
@@ -1123,6 +1126,7 @@ fn play(
     holds: &mut LoadHolds,
     mut learner: Option<Learner>,
     mut peek: Option<RestorePeek>,
+    mut patch: Option<Patch>,
 ) {
     let Queues { frames, in_frames, midi, panel, state } = queues;
     // Looks given up, whose threads are joined when the worker exits (see `settle_peek`).
@@ -1390,6 +1394,9 @@ fn play(
                 // moved past those cycles, since the host never hears them.
                 let start = m.cycles;
                 feed_ext_audio(m, in_frames, ext_keep);
+                if let Some(patch) = &mut patch {
+                    patch.rest(m);
+                }
                 run_chunk(m, start + opts.chunk_cycles, &mut pending, false);
                 m.board.dsp.clear_capture();
                 origin += m.cycles - start;
@@ -1425,6 +1432,10 @@ fn play(
             take_midi(midi, &mut pending, origin, card, shared);
             let end = m.cycles + opts.chunk_cycles;
             let busy = Instant::now();
+            if let Some(patch) = &mut patch {
+                let midi = pending.iter().take_while(|_| prerolled).map(|s| (s.cycle, s.msg.bytes));
+                patch.before(m, end, origin, midi);
+            }
             run_chunk(m, end, &mut pending, !prerolled);
             if !narrowed && prerolled && m.jit.as_ref().is_some_and(|jit| jit.pending_count() == 0) {
                 narrowed = true;
@@ -1454,7 +1465,11 @@ fn play(
             card.pump(m, shared);
             let mut produced = 0u64;
             for [l, r] in m.board.dsp.drain_capture() {
-                if frames.push([to_f32(l), to_f32(r)]).is_ok() {
+                let frame = [to_f32(l), to_f32(r)];
+                if let Some(patch) = &mut patch {
+                    patch.play(frame);
+                }
+                if frames.push(frame).is_ok() {
                     produced += 1;
                 } else {
                     Shared::add(&shared.dropped_frames, 1);
@@ -2806,7 +2821,7 @@ fn to_f32(word: i32) -> f32 {
 }
 
 #[allow(clippy::cast_possible_truncation, reason = "clamped to [-1.0, 1.0] before scaling to 32-bit signed")]
-fn from_f32(sample: f32) -> i32 {
+pub(crate) fn from_f32(sample: f32) -> i32 {
     (sample.clamp(-1.0, 1.0) * 2_147_483_520.0) as i32
 }
 

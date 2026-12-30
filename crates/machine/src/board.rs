@@ -1098,6 +1098,25 @@ impl Board {
         self.xt_ram_index(addr).map(|i| ram_read(&self.xt_ram, i, size))
     }
 
+    /// Set a word of data in RAM from outside the CPU, at a physical address. Nothing happens outside RAM.
+    /// Not for code: the JIT is not told.
+    pub(crate) fn poke(&mut self, addr: u32, value: u32) {
+        self.poke_sized(addr, 4, value);
+    }
+
+    /// [`Board::poke`] for 16 bits.
+    pub(crate) fn poke_half(&mut self, addr: u32, value: u16) {
+        self.poke_sized(addr, 2, u32::from(value));
+    }
+
+    fn poke_sized(&mut self, addr: u32, size: u8, value: u32) {
+        if let Some(i) = Self::sdram_index(addr) {
+            ram_write(&mut self.sdram, i, size, value);
+        } else if let Some(i) = self.xt_ram_index(addr) {
+            ram_write(&mut self.xt_ram, i, size, value);
+        }
+    }
+
     /// Borrow a contiguous slice of `len` bytes from physical RAM starting at `addr`, or `None`
     /// if the range does not lie entirely inside one RAM bank.
     #[inline]
