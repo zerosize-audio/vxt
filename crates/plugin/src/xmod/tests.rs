@@ -184,9 +184,10 @@ fn conforms_on_the_real_os() {
 /// What conformance says about the names, without the OS.
 #[test]
 fn every_parameter_is_a_port_and_no_id_changes() {
-    assert_eq!(id_list::<Patched>().trim(), include_str!("ids.txt").trim(), "projects store the ids");
     let ids = id_list::<Patched>();
     let ids: Vec<&str> = ids.lines().collect();
+    // By line: Git on Windows may check the file out with other line ends.
+    assert_eq!(ids, include_str!("ids.txt").lines().collect::<Vec<_>>(), "projects store the ids");
     for id in ports::inventory() {
         assert!(ids.contains(&id.as_str()), "{id} is no port");
     }
