@@ -1457,7 +1457,7 @@ fn adc_section(ui: &mut egui::Ui, state: &mut State) {
 fn start_choose_package(state: &mut State) {
     open_dialog(&state.pending_pick, || {
         Box::pin(
-            rfd::AsyncFileDialog::new()
+            zerosize_dialog::AsyncFileDialog::new()
                 .set_title("Choose your V-Synth XT OS package")
                 .add_filter("V-Synth OS package (ZIP)", &["zip"])
                 .pick_file(),

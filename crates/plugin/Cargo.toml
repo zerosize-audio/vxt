@@ -41,6 +41,8 @@ nih_plug_egui = { git = "https://github.com/robbert-vdh/nih-plug", rev = "de4210
 # The Zerosize Audio UI kit: every control the editors draw. Pinned to a commit of its main.
 zerosize-ui = { git = "https://github.com/zerosize-audio/ui", rev = "c996312e777ed5dc7e2ca0263ea841b3bcb38e4a" }
 rfd = "0.15"
+# rfd's file dialogs, without the ways they can take the host down on macOS.
+zerosize-dialog = { git = "https://github.com/zerosize-audio/ui", rev = "30f02211a15aecdfe0c393cf6c44730598fdbfe5" }
 rubato = "5.1"
 audioadapter-buffers = "5.2"
 # The version epaint already uses; rasterises the chassis labels (src/skin/chassis.rs).
