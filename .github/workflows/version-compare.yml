@@ -1,0 +1,122 @@
+name: version-compare
+
+# Compares this branch with a released version on Windows and Intel Macs: the same sound and machine
+# state on every patch, and the time taken. Both versions are built and run on the same runner.
+# The OS package is downloaded from Roland at run time and checked by SHA-256; it and the boot snapshot
+# built from it stay on the runner and are never cached or uploaded. Only hashes and times are printed.
+on:
+  workflow_dispatch:
+  push:
+    branches: [version-compare]
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  BASE_REF: 07bff4da25a2d29eb8f5a9bb9e9e9d6826187e99 # 0.3.1
+  OS_URL: https://static.roland.com/assets/media/zip/VSYNTHXTv202.zip
+  OS_SHA256: e994487fb12c5f96bce1eede9a545c9ff1702727d7eb70c0db94aa845baba32c
+
+jobs:
+  tests:
+    name: Tests (${{ matrix.os }}, ${{ matrix.package }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-15-intel]
+        package: [esp-native, sh4-jit]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo test --release -p ${{ matrix.package }}
+
+  compare:
+    name: ${{ matrix.what }} (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-15-intel]
+        what: [sound 0, sound 256, speed]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: new
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.BASE_REF }}
+          path: base
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Download the V-Synth XT OS package
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/os" "$RUNNER_TEMP/cache"
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/os/VSYNTHXTv202.zip" "$OS_URL"
+          if command -v sha256sum > /dev/null; then
+            sum=$(sha256sum < "$RUNNER_TEMP/os/VSYNTHXTv202.zip" | cut -d' ' -f1)
+          else
+            sum=$(shasum -a 256 < "$RUNNER_TEMP/os/VSYNTHXTv202.zip" | cut -d' ' -f1)
+          fi
+          [ "$sum" = "$OS_SHA256" ] || { echo "SHA-256 mismatch: $sum"; exit 1; }
+
+      - name: Build both versions
+        run: |
+          set -euo pipefail
+          cp new/crates/engine/examples/version_bench.rs base/crates/engine/examples/
+          for v in base new; do
+            (cd $v && cargo build --release -p vxt-engine --example version_bench)
+            (cd $v/crates/plugin && cargo build --release --features profiling --example cpu_soak)
+          done
+
+      - name: Boot once
+        # The released version boots the OS and writes the snapshot that both versions start from.
+        run: GITHUB_STEP_SUMMARY= base/crates/plugin/target/release/examples/cpu_soak "$RUNNER_TEMP/os/VSYNTHXTv202.zip" "$RUNNER_TEMP/cache" 1 > /dev/null
+
+      - name: One cache for each version
+        run: for v in base new; do cp -R "$RUNNER_TEMP/cache" "$RUNNER_TEMP/cache-$v"; done
+
+      - name: Sound and state on every patch
+        if: startsWith(matrix.what, 'sound')
+        run: |
+          set -euo pipefail
+          what="${{ matrix.what }}"; from=${what#sound }
+          pids=()
+          for v in base new; do
+            for part in 0 128; do
+              $v/target/release/examples/version_bench "$RUNNER_TEMP/os/VSYNTHXTv202.zip" "$RUNNER_TEMP/cache-$v" hash $((from + part)) 128 > "$v-$part.txt" &
+              pids+=($!)
+            done
+          done
+          for p in "${pids[@]}"; do wait "$p"; done
+          cat base-0.txt base-128.txt > base.txt; cat new-0.txt new-128.txt > new.txt
+          total=$(wc -l < base.txt); different=$(diff base.txt new.txt | grep -c '^>' || true)
+          echo "patches $from..$((from + 255)): $total visits, $different different, $(awk '$5 + 0 == 1' new.txt | wc -l) with sound" | tee -a "$GITHUB_STEP_SUMMARY"
+          [ "$total" -eq 512 ] && [ "$(wc -l < new.txt)" -eq 512 ] && [ "$different" -eq 0 ]
+
+      - name: Speed, both versions in turn
+        if: matrix.what == 'speed'
+        run: |
+          set -euo pipefail
+          case "$RUNNER_OS" in
+            Windows) echo "cpu: $(powershell -NoProfile -Command '(Get-CimInstance Win32_Processor).Name')" ;;
+            macOS) echo "cpu: $(sysctl -n machdep.cpu.brand_string), $(sysctl -n hw.ncpu) cores" ;;
+          esac
+          run() {
+            for mode in change steady; do
+              "$1/target/release/examples/version_bench" "$RUNNER_TEMP/os/VSYNTHXTv202.zip" "$RUNNER_TEMP/cache-$1" $mode | sed "s/^/[$1 $2] /"
+            done
+          }
+          soak() {
+            echo "[$1 $2] soak"
+            GITHUB_STEP_SUMMARY= "$1/crates/plugin/target/release/examples/cpu_soak" "$RUNNER_TEMP/os/VSYNTHXTv202.zip" "$RUNNER_TEMP/cache-$1" 20 20
+          }
+          run base 1; run new 1; run new 2; run base 2; run base 3; run new 3; run new 4; run base 4
+          soak base 1; soak new 1; soak new 2; soak base 2
