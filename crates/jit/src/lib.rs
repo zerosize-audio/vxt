@@ -373,6 +373,8 @@ pub struct Jit {
     /// Loop heads observed changing state repeatedly (active compute loops), suppressed from
     /// `loop_stops` so native loops run uninterrupted without exiting to the dispatcher.
     suppressed_stops: std::collections::HashSet<u32>,
+    /// The loop heads behind the bits of `base_stops`, by bit (PCs can share one).
+    stop_heads: HashMap<usize, Vec<u32>>,
     /// Loop heads proven idle at least once; always kept in `stops` while `loop_stops` is on.
     proven_idle_stops: std::collections::HashSet<u32>,
     /// Fixed host hook PCs that always break blocks/regions and return to the host dispatcher.
@@ -520,6 +522,7 @@ impl Jit {
             base_stops: vec![0; runtime::STOP_BYTES].into_boxed_slice(),
             loop_stops: false,
             suppressed_stops: std::collections::HashSet::new(),
+            stop_heads: HashMap::new(),
             proven_idle_stops: std::collections::HashSet::new(),
             extra_stops: Vec::new(),
             temp_stops: [None, None],
@@ -638,7 +641,35 @@ impl Jit {
             return;
         }
         if self.suppressed_stops.insert(pc) {
-            self.rebuild_stops();
+            self.drop_head(pc);
+        }
+    }
+
+    /// Take the loop head `pc` out of the stops, and arm the links its bit held back, without looking
+    /// at the other blocks. The bit stays while another head, a proven idle head or a fixed stop uses it.
+    fn drop_head(&mut self, pc: u32) {
+        let bit = stop_bit(pc);
+        if let Some(heads) = self.stop_heads.get_mut(&bit) {
+            heads.retain(|&h| h != pc);
+            if !heads.is_empty() {
+                return;
+            }
+            self.stop_heads.remove(&bit);
+        }
+        let used = |&p: &u32| stop_bit(p) == bit;
+        if self.proven_idle_stops.iter().any(used) || self.extra_stops.iter().any(used) {
+            return;
+        }
+        let mask = !(1 << (bit & 7));
+        self.base_stops[bit >> 3] &= mask;
+        if self.temp_stops.iter().flatten().any(used) {
+            return;
+        }
+        self.stops[bit >> 3] &= mask;
+        for slot in 0..DIRECT_SLOTS {
+            if stop_bit(self.links[slot].pc) == bit {
+                self.arm(slot);
+            }
         }
     }
 
@@ -661,11 +692,13 @@ impl Jit {
 
     fn rebuild_stops(&mut self) {
         self.base_stops.fill(0);
+        self.stop_heads.clear();
         if self.loop_stops {
             for entry in self.entries.iter().flatten() {
                 for pc in codegen::loop_heads(&entry.steps) {
                     if !self.suppressed_stops.contains(&pc) {
                         set_stop(&mut self.base_stops, pc);
+                        add_head(&mut self.stop_heads, pc);
                     }
                 }
             }
@@ -1407,6 +1440,7 @@ impl Jit {
             for pc in codegen::loop_heads(&steps) {
                 if !self.suppressed_stops.contains(&pc) {
                     set_stop(&mut self.base_stops, pc);
+                    add_head(&mut self.stop_heads, pc);
                     self.stop_at(pc);
                 }
             }
@@ -1775,6 +1809,19 @@ impl Drop for Jit {
 /// Front-cache slot for a block key.
 fn direct_slot(pc: u32, key: Key) -> usize {
     ((pc >> 1) ^ (pc >> 13) ^ u32::from(key.0)) as usize & (DIRECT_SLOTS - 1)
+}
+
+/// The bit of `pc` in the stop bitmap.
+fn stop_bit(pc: u32) -> usize {
+    (pc >> 1) as usize & (runtime::STOP_BITS - 1)
+}
+
+/// Note that the loop head `pc` uses its stop bit.
+fn add_head(heads: &mut HashMap<usize, Vec<u32>>, pc: u32) {
+    let at = heads.entry(stop_bit(pc)).or_default();
+    if !at.contains(&pc) {
+        at.push(pc);
+    }
 }
 
 /// Byte offset of `pc` in the stop bitmap.

@@ -5,6 +5,7 @@
 
 #include "esp_runtime.h"
 
+#include <vector>
 #include <bitset>
 #include <functional>
 
@@ -36,7 +37,23 @@ namespace esp
 		const RuntimeT& runtime() const { return *m_rt; }
 		// Bumped by every host write that changes what a native kernel bakes in:
 		// program structure or the ERAM command schedule. Coefficients are live data.
-		uint64_t structureGeneration() const { return m_structureGeneration; }
+		uint64_t structureGeneration() const
+		{
+			if (m_scheduleDirty) const_cast<Base*>(this)->settleSchedule();
+			return m_structureGeneration;
+		}
+		// The words' structure and the ERAM schedule: all a kernel bakes in besides the configuration.
+		void structureContent(std::vector<uint32_t>& out)
+		{
+			(void)structureGeneration();
+			if (!m_scheduleHashValid) cacheScheduleHash();
+			out.resize(2 * PRAM_WORDS + 2);
+			for (unsigned c = 0; c < 2; ++c)
+				for (unsigned i = 0; i < PRAM_WORDS; ++i)
+					out[c * PRAM_WORDS + i] = structureOf(words[c][i]) | (c == 1 && i < PRAM_SIZE ? words[c][i] & 0x0c000000u : 0u);
+			out[2 * PRAM_WORDS] = uint32_t(m_scheduleHash);
+			out[2 * PRAM_WORDS + 1] = uint32_t(m_scheduleHash >> 32);
+		}
 
 		// Entry contract for a native frame (the dispatcher also checks the ERAM state).
 		// Bring both cores' accumulator delay lines to head 0 (an exact re-layout, see
@@ -158,14 +175,16 @@ namespace esp
 				// The low mode bits change with almost every coefficient transaction;
 				// only the command spacing affects the ERAM schedule.
 				if (!m_scheduleHashValid || m_scheduleSpacing != m_rt->eram.commandSpacing())
+				{
+					if (m_scheduleDirty) { m_scheduleDirty = false; ++m_structureGeneration; }
 					cacheScheduleHash();
+				}
 				return;
 			}
 			if (address >= 0x2000) return;
 			staging[address & 3] = value;
 			if ((address & 3) != 3) return;
 			commitHostWord(address);
-			flushSchedule();
 		}
 
 		uint8_t hostRead(uint32_t address) const { return uint8_t(readHostReg() >> ((address & 3) * 8)); }
@@ -191,9 +210,8 @@ namespace esp
 			const uint32_t shift = (byteAddress & 3) * 8;
 			const uint32_t word = wordAt(index);
 			setWord(index, (word & ~(0xffu << shift)) | (uint32_t(value) << shift));
-			flushSchedule();
 		}
-		void writePMem32(uint16_t wordIndex, uint32_t value) { setWord(wordIndex, value); flushSchedule(); }
+		void writePMem32(uint16_t wordIndex, uint32_t value) { setWord(wordIndex, value); }
 		uint8_t readPRAM(size_t byteOffset) const { return uint8_t(wordAt(unsigned(byteOffset >> 2)) >> ((byteOffset & 3) * 8)); }
 		int32_t hostTail(unsigned core) const { return hostTailAddress[core & 1]; }
 		// Live data for compiled engines: the coefficient and shift of every word (LiveTables)
@@ -380,7 +398,8 @@ namespace esp
 			}
 		}
 
-		void flushSchedule()
+		// The schedule is settled when it is next asked for, not at every word of an upload.
+		void settleSchedule()
 		{
 			if (!m_scheduleDirty) return;
 			m_scheduleDirty = false;
