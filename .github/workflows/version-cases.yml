@@ -1,0 +1,99 @@
+name: version-cases
+
+# Wider comparison of this branch with a released version on every platform: effect types with random
+# parameters, live edits, quick patch changes, the V-Cards, sounds saved by one version and continued by
+# the other, and memory over a long session. Sound and machine state must be the same in every case.
+# The OS package is downloaded from Roland at run time and checked by SHA-256; it, the boot snapshots and
+# the saved states stay on the runner and are never cached or uploaded. Only counts are printed.
+on:
+  workflow_dispatch:
+  push:
+    branches: [version-cases]
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  BASE_REF: 07bff4da25a2d29eb8f5a9bb9e9e9d6826187e99 # 0.3.1
+  OS_URL: https://static.roland.com/assets/media/zip/VSYNTHXTv202.zip
+  OS_SHA256: e994487fb12c5f96bce1eede9a545c9ff1702727d7eb70c0db94aa845baba32c
+
+jobs:
+  cases:
+    name: ${{ matrix.set }} (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-15-intel, ubuntu-22.04, macos-latest]
+        set: [effects, changes]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: new
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.BASE_REF }}
+          path: base
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Download the V-Synth XT OS package
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/os" "$RUNNER_TEMP/cache"
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/os/VSYNTHXTv202.zip" "$OS_URL"
+          if command -v sha256sum > /dev/null; then
+            sum=$(sha256sum < "$RUNNER_TEMP/os/VSYNTHXTv202.zip" | cut -d' ' -f1)
+          else
+            sum=$(shasum -a 256 < "$RUNNER_TEMP/os/VSYNTHXTv202.zip" | cut -d' ' -f1)
+          fi
+          [ "$sum" = "$OS_SHA256" ] || { echo "SHA-256 mismatch: $sum"; exit 1; }
+
+      - name: Build both versions
+        run: |
+          set -euo pipefail
+          cp new/crates/engine/examples/version_cases.rs base/crates/engine/examples/
+          for v in base new; do (cd $v && cargo build --release -p vxt-engine --example version_cases); done
+
+      - name: Boot
+        run: |
+          set -euo pipefail
+          for card in vsynth ${{ matrix.set == 'changes' && 'vc1 vc2' || '' }}; do
+            base/target/release/examples/version_cases "$RUNNER_TEMP/os/VSYNTHXTv202.zip" "$RUNNER_TEMP/cache" boot $card
+          done
+
+      - name: Cases
+        env:
+          SET: ${{ matrix.set }}
+        run: bash new/.github/version-cases.sh
+
+  tests:
+    name: All tests (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-15-intel, ubuntu-22.04, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - name: Linux packages
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libasound2-dev libgl-dev libjack-dev \
+            libx11-xcb-dev libxcb1-dev libxcb-dri2-0-dev libxcb-icccm4-dev libxcursor-dev \
+            libxkbcommon-dev libxcb-shape0-dev libxcb-xfixes0-dev libwayland-dev
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Every crate
+        run: cargo test --release --workspace --no-fail-fast
+      - name: Plugin
+        if: always()
+        working-directory: crates/plugin
+        run: cargo test --lib --no-fail-fast
