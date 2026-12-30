@@ -375,6 +375,10 @@ pub struct Jit {
     suppressed_stops: std::collections::HashSet<u32>,
     /// The loop heads behind the bits of `base_stops`, by bit (PCs can share one).
     stop_heads: HashMap<usize, Vec<u32>>,
+    /// How many times each loop head is in the compiled blocks.
+    head_uses: HashMap<u32, u32>,
+    /// Loop heads whose last block went. They stay stops until the next suppression.
+    gone_heads: Vec<u32>,
     /// Loop heads proven idle at least once; always kept in `stops` while `loop_stops` is on.
     proven_idle_stops: std::collections::HashSet<u32>,
     /// Fixed host hook PCs that always break blocks/regions and return to the host dispatcher.
@@ -523,6 +527,8 @@ impl Jit {
             loop_stops: false,
             suppressed_stops: std::collections::HashSet::new(),
             stop_heads: HashMap::new(),
+            head_uses: HashMap::new(),
+            gone_heads: Vec::new(),
             proven_idle_stops: std::collections::HashSet::new(),
             extra_stops: Vec::new(),
             temp_stops: [None, None],
@@ -641,36 +647,48 @@ impl Jit {
             return;
         }
         if self.suppressed_stops.insert(pc) {
-            self.drop_head(pc);
+            self.drop_heads(pc);
         }
     }
 
-    /// Take the loop head `pc` out of the stops, and arm the links its bit held back, without looking
-    /// at the other blocks. The bit stays while another head, a proven idle head or a fixed stop uses it.
-    fn drop_head(&mut self, pc: u32) {
+    /// Take the loop head `pc` and the heads of blocks that are gone out of the stops without looking at
+    /// the other blocks. The stops and the jump table are then those of a rebuild: links can share a jump
+    /// slot, so all of them are armed again.
+    fn drop_heads(&mut self, pc: u32) {
+        let mut gone = std::mem::take(&mut self.gone_heads);
+        gone.retain(|h| !self.head_uses.contains_key(h));
+        gone.push(pc);
+        for head in gone {
+            self.drop_head(head);
+        }
+        self.jumps.fill(runtime::NO_JUMP);
+        for slot in 0..DIRECT_SLOTS {
+            self.arm(slot);
+        }
+    }
+
+    /// Take the loop head `pc` out of the stops. Its bit stays while another head, a proven idle head
+    /// or a fixed stop uses it. Returns whether the runs may now pass the bit.
+    fn drop_head(&mut self, pc: u32) -> bool {
         let bit = stop_bit(pc);
         if let Some(heads) = self.stop_heads.get_mut(&bit) {
             heads.retain(|&h| h != pc);
             if !heads.is_empty() {
-                return;
+                return false;
             }
             self.stop_heads.remove(&bit);
         }
         let used = |&p: &u32| stop_bit(p) == bit;
         if self.proven_idle_stops.iter().any(used) || self.extra_stops.iter().any(used) {
-            return;
+            return false;
         }
         let mask = !(1 << (bit & 7));
         self.base_stops[bit >> 3] &= mask;
         if self.temp_stops.iter().flatten().any(used) {
-            return;
+            return false;
         }
         self.stops[bit >> 3] &= mask;
-        for slot in 0..DIRECT_SLOTS {
-            if stop_bit(self.links[slot].pc) == bit {
-                self.arm(slot);
-            }
-        }
+        true
     }
 
     /// Mark `pc` as a proven idle loop head so it always stays in `stops` while `loop_stops` is on.
@@ -693,6 +711,7 @@ impl Jit {
     fn rebuild_stops(&mut self) {
         self.base_stops.fill(0);
         self.stop_heads.clear();
+        self.gone_heads.clear();
         if self.loop_stops {
             for entry in self.entries.iter().flatten() {
                 for pc in codegen::loop_heads(&entry.steps) {
@@ -1436,6 +1455,9 @@ impl Jit {
         for st in steps.iter().skip(1) {
             *self.interior.entry(st.pc).or_default() += 1;
         }
+        for pc in codegen::loop_heads(&steps) {
+            *self.head_uses.entry(pc).or_default() += 1;
+        }
         if self.loop_stops {
             for pc in codegen::loop_heads(&steps) {
                 if !self.suppressed_stops.contains(&pc) {
@@ -1560,6 +1582,17 @@ impl Jit {
                 }
             }
         }
+        for pc in codegen::loop_heads(&entry.steps) {
+            if let Some(n) = self.head_uses.get_mut(&pc) {
+                *n -= 1;
+                if *n == 0 {
+                    self.head_uses.remove(&pc);
+                    if self.loop_stops {
+                        self.gone_heads.push(pc);
+                    }
+                }
+            }
+        }
         for alias_id in entry.aliases {
             if let Some(alias) = self.entries[alias_id as usize].take() {
                 let akey = (alias.pc, alias.key);
@@ -1623,6 +1656,10 @@ impl Jit {
 
     /// Drop every block, region and request (the code stays in its module until a flush).
     fn clear(&mut self) {
+        let heads = self.head_uses.drain().map(|(pc, _)| pc);
+        if self.loop_stops {
+            self.gone_heads.extend(heads);
+        }
         self.entries.clear();
         self.free.clear();
         self.index.clear();

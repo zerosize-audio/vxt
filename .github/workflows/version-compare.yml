@@ -1,14 +1,13 @@
 name: version-compare
 
-# Compares this branch with a released version on every platform (Windows and Intel Macs ran on the
-# commit before; this one runs Linux and Apple silicon): the same sound and machine
-# state on every patch, and the time taken. Both versions are built and run on the same runner.
+# Compares this branch with a released version on every platform: the same sound and machine state on
+# every patch, and the time taken (twice, on two runners). Both versions are built and run on the same runner.
 # The OS package is downloaded from Roland at run time and checked by SHA-256; it and the boot snapshot
 # built from it stay on the runner and are never cached or uploaded. Only hashes and times are printed.
 on:
   workflow_dispatch:
   push:
-    branches: [version-compare]
+    branches: [version-cases]
 
 permissions:
   contents: read
@@ -23,27 +22,13 @@ env:
   OS_SHA256: e994487fb12c5f96bce1eede9a545c9ff1702727d7eb70c0db94aa845baba32c
 
 jobs:
-  tests:
-    name: Tests (${{ matrix.os }}, ${{ matrix.package }})
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-22.04, macos-latest]
-        package: [esp-native, sh4-jit]
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 60
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - run: cargo test --release -p ${{ matrix.package }}
-
   compare:
     name: ${{ matrix.what }} (${{ matrix.os }})
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-22.04, macos-latest]
-        what: [sound 0, sound 256, speed]
+        os: [windows-latest, macos-15-intel, ubuntu-22.04, macos-latest]
+        what: [sound 0, sound 256, speed, speed again]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 120
     steps:
@@ -112,7 +97,7 @@ jobs:
           [ "$total" -eq 512 ] && [ "$(wc -l < new.txt)" -eq 512 ] && [ "$different" -eq 0 ]
 
       - name: Speed, both versions in turn
-        if: matrix.what == 'speed'
+        if: startsWith(matrix.what, 'speed')
         run: |
           set -euo pipefail
           case "$RUNNER_OS" in
