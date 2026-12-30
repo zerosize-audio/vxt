@@ -16,8 +16,9 @@ pub use machine::voice_mod::{Fast, Voice};
 
 /// What connects the synth to others. It is called on the worker, so it must not wait.
 pub trait Patchbay: Send {
-    /// Takes the block that comes next: `heard` is what the synth plays, `offsets` starts empty.
-    fn exchange(&mut self, heard: &Heard, offsets: &mut Offsets);
+    /// Takes the block that comes next: `heard` is what the synth plays, `offsets` starts empty. `heard` can be taken
+    /// away for the time of the call, as [`std::mem::swap`] does.
+    fn exchange(&mut self, heard: &mut Heard, offsets: &mut Offsets);
 }
 
 /// What the synth plays.
@@ -71,6 +72,12 @@ impl Lane {
     }
 }
 
+impl Default for Offsets {
+    fn default() -> Self {
+        Self::new(0)
+    }
+}
+
 impl Offsets {
     fn new(frames: usize) -> Self {
         let lane = Lane { on: false, values: Vec::with_capacity(frames) };
@@ -83,7 +90,8 @@ impl Offsets {
         }
     }
 
-    fn clear(&mut self, frames: usize) {
+    /// Starts a block of `frames` frames with nothing routed.
+    pub fn clear(&mut self, frames: usize) {
         self.frames = frames;
         for lane in self.fast.iter_mut().chain([&mut self.ext_in]) {
             lane.on = false;
@@ -109,17 +117,27 @@ impl Offsets {
             *sum = Some(sum.unwrap_or(0.0) + offset);
         }
     }
+
+    /// The sum of what was given to [`Offsets::matrix`], if anything was.
+    #[must_use]
+    pub fn matrix_offset(&self, menu: usize) -> Option<f32> {
+        self.matrix.get(menu).copied().flatten()
+    }
 }
 
 /// Where the plugin leaves its [`Patchbay`] for the engine. It outlives an engine that is started again.
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct PatchSlot(Arc<Mutex<Option<Box<dyn Patchbay>>>>);
 
 impl PatchSlot {
-    /// Without a patchbay the engine does not look at the voices at all.
     #[must_use]
     pub fn new(bay: impl Patchbay + 'static) -> Self {
         Self(Arc::new(Mutex::new(Some(Box::new(bay)))))
+    }
+
+    /// The patchbay, unless an engine still has it.
+    fn take(&self) -> Option<Box<dyn Patchbay>> {
+        self.lock().take()
     }
 
     fn lock(&self) -> MutexGuard<'_, Option<Box<dyn Patchbay>>> {
@@ -155,8 +173,15 @@ const MATRIX_EVERY: u64 = CPU_HZ / 90;
 const NUDGE: [u8; 2] = [0xA0, 0];
 
 /// The worker's side: gives the patchbay its blocks and the machine its offsets.
-pub(crate) struct Patch {
-    bay: Box<dyn Patchbay>,
+///
+/// ```text
+/// before(m, end, ..)   the patchbay gets a block, the machine its offsets
+/// m.run_cycles(end)
+/// play(..)             for each frame that the machine made
+/// ```
+pub struct Patch {
+    /// `None` while the engine before this one, which stops on another thread, still has it.
+    bay: Option<Box<dyn Patchbay>>,
     slot: PatchSlot,
     heard: Heard,
     offsets: Offsets,
@@ -171,14 +196,14 @@ pub(crate) struct Patch {
 }
 
 impl Patch {
-    /// Takes the patchbay from its slot, if there is one, and lets the machine's voices be modulated.
-    pub(crate) fn take(slot: &PatchSlot, m: &mut Machine, chunk_cycles: u64) -> Option<Self> {
-        let bay = slot.lock().take()?;
+    /// Connects the machine with the patchbay in `slot`, and lets its voices be modulated.
+    #[must_use]
+    pub fn new(slot: &PatchSlot, m: &mut Machine, chunk_cycles: u64) -> Self {
         m.set_voice_mod(true);
         let frames = max_frames(chunk_cycles);
         let buffer = || Vec::with_capacity(frames);
-        Some(Self {
-            bay,
+        Self {
+            bay: slot.take(),
             slot: slot.clone(),
             heard: Heard {
                 frame: 0,
@@ -195,12 +220,12 @@ impl Patch {
             nudge_at: 0,
             matrix: false,
             count: 0,
-        })
+        }
     }
 
     /// Before the machine runs from its present cycle to `end`. `origin` is the cycle of the timeline's frame
     /// 0, and `midi` what the machine will get, by cycle.
-    pub(crate) fn before(&mut self, m: &mut Machine, end: u64, origin: u64, midi: impl Iterator<Item = (u64, [u8; 3])>) {
+    pub fn before(&mut self, m: &mut Machine, end: u64, origin: u64, midi: impl Iterator<Item = (u64, [u8; 3])>) {
         let now = frame_at(m.cycles);
         if now.abs_diff(self.until) > SLACK {
             // The first block, or the first after a rest.
@@ -219,19 +244,22 @@ impl Patch {
             (frame_at(cycle).saturating_sub(from).min(frames as u64 - 1) as usize, bytes)
         }));
         self.offsets.clear(frames);
-        self.bay.exchange(&self.heard, &mut self.offsets);
+        self.bay = self.bay.take().or_else(|| self.slot.take());
+        if let Some(bay) = &mut self.bay {
+            bay.exchange(&mut self.heard, &mut self.offsets);
+        }
         self.offset(m, from, frames);
     }
 
     /// The machine's output of the chunk.
-    pub(crate) fn play(&mut self, frame: [f32; 2]) {
+    pub fn play(&mut self, frame: [f32; 2]) {
         if self.out.len() < self.out.capacity() {
             self.out.push_back(frame);
         }
     }
 
     /// The machine runs for something else than audio: nothing of others reaches it.
-    pub(crate) fn rest(&mut self, m: &mut Machine) {
+    pub fn rest(&mut self, m: &mut Machine) {
         if let Some(v) = m.voice_mod_mut() {
             v.begin(0, 0);
         }
@@ -295,13 +323,8 @@ impl Patch {
 /// The next engine finds it where this one did.
 impl Drop for Patch {
     fn drop(&mut self) {
-        let bay = std::mem::replace(&mut self.bay, Box::new(Nothing));
-        *self.slot.lock() = Some(bay);
+        if let Some(bay) = self.bay.take() {
+            *self.slot.lock() = Some(bay);
+        }
     }
-}
-
-struct Nothing;
-
-impl Patchbay for Nothing {
-    fn exchange(&mut self, _: &Heard, _: &mut Offsets) {}
 }

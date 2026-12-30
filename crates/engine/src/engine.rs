@@ -186,8 +186,8 @@ pub struct Config {
     /// The output mute the engine holds while it starts and while a load runs (see
     /// [`crate::load_mute`]). The plugin passes its own, so the mute outlives an engine restart.
     pub load_mute: LoadMute,
-    /// What connects the synth to others (see [`crate::patchbay`]), if anything does.
-    pub patchbay: PatchSlot,
+    /// What connects the synth to others (see [`crate::patchbay`]). Without it the engine does not look at the voices.
+    pub patchbay: Option<PatchSlot>,
 }
 
 impl Config {
@@ -202,7 +202,7 @@ impl Config {
             restore: None,
             pc_card: None,
             load_mute: LoadMute::new(),
-            patchbay: PatchSlot::default(),
+            patchbay: None,
         }
     }
 }

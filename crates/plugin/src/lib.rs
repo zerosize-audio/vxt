@@ -38,6 +38,7 @@ mod state;
 #[cfg(feature = "profiling")]
 pub mod threads;
 mod work_copy;
+pub mod xmod;
 mod card_work;
 #[cfg(test)]
 mod clap_bus_tests;
@@ -228,6 +229,9 @@ pub struct VxtParams {
     /// One saved record per V-Card (VC-1, VC-2), as `name=base64` lines. See `card_work`.
     #[persist = "card-work"]
     pub card_work: card_work::CardWorkField,
+    /// The synth's id, name and routes in XMOD.
+    #[persist = "xmod"]
+    pub xmod: xmod::Seat,
     /// The global settings this instance started from, and where the user's changes to them go.
     /// Not part of the plugin state.
     pub settings: settings::Global,
@@ -292,6 +296,7 @@ impl<K: Kind> Vxt<K> {
                 preset: preset::PresetField::new(Arc::clone(&hub)),
                 work_copy: work_copy::WorkCopyField::new(Arc::clone(&hub)),
                 card_work: card_work::CardWorkField::new(Arc::clone(&hub)),
+                xmod: hub.xmod.clone(),
                 settings: global,
             }),
             kind: PhantomData,
@@ -538,6 +543,7 @@ impl<K: Kind> Plugin for Vxt<K> {
         {
             port.set_host_pull(pull);
         }
+        self.params.xmod.prepare(zerosize_xmod_link::studio, xmod::Seat::format(self.sample_rate, max_block));
         self.start_engine();
         self.hub.start_refresher();
         #[cfg(feature = "profiling")]
@@ -633,6 +639,11 @@ impl<K: Kind> Plugin for Vxt<K> {
             // left out: passing `consumed()` would add each skip to the lead for good.
             let lead = self.resampler.as_mut().map_or(0, |r| r.stamp_lead(a.consumed() - a.skipped()));
             self.relay.flush(a, lead);
+            // XMOD lines the synths up by the song: this block's position belongs to the frame of its first event.
+            let frame = a.consumed() + a.target_fill() as u64 + lead;
+            let macros = [Controller::C1, Controller::C2, Controller::PadX, Controller::PadY];
+            let macros = macros.map(|c| controller::param(&self.params, c).modulated_normalized_value());
+            self.params.xmod.send(xmod::Moment::new(frame, context.transport(), macros));
         }
 
         #[cfg(feature = "profiling")]

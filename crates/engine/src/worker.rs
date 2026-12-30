@@ -183,7 +183,7 @@ pub(crate) fn run(
             prepare(&mut m, &config.options)?;
         }
         // Before any code is compiled, because it is compiled around the stops that this needs.
-        let patch = Patch::take(&config.patchbay, &mut m, config.options.chunk_cycles);
+        let patch = config.patchbay.as_ref().map(|slot| Patch::new(slot, &mut m, config.options.chunk_cycles));
         attach_code_cache(&mut m, config, &hash);
         let warm = crate::warm::warm_up(
             &mut m,

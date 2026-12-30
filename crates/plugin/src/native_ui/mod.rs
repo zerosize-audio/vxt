@@ -1,5 +1,5 @@
 //! Native HD synth editor rendered with `egui` vector primitives: a 60 px status line, the pages
-//! (HOME, PATCHES, OSC, FILTER, AMP, FX, MATRIX, ANALYZER) in a 1200 × 780 body, and an 80 px
+//! (HOME, PATCHES, OSC, FILTER, AMP, FX, MATRIX, XMOD, ARP, ANALYZER) in a 1200 × 780 body, and an 80 px
 //! navigation line, all on the UI kit's 1280 × 960 canvas.
 //!
 //! Draws directly inside the `640×480` screen well, reading live patch state from
@@ -17,7 +17,7 @@ pub mod theme;
 pub mod bg3d;
 pub mod card;
 pub mod kit;
-mod matrix_labels;
+pub(crate) mod matrix_labels;
 mod page_amp;
 pub(crate) mod page_analyzer;
 mod arp_record;
@@ -60,12 +60,14 @@ pub enum Page {
     Amp,
     Fx,
     Matrix,
+    /// Modulation between all synths. The editor draws it, because the synth's place in the studio is not part of the patch.
+    Xmod,
     Arp,
     Analyzer,
 }
 
 impl Page {
-    pub const ALL: [Self; 9] = [Self::Home, Self::Patches, Self::Osc, Self::Filter, Self::Amp, Self::Fx, Self::Matrix, Self::Arp, Self::Analyzer];
+    pub const ALL: [Self; 10] = [Self::Home, Self::Patches, Self::Osc, Self::Filter, Self::Amp, Self::Fx, Self::Matrix, Self::Xmod, Self::Arp, Self::Analyzer];
 
     #[must_use]
     pub const fn label(self) -> &'static str {
@@ -77,6 +79,7 @@ impl Page {
             Self::Amp => "AMP",
             Self::Fx => "FX",
             Self::Matrix => "MATRIX",
+            Self::Xmod => "XMOD",
             Self::Arp => "ARP",
             Self::Analyzer => "ANALYZER",
         }
@@ -647,6 +650,7 @@ pub fn draw(
             Page::Amp => page_amp::draw(&mut child, content, state, catalog, &mut actions),
             Page::Fx => page_fx::draw(&mut child, content, state, catalog, &mut actions),
             Page::Matrix => page_matrix::draw(&mut child, content, state, catalog, &mut actions),
+            Page::Xmod => {}
             Page::Arp => page_arp::draw(&mut child, content, state, catalog, &mut actions),
             Page::Analyzer => page_analyzer::draw(&mut child, content, &mut state.analyzer, &mut state.analyzer_page),
         }
@@ -1789,6 +1793,7 @@ pub(crate) mod tests {
             preset: crate::preset::PresetField::new(std::sync::Arc::clone(&hub)),
             work_copy: crate::work_copy::WorkCopyField::new(std::sync::Arc::clone(&hub)),
             card_work: crate::card_work::CardWorkField::new(std::sync::Arc::clone(&hub)),
+            xmod: crate::xmod::Seat::default(),
             settings: crate::settings::Global::default(),
         };
         let mut state = crate::editor::State::new(std::sync::Arc::clone(&hub), std::sync::Arc::new(params));
@@ -1916,7 +1921,7 @@ pub(crate) mod tests {
     #[test]
     fn the_v_synth_nav_lists_its_pages_then_setup_and_fits_the_screen() {
         let labels = nav_labels(&Page::ALL.map(Page::label));
-        assert_eq!(labels, ["HOME", "PATCHES", "OSC", "FILTER", "AMP", "FX", "MATRIX", "ARP", "ANALYZER", "SETUP"]);
+        assert_eq!(labels, ["HOME", "PATCHES", "OSC", "FILTER", "AMP", "FX", "MATRIX", "XMOD", "ARP", "ANALYZER", "SETUP"]);
         assert!(kit::nav_labels_fit(&labels, crate::native_ui::CANVAS.x));
     }
 
@@ -1937,11 +1942,11 @@ pub(crate) mod tests {
     #[test]
     fn setup_is_the_item_after_the_pages() {
         let hd = Page::ALL.len();
-        assert_eq!(hd, 9);
+        assert_eq!(hd, 10);
         assert!(matches!(nav_click(hd, hd, false), (None, Some(NativeAction::SetSetup(true)))));
-        assert!(matches!(nav_click(hd - 1, hd, true), (Some(8), Some(NativeAction::SetSetup(false)))));
-        assert!(matches!(nav_click(8, 8, false), (None, Some(NativeAction::SetSetup(true)))), "an 8-page nav opens SETUP on item 8");
-        assert!(matches!(nav_click(7, 8, true), (Some(7), Some(NativeAction::SetSetup(false)))));
+        assert!(matches!(nav_click(hd - 1, hd, true), (Some(9), Some(NativeAction::SetSetup(false)))));
+        assert!(matches!(nav_click(9, 9, false), (None, Some(NativeAction::SetSetup(true)))), "a card's 9-page nav opens SETUP on item 9");
+        assert!(matches!(nav_click(8, 9, true), (Some(8), Some(NativeAction::SetSetup(false)))));
     }
 
     /// With SETUP open the V-Synth editor leaves its body empty for SETUP's page, and its navigation

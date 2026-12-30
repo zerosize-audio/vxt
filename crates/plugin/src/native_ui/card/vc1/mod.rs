@@ -14,14 +14,14 @@ pub mod params;
 
 use nih_plug_egui::egui::{self, Align2, Pos2, Rect, Stroke, Vec2};
 
-use super::{ANALYZER_PAGE, CardUiState};
+use super::{ANALYZER_PAGE, CardUiState, XMOD_PAGE};
 use crate::native_ui::kit::{self, RingSize};
 use crate::native_ui::page_analyzer;
 use crate::native_ui::theme;
 use crate::native_ui::NativeAction;
 
 /// The pages, in navigation order.
-pub const PAGES: [&str; 8] = ["HOME", "PATCHES", "TONE", "WG", "TVF", "TVA", "COMMON", "ANALYZER"];
+pub const PAGES: [&str; 9] = ["HOME", "PATCHES", "TONE", "WG", "TVF", "TVA", "COMMON", "XMOD", "ANALYZER"];
 
 /// The editor's page and selections, kept while the editor is closed.
 #[derive(Default)]
@@ -65,6 +65,7 @@ pub fn draw(ui: &mut egui::Ui, screen: Rect, st: &mut CardUiState, actions: &mut
             4 => page_env::draw(ui, content, st, actions, page_env::Stage::Tvf),
             5 => page_env::draw(ui, content, st, actions, page_env::Stage::Tva),
             6 => page_patch::draw(ui, content, st, actions),
+            XMOD_PAGE => {}
             ANALYZER_PAGE => page_analyzer::draw(ui, content, &mut st.analyzer, &mut st.analyzer_page),
             _ => page_home::draw(ui, content, st, actions),
         }
@@ -269,7 +270,7 @@ mod tests {
     #[test]
     fn the_nav_lists_the_pages_then_setup_and_fits_the_screen() {
         let labels = crate::native_ui::nav_labels(&PAGES);
-        assert_eq!(labels, ["HOME", "PATCHES", "TONE", "WG", "TVF", "TVA", "COMMON", "ANALYZER", "SETUP"]);
+        assert_eq!(labels, ["HOME", "PATCHES", "TONE", "WG", "TVF", "TVA", "COMMON", "XMOD", "ANALYZER", "SETUP"]);
         assert!(crate::native_ui::kit::nav_labels_fit(&labels, crate::native_ui::CANVAS.x));
     }
 }

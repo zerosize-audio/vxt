@@ -22,14 +22,14 @@ pub(crate) mod params;
 use nih_plug_egui::egui::{self, Align2, Pos2, Rect, Sense, Stroke, Vec2};
 use zerosize_ui::Type;
 
-use super::{ANALYZER_PAGE, BODY_MARGIN, CAPTION_GAP, CardUiState, Param, STATUS_GAP, caption_at};
+use super::{ANALYZER_PAGE, BODY_MARGIN, CAPTION_GAP, CardUiState, Param, STATUS_GAP, XMOD_PAGE, caption_at};
 use crate::native_ui::kit::{self, RingSize};
 use crate::native_ui::page_analyzer;
 use crate::native_ui::theme::{self, font_mono};
 use crate::native_ui::{NativeAction, status_typing_key, tenths_text, typed};
 
 /// The navigation words, in order: the page index is the position here.
-const PAGES: [&str; 8] = ["HOME", "PATCHES", "CARRIER", "MOD", "VOCODER", "EQ / AMP", "FX", "ANALYZER"];
+const PAGES: [&str; 9] = ["HOME", "PATCHES", "CARRIER", "MOD", "VOCODER", "EQ / AMP", "FX", "XMOD", "ANALYZER"];
 
 /// The editor's page and selections, kept while the editor is closed.
 #[derive(Default)]
@@ -67,6 +67,7 @@ pub fn draw(ui: &mut egui::Ui, screen: Rect, st: &mut CardUiState, actions: &mut
             4 => page_vocoder::draw(ui, content, st, actions),
             5 => page_eq::draw(ui, content, st, actions),
             6 => page_fx::draw(ui, content, st, actions),
+            XMOD_PAGE => {}
             ANALYZER_PAGE => page_analyzer::draw(ui, content, &mut st.analyzer, &mut st.analyzer_page),
             _ => page_home::draw(ui, content, st, actions),
         }
@@ -408,7 +409,7 @@ mod tests {
     #[test]
     fn the_nav_lists_the_pages_then_setup_and_fits_the_screen() {
         let labels = crate::native_ui::nav_labels(&PAGES);
-        assert_eq!(labels, ["HOME", "PATCHES", "CARRIER", "MOD", "VOCODER", "EQ / AMP", "FX", "ANALYZER", "SETUP"]);
+        assert_eq!(labels, ["HOME", "PATCHES", "CARRIER", "MOD", "VOCODER", "EQ / AMP", "FX", "XMOD", "ANALYZER", "SETUP"]);
         assert!(crate::native_ui::kit::nav_labels_fit(&labels, crate::native_ui::CANVAS.x));
     }
 

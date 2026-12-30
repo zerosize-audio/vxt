@@ -40,7 +40,8 @@ struct Bay {
 }
 
 impl Patchbay for Bay {
-    fn exchange(&mut self, heard: &Heard, offsets: &mut Offsets) {
+    fn exchange(&mut self, heard: &mut Heard, offsets: &mut Offsets) {
+        let heard: &Heard = heard;
         offsets.listen = Listen { osc: [true, false], voices: true };
         let tone = |hz: f64| move |i: usize| (std::f64::consts::TAU * hz * (heard.frame + i as u64) as f64 / RATE).sin() as f32;
         match self.what.load(Ordering::Relaxed) {
@@ -104,7 +105,7 @@ fn a_patchbay_hears_the_synth_and_moves_it() {
     };
     let (what, log) = (Arc::new(AtomicU8::new(NOTHING)), Arc::new(Mutex::new(Log::default())));
     let slot = PatchSlot::new(Bay { what: what.clone(), log: log.clone() });
-    let config = Config { patchbay: slot.clone(), ..Config::new(PathBuf::from(zip), PathBuf::from(cache)) };
+    let config = Config { patchbay: Some(slot.clone()), ..Config::new(PathBuf::from(zip), PathBuf::from(cache)) };
     let mut engine = Engine::start(config).expect("the engine starts");
     assert!(matches!(engine.wait_ready(Duration::from_mins(5)), Status::Ready { .. }), "the engine is ready");
     let mut audio = engine.take_audio().expect("the audio port");

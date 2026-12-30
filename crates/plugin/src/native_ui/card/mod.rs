@@ -36,8 +36,10 @@ use super::page_analyzer::PageState;
 
 pub(crate) use page_patches::patches_page;
 
-/// The index of the ANALYZER page in both cards' navigation: the eighth, after their seven pages.
-pub(crate) const ANALYZER_PAGE: usize = 7;
+/// The index of the XMOD page in both cards' navigation: the eighth, after their seven pages. The editor draws it.
+pub(crate) const XMOD_PAGE: usize = 7;
+/// The index of the ANALYZER page, after XMOD.
+pub(crate) const ANALYZER_PAGE: usize = 8;
 use random_run::CardRandom;
 use crate::native_ui::random_run::RunKind;
 
