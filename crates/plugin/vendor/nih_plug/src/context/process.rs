@@ -1,7 +1,7 @@
 //! A context passed during the process function.
 
 use super::PluginApi;
-use crate::prelude::{Plugin, PluginNoteEvent};
+use crate::prelude::{Plugin, PluginNoteEvent, ProcessMode};
 
 /// Contains both context data and callbacks the plugin can use during processing. Most notably this
 /// is how a plugin sends and receives note events, gets transport information, and accesses
@@ -15,6 +15,10 @@ use crate::prelude::{Plugin, PluginNoteEvent};
 pub trait ProcessContext<P: Plugin> {
     /// Get the current plugin API.
     fn plugin_api(&self) -> PluginApi;
+
+    /// The mode the host renders in now: realtime, buffered or offline. A CLAP host can change it
+    /// without a new `initialize`, so read it in each block rather than once at setup.
+    fn process_mode(&self) -> ProcessMode;
 
     /// Execute a task on a background thread using `[Plugin::task_executor]`. This allows you to
     /// defer expensive tasks for later without blocking either the process function or the GUI

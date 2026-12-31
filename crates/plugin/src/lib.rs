@@ -120,15 +120,30 @@ pub fn pin_persisted_editor_size(params: &VxtParams) {
 /// tempo.
 const FREE_RUN_CLOCK: bool = true;
 
+/// Longest an offline render waits for a load to end before it goes on without waiting (see
+/// `Vxt::wait_for_load`).
+const LOAD_WAIT: std::time::Duration = std::time::Duration::from_mins(5);
+
+/// Engine frames an offline render lets pass after a load it waited for (1.5 s of the synth's time): the
+/// OS is still busy for a moment then, and would play the song's first patch change and note late.
+const LOAD_SETTLE: usize = 66_150;
+
+/// Longest an offline render waits for `LOAD_SETTLE` to pass, so a synth that has stopped cannot hang the host.
+const SETTLE_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+
 /// The plugin, as the instrument ([`VxtEmulator`]) or the audio effect ([`VxtEmulatorFx`]), which
 /// differ only in what `K` says (see [`kind`]). The engine runs in a [`Hub`] shared with the
 /// editor; it is started in `initialize` and stopped when the plugin is dropped.
+#[allow(clippy::struct_excessive_bools, reason = "independent flags, each set on its own path; a state enum would not read better")]
 pub struct Vxt<K: Kind> {
     kind: PhantomData<K>,
     params: Arc<VxtParams>,
     hub: Arc<Hub>,
     /// The live engine port. Owned by the audio thread; replaced through the hub's handoff.
     audio: Option<AudioPort>,
+    /// Set once an offline render has waited for a load as long as `LOAD_WAIT`, so later blocks do
+    /// not wait for it again. Cleared as soon as nothing loads.
+    load_wait_over: bool,
     /// Carries the host's MIDI to `audio` in order, without losing any of it.
     relay: midi::Relay,
     /// The last controller values sent to the engine, so each is sent only when it changes.
@@ -302,6 +317,7 @@ impl<K: Kind> Vxt<K> {
             kind: PhantomData,
             hub,
             audio: None,
+            load_wait_over: false,
             relay: midi::Relay::new(),
             controller_sender: controller::Sender::default(),
             clock: clock::ClockGen::new(FREE_RUN_CLOCK),
@@ -345,6 +361,49 @@ impl<K: Kind> Vxt<K> {
                 r.new_port();
             }
         }
+    }
+
+    /// Waits for a load to end before an offline render goes on. A load (the engine starting, a
+    /// project loading) leaves the audio silent for a while, so an export started during it would
+    /// print that silence. Each pass takes a new port and drops what it queues: the audio before the
+    /// load still plays out, so the ring has to keep draining. Then the synth settles for
+    /// `LOAD_SETTLE`. Gives up after `limit`, and then does not wait again until nothing loads.
+    fn wait_for_load_within(&mut self, limit: std::time::Duration) {
+        if !self.hub.loading() {
+            self.load_wait_over = false;
+            return;
+        }
+        if self.load_wait_over {
+            return;
+        }
+        let hub = Arc::clone(&self.hub);
+        let ended = wait_while(|| hub.loading(), limit, || {
+            self.drop_queued();
+        });
+        self.load_wait_over = !ended;
+        if ended {
+            self.settle_within(SETTLE_WAIT);
+        }
+    }
+
+    /// Lets `LOAD_SETTLE` of the synth's audio pass unheard, for `limit` at most.
+    fn settle_within(&mut self, limit: std::time::Duration) {
+        let passed = std::cell::Cell::new(0);
+        wait_while(|| passed.get() < LOAD_SETTLE, limit, || {
+            // Without a port the load has failed: there is no synth to settle.
+            passed.set(self.drop_queued().map_or(LOAD_SETTLE, |frames| passed.get() + frames));
+        });
+    }
+
+    /// Takes a new port and drops the audio queued in it. `None` without a port.
+    fn drop_queued(&mut self) -> Option<usize> {
+        self.take_new_port();
+        self.audio.as_mut().map(AudioPort::discard_queued)
+    }
+
+    /// [`Vxt::wait_for_load_within`] with the `LOAD_WAIT` limit.
+    fn wait_for_load(&mut self) {
+        self.wait_for_load_within(LOAD_WAIT);
     }
 
     /// Work out this block's clock bytes from the host transport, and tell the engine whether the
@@ -565,8 +624,16 @@ impl<K: Kind> Plugin for Vxt<K> {
         aux: &mut AuxiliaryBuffers,
         context: &mut impl ProcessContext<Self>,
     ) -> ProcessStatus {
+        // An offline render waits for a load to end first, and then for each frame it needs.
+        let offline = context.process_mode() == ProcessMode::Offline;
+        if offline {
+            self.wait_for_load();
+        }
         let t0 = std::time::Instant::now();
         self.take_new_port();
+        if let Some(audio) = self.audio.as_mut() {
+            audio.set_offline(offline);
+        }
 
         self.apply_buffer(buffer.samples(), context);
         #[cfg(feature = "profiling")]
@@ -755,6 +822,20 @@ mod vst3_entry {
 }
 #[cfg(target_os = "macos")]
 clap_wrapper::export_auv2!();
+
+/// Calls `step` once a millisecond while `loading` holds, until it stops or `limit` has passed.
+/// Returns `true` if it stopped, `false` if the limit ran out first.
+fn wait_while(loading: impl Fn() -> bool, limit: std::time::Duration, mut step: impl FnMut()) -> bool {
+    let started = std::time::Instant::now();
+    while loading() {
+        if started.elapsed() >= limit {
+            return false;
+        }
+        step();
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    true
+}
 
 /// Whether a block acknowledges the engine's pre-buffer (`AudioPort::skip_boost`): when a note-on
 /// came in it, or the pre-buffer is held back (the transport plays or input is in use), so a queued
@@ -1007,5 +1088,81 @@ mod tests {
         let params = VxtEmulator::default().params.clone();
         assert_eq!(params.editor_state.size(), (800, 600));
         assert_eq!(default_editor_size(SkinMode::Lcd), (1040, 381));
+    }
+
+    /// Without a load, an offline block does not wait.
+    #[test]
+    fn an_offline_block_does_not_wait_when_nothing_loads() {
+        let mut plugin = VxtEmulator::default();
+        let started = std::time::Instant::now();
+        plugin.wait_for_load();
+        assert!(started.elapsed() < std::time::Duration::from_millis(500), "nothing to wait for");
+        assert!(!plugin.load_wait_over);
+    }
+
+    /// An offline block waits while a load runs, and ends the wait when another thread drops the
+    /// hold. The audio queued before the load is drained meanwhile, so the ring keeps moving.
+    #[test]
+    fn an_offline_block_waits_for_a_load_to_end_and_drains_the_audio_before_it() {
+        let mut plugin = VxtEmulator::default();
+        let (port, mut tx) = AudioPort::detached(4096);
+        for _ in 0..10 {
+            tx.push([0.5, 0.5]).expect("room");
+        }
+        plugin.hub.offer_audio(port);
+        let hold = plugin.hub.hold_load_mute();
+        let synth = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(30));
+            drop(hold);
+            while !tx.is_abandoned() {
+                if tx.push([0.5, 0.5]).is_err() {
+                    std::thread::yield_now();
+                }
+            }
+        });
+
+        let started = std::time::Instant::now();
+        plugin.wait_for_load_within(std::time::Duration::from_secs(10));
+        assert!(started.elapsed() >= std::time::Duration::from_millis(30), "it waited for the load");
+        assert!(!plugin.hub.loading(), "the load ended");
+        assert!(!plugin.load_wait_over, "it ended with the load, not at the limit");
+        assert!(plugin.audio.as_ref().is_some_and(|a| a.skipped() >= LOAD_SETTLE as u64), "the synth settled");
+        plugin.audio = None;
+        synth.join().expect("synth");
+    }
+
+    /// Past its limit the wait gives up, and later blocks do not wait again until nothing loads.
+    #[test]
+    fn an_offline_wait_gives_up_after_its_limit_and_does_not_wait_again() {
+        let mut plugin = VxtEmulator::default();
+        let hold = plugin.hub.hold_load_mute();
+
+        let started = std::time::Instant::now();
+        plugin.wait_for_load_within(std::time::Duration::from_millis(30));
+        assert!(started.elapsed() >= std::time::Duration::from_millis(30), "it waited up to the limit");
+        assert!(plugin.load_wait_over, "it gave up");
+
+        let started = std::time::Instant::now();
+        plugin.wait_for_load_within(std::time::Duration::from_secs(10));
+        assert!(started.elapsed() < std::time::Duration::from_secs(1), "no second wait while the load runs");
+
+        drop(hold);
+        plugin.wait_for_load_within(std::time::Duration::from_secs(10));
+        assert!(!plugin.load_wait_over, "cleared as soon as nothing loads");
+    }
+
+    /// A synth that makes no audio after the load, or none at all, does not hold the host for long.
+    #[test]
+    fn a_stopped_synth_does_not_hold_up_the_settling() {
+        let mut plugin = VxtEmulator::default();
+        let started = std::time::Instant::now();
+        plugin.settle_within(std::time::Duration::from_secs(10));
+        assert!(started.elapsed() < std::time::Duration::from_secs(1), "no synth: nothing to settle");
+
+        let (port, _tx) = AudioPort::detached(64);
+        plugin.hub.offer_audio(port);
+        let started = std::time::Instant::now();
+        plugin.settle_within(std::time::Duration::from_millis(50));
+        assert!(started.elapsed() < std::time::Duration::from_secs(1), "it gave up at its limit");
     }
 }
