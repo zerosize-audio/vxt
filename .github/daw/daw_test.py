@@ -340,6 +340,7 @@ def analyse(session, args):
         if spread:
             report.value("note heard after its written time (median)", f"{np.median(list(session.onsets.values())):.0f} ms")
         session.chords = [chord(play, s) for s in range(slots)]
+        session.exports = {}
         apart = [distance(a, b) or 0 for i, a in enumerate(session.chords[:half]) for b in session.chords[:i]]
         report.check("patch changes over MIDI arrive", np.median(apart) > 4, f"patches {np.median(apart):.0f} dB apart")
         for name, limit in (("render_realtime", "export at real-time speed"), ("render_fast", "export at full speed"), ("render_at_once", "export while the project loads")):
@@ -348,7 +349,10 @@ def analyse(session, args):
                 report.check(f"{limit}: no gaps", False, "no file")
                 continue
             n, ms = total_gaps(session, name, half)
-            worst = max(closest([chord(made, s)], session.chords[s::half]) for s in range(half))
+            session.exports[limit] = [chord(made, s) for s in range(half)]
+            each = [closest([c], session.chords[s::half]) for s, c in enumerate(session.exports[limit])]
+            worst = max(each)
+            report.value(f"{limit}: dB apart, patch by patch", ", ".join(f"{d:.1f}" for d in each))
             report.check(f"{limit}: no gaps", n == 0, f"{n} ({ms:.0f} ms)")
             report.check(f"{limit}: same sound", worst <= SPECTRUM_MARGIN, f"{worst:.1f} dB apart")
             if name == "render_realtime":
@@ -399,6 +403,18 @@ def compare(base, new):
         return [("same sound as the released version", False, "a recording is missing")]
     half = len(PATCHES)
     worst = max(closest(new.chords[s::half], base.chords[s::half]) for s in range(half))
+    # Where an export differs from the live recording, this tells which of the two is the odd one.
+    print(f"\n{new.dir.parent.name}: dB apart, patch by patch")
+    live = [base.chords[s::half] for s in range(half)]
+    rows = {"new live, its two passes": [closest([new.chords[s]], [new.chords[s + half]]) for s in range(half)],
+            "base live, its two passes": [closest([base.chords[s]], [base.chords[s + half]]) for s in range(half)],
+            "new live and base live": [closest(new.chords[s::half], live[s]) for s in range(half)]}
+    for name, made in new.exports.items():
+        rows[f"new {name} and base live"] = [closest([c], live[s]) for s, c in enumerate(made)]
+        others = [m for other, m in new.exports.items() if other != name]
+        rows[f"new {name} and the other exports"] = [closest([c], [m[s] for m in others]) for s, c in enumerate(made)]
+    for name, each in rows.items():
+        print(f"  {name}: {', '.join(f'{d:.1f}' for d in each)}")
     late = [abs(t - base.onsets[k]) for k, t in new.onsets.items() if k in base.onsets]
     # A dropout makes the plugin add delay for the rest of the session: then the two do not compare.
     timing = [] if not (late and base.steady and new.steady) else [

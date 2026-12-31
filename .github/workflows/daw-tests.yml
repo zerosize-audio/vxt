@@ -178,5 +178,5 @@ jobs:
           run=()
           [ "$RUNNER_OS" != Linux ] || run=(xvfb-run -a -s "-screen 0 1920x1200x24")
           ${run[@]+"${run[@]}"} python .github/daw/daw_test.py --reaper "$REAPER_EXE" --package "$RUNNER_TEMP/VSYNTHXTv202.zip" \
-            --work "$RUNNER_TEMP/speed" --pairs 4 --format ${{ matrix.format }} --block ${{ matrix.block }} --rate ${{ matrix.rate }} \
+            --work "$RUNNER_TEMP/speed" --pairs ${{ matrix.os == 'macos-15-intel' && 8 || 4 }} --format ${{ matrix.format }} --block ${{ matrix.block }} --rate ${{ matrix.rate }} \
             base=base new=new
