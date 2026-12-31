@@ -22,6 +22,7 @@ Each release's notes. The section of a version also goes into its GitHub release
 - An export faster than real time has no gaps.
 - An export started while a project loads waits for the synth.
 - Linux: the editor takes the keyboard when a text field opens.
+- Linux: a plain click is no longer taken for an Alt-click.
 
 ## 0.3.1
 

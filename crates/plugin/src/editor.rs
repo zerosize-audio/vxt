@@ -1482,30 +1482,11 @@ fn start_choose_package(state: &mut State) {
     });
 }
 
-/// Open a file dialog and put its future in `slot`, to be polled once per frame. `make` builds the
-/// future, so it runs where the dialog must be created.
-/// On macOS the dialog is opened from the main queue after the current frame: in hosts whose app loop
-/// is not a running `NSApplication` (VCV Rack), rfd falls back to a blocking `runModal`, and running it
-/// inside baseview's draw callback re-enters the view, which aborts the host.
-#[cfg(target_os = "macos")]
-fn open_dialog<T: Send + 'static>(slot: &Arc<Mutex<Option<T>>>, make: impl FnOnce() -> T + Send + 'static) {
-    let slot = Arc::clone(slot);
-    dispatch2::DispatchQueue::main().exec_async(move || {
-        let future = make();
-        *slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(future);
-    });
-}
-
-/// Open a file dialog and put its future in `slot`, to be polled once per frame. See the macOS version.
-/// Here the future is made right away, inside the frame, because making it cannot re-enter the window:
-/// on Windows rfd builds and shows the dialog on a thread of its own, with no owner window (no
-/// `set_parent`), so no modal loop runs on this thread; on Linux the xdg-portal future does nothing until
-/// polled and then talks to the portal (or a zenity process) over D-Bus, and the X11 baseview owns its
-/// handler outright, so nothing can re-enter it.
-#[cfg(not(target_os = "macos"))]
-fn open_dialog<T: Send + 'static>(slot: &Arc<Mutex<Option<T>>>, make: impl FnOnce() -> T + Send + 'static) {
-    let future = make();
-    *slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(future);
+/// Open a file dialog and put its future in `slot`, to be polled once per frame. `zerosize-dialog` opens
+/// it from the main queue on macOS, after the frame: opening it inside baseview's draw callback
+/// re-enters the view, which aborts the host.
+fn open_dialog<T>(slot: &Arc<Mutex<Option<T>>>, make: impl FnOnce() -> T) {
+    *slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(make());
 }
 
 /// The pending dialog slot. A poisoned lock still holds a valid slot, so its contents are used.
@@ -1890,43 +1871,6 @@ mod tests {
         assert!(!s.native_ui.overlays_locked);
         s.native_ui.open_picker(native_ui::ActivePicker::PcmWave { osc2: true });
         assert_eq!(s.native_ui.picker, Some(native_ui::ActivePicker::PcmWave { osc2: true }), "SETUP closed: pickers open again");
-    }
-
-    /// Issue #2: on macOS the dialog must not be created inside the frame (`make` would attach a sheet
-    /// or run `runModal` inside baseview's draw callback). `make` goes to the main queue and never runs
-    /// during `open_dialog`, so the slot is still empty when it returns.
-    #[cfg(target_os = "macos")]
-    #[test]
-    fn open_dialog_does_not_make_the_dialog_inside_the_frame_on_macos() {
-        use std::cell::Cell;
-        use std::sync::atomic::{AtomicBool, Ordering};
-
-        thread_local! {
-            /// True on this thread while `open_dialog` runs.
-            static IN_CALL: Cell<bool> = const { Cell::new(false) };
-        }
-        let made_inside = Arc::new(AtomicBool::new(false));
-        let slot: Arc<Mutex<Option<u32>>> = Arc::default();
-        let flag = Arc::clone(&made_inside);
-        IN_CALL.set(true);
-        open_dialog(&slot, move || {
-            flag.store(IN_CALL.get(), Ordering::SeqCst);
-            1
-        });
-        IN_CALL.set(false);
-        assert!(!made_inside.load(Ordering::SeqCst), "make ran inside open_dialog");
-        // The test harness never runs the main queue, so the block is still waiting.
-        assert!(slot.lock().unwrap().is_none());
-    }
-
-    /// Off macOS, making the dialog cannot re-enter the window (see `open_dialog`), so it is made
-    /// right away and the slot is filled when `open_dialog` returns.
-    #[cfg(not(target_os = "macos"))]
-    #[test]
-    fn open_dialog_makes_the_dialog_right_away_off_macos() {
-        let slot: Arc<Mutex<Option<u32>>> = Arc::default();
-        open_dialog(&slot, || 1);
-        assert_eq!(*slot.lock().unwrap(), Some(1));
     }
 
     /// An inner editor that reports its state's size, as `nih_plug_egui` does with no resize pending.

@@ -61,9 +61,6 @@ serde_json = "1"
 # Per-thread CPU and process rusage for the perf log (see src/threads.rs).
 libc = "0.2"
 mach2 = "0.4"
-# Runs the file dialogs on the main queue, outside baseview's draw callback (src/editor.rs `open_dialog`).
-# The same version rfd already uses.
-dispatch2 = "0.3"
 # Exports the Audio Unit (v2) factory that wraps the CLAP entry point nih-plug exports.
 clap-wrapper = { version = "0.18.0", default-features = false, features = ["auv2", "parallel"] }
 

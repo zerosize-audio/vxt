@@ -302,9 +302,9 @@ impl Sounds {
     }
 
     /// Open `dialog`, made by `make`.
-    fn open(&mut self, dialog: Dialog, make: impl FnOnce() -> PickManyFuture + Send + 'static) {
+    fn open(&mut self, dialog: Dialog, make: impl FnOnce() -> PickManyFuture) {
         self.begin();
-        open_dialog(&self.dialog, move || (dialog, make()));
+        open_dialog(&self.dialog, || (dialog, make()));
     }
 }
 
