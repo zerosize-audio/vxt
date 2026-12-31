@@ -118,7 +118,7 @@ class Session:
         job = self.dir / "job.lua"
         job.write_text(
             f"return {{ out = {json.dumps(self.dir.as_posix())}, fx = {json.dumps(self.name)}, rate = {args.rate}, "
-            f"editor = {str(not args.no_editor).lower()}, patches = {{ {', '.join(map(str, PATCHES * 2))} }} }}\n",
+            f"editor = {str(not args.no_editor).lower()}, speed_only = {str(args.pairs > 0).lower()}, patches = {{ {', '.join(map(str, PATCHES * 2))} }} }}\n",
             encoding="utf-8")
         home = self.dir / "home"
         for sub in ("Library/Application Support", "AppData/Roaming", ".local/share"):
@@ -392,13 +392,9 @@ def compare(base, new):
     # A dropout makes the plugin add delay for the rest of the session: then the two do not compare.
     timing = [] if not (late and base.steady and new.steady) else [
         ("notes come at the same time as in the released version", max(late) <= TIMING_MARGIN_MS, f"within {max(late):.0f} ms, {len(late)} notes")]
-    speed = [(f"{k}: no slower than the released version", new.load[k] <= CPU_FACTOR * b + CPU_MARGIN, f"{b:.0f}% -> {new.load[k]:.0f}%")
-             for k, b in base.load.items() if k in new.load]
     return [
         ("same sound as the released version", worst <= SPECTRUM_MARGIN, f"at most {worst:.1f} dB apart"),
         *timing,
-        ("gaps: no more than the released version", new.gap_ms <= base.gap_ms + GAP_MARGIN_MS, f"{base.gap_ms:.0f} ms -> {new.gap_ms:.0f} ms"),
-        *speed,
     ]
 
 
@@ -414,17 +410,61 @@ def main():
     parser.add_argument("--scan-cache", type=pathlib.Path)
     parser.add_argument("--installed-au", action="store_true")
     parser.add_argument("--no-editor", action="store_true")
+    parser.add_argument("--pairs", type=int, default=0, help="only compare gaps and CPU, in this many short sessions per version")
     parser.add_argument("--again", action="store_true", help="only analyse the recordings that are in the work folder")
     parser.add_argument("versions", nargs="+", help="base=<folder> new=<folder>")
     args = parser.parse_args()
     args.work = args.work.resolve()
 
+    if args.pairs:
+        sys.exit(0 if speed(args) else 1)
     failed = run_all(args, 1)
     if failed and not args.again:
         print("Once more: what fails by chance does not fail twice.\n", flush=True)
         failed = [name for name in run_all(args, 2) if name in failed]
     print(f"Failed: {', '.join(failed) if failed else 'nothing'}")
     sys.exit(1 if failed else 0)
+
+
+def speed(args):
+    """Gaps and CPU while playing. One session says little, since both change from run to run, and more so on
+    a shared machine: so several per version, taking turns at going first, and the medians decide."""
+    folders = dict(entry.split("=", 1) for entry in args.versions)
+    results, complete = {v: [] for v in folders}, True
+    for i in range(args.pairs):
+        for version in list(folders)[:: -1 if i % 2 else 1]:
+            session = Session(f"{version}{i + 1}", pathlib.Path(folders[version]).resolve(), args)
+            analyse(session, args)
+            if not hasattr(session, "gap_ms") or "CPU, playing" not in session.load:
+                complete = False
+                continue
+            results[version].append({"gaps (ms)": session.gap_ms, **{f"{k} (%)": v for k, v in session.load.items()},
+                                     "first sound (s)": session.measures()["first_sound_seconds"]})
+    lines = [f"### Speed: {args.format}, {args.block} frames, {args.rate} Hz, {args.pairs} sessions each, taking turns", "",
+             "| | " + " | ".join(f"{v}: each | {v}: median" for v in folders) + " |", "|---|" + "---|---|" * len(folders)]
+    passed, medians = complete, {}
+    for name in next((r[0] for r in results.values() if r), {}):
+        cells = []
+        for v, rows in results.items():
+            each = [row[name] for row in rows]
+            medians[v, name] = float(np.median(each)) if each else float("nan")
+            cells.append(f"{', '.join(f'{x:.0f}' for x in each)} | **{medians[v, name]:.0f}**")
+        lines.append(f"| {name} | " + " | ".join(cells) + " |")
+    lines.append("")
+    if complete and {"base", "new"} <= folders.keys():
+        for name in results["base"][0]:
+            old, new = medians["base", name], medians["new", name]
+            limit = old + GAP_MARGIN_MS if name.startswith("gaps") else CPU_FACTOR * old + CPU_MARGIN
+            passed &= new <= limit
+            lines.append(f"- {'ok' if new <= limit else '**FAILED**'}: {name}: {old:.0f} -> {new:.0f}, limit {limit:.0f}")
+    if not complete:
+        lines.append("- **FAILED**: a session did not finish")
+    text = "\n".join(lines) + "\n"
+    print("\n" + text)
+    if summary := os.environ.get("GITHUB_STEP_SUMMARY"):
+        with open(summary, "a", encoding="utf-8") as f:
+            f.write(text + "\n")
+    return passed
 
 
 def run_all(args, attempt):

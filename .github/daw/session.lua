@@ -189,6 +189,12 @@ local function session()
 
   log("step", "play")
   record("play", 0, score_end)
+  if job.speed_only then
+    log("done")
+    r.Main_SaveProjectEx(0, job.out .. "/speed.rpp", 0)
+    r.Main_OnCommand(40004, 0)
+    return
+  end
   record("before_save", HOLD, 4)
 
   log("step", "save and reopen")
