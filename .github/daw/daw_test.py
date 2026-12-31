@@ -1,0 +1,385 @@
+"""Runs the plugin inside REAPER, measures it and checks what comes out of it.
+
+daw_test.py --reaper <executable> --package <OS zip> --work <folder> --format VST3|CLAP|AU
+            --block 128 --rate 48000 base=<folder with the plugin files> new=<folder ...>
+
+Each version gets a REAPER settings folder and a home folder of its own, so neither the user's REAPER
+nor their plugin settings are read or changed. session.lua drives REAPER. The checks fail the run when
+"new" fails one that "base" passes, or fails one that has no counterpart. Only numbers are printed:
+the recordings, projects and boot snapshots stay in the work folder.
+"""
+import argparse
+import json
+import os
+import pathlib
+import shutil
+import subprocess
+import sys
+import threading
+import time
+import wave
+
+import numpy as np
+import psutil
+
+HERE = pathlib.Path(__file__).resolve().parent
+SLOT = 5
+PATCHES = [0, 7, 19, 40, 77, 101]
+# What two recordings of one sound may differ by, on average over the bands, in dB, on top of what the
+# same version differs by between its own two passes.
+SPECTRUM_MARGIN = 2.0
+TIMING_MARGIN_MS = 5.0
+
+
+def names(kind, version_dir):
+    if kind == "VST3":
+        return "VST3i:VXT Emulator (Zerosize Audio)", version_dir / "VXT Emulator.vst3"
+    if kind == "CLAP":
+        return "CLAPi:VXT Emulator (Zerosize Audio)", version_dir / "VXT Emulator.clap"
+    return "AUi:Zerosize Audio: VXT Emulator", version_dir / "VXT Emulator.component"
+
+
+def write_settings(folder, args, plugins):
+    folder.mkdir(parents=True)
+    if args.scan_cache:  # saves scanning the plugins that are installed on a user's machine again
+        for file in args.scan_cache.glob("reaper-*.ini"):
+            shutil.copy(file, folder)
+    vst = plugins if args.format == "VST3" else ""
+    clap = plugins if args.format == "CLAP" else ""
+    lines = [
+        "[audioconfig]", "mode=4",
+        "[REAPER]",
+        "linux_audio_mode=2", f"linux_audio_bsize={args.block}", f"linux_audio_srate={args.rate}",
+        "coreaudioindevnew=<none>", "coreaudiooutdevnew=<none>",
+        f"coreaudiobs={args.block}", "coreaudiobsuse=1", f"coreaudiosrate={args.rate}", "coreaudiosrateuse=1",
+        f"dummy_blocksize={args.block}", f"dummy_srate={args.rate}",
+        *(f"{key}={vst}" for key in ("vstpath", "vstpath64", "vstpath_arm64")),
+        *(f"clap_path_{key}={clap}" for key in ("macos-aarch64", "macos-x86_64", "win64", "linux-x86_64")),
+        "verchk=0", "errnowarn=0", "saveundostatesproj=0", "autosaveint=0", "autosavemode=0", "newprojdo=0",
+        "audiocloseinactive=0", "audioclosestop=0", "defsplash=0", "tooltips=0", "showlastundo=0",
+    ]
+    (folder / "reaper.ini").write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
+def install_audio_unit(component, folder=pathlib.Path("~/Library/Audio/Plug-Ins/Components").expanduser()):
+    """macOS finds Audio Units only in its own folders. A copy that this script did not put there stays."""
+    target, mark = folder / component.name, folder / ".daw-test"
+    if target.exists():
+        if not mark.exists():
+            sys.exit(f"{target} is already installed; use --installed-au to test that copy")
+        shutil.rmtree(target)
+    folder.mkdir(parents=True, exist_ok=True)
+    mark.touch()
+    subprocess.run(["cp", "-R", component, target], check=True)
+    subprocess.run(["killall", "-9", "AudioComponentRegistrar"], check=False, stderr=subprocess.DEVNULL)
+    subprocess.run(["auval", "-v", "aumu", "Vsxt", "VXTe"], check=True, stdout=subprocess.DEVNULL, timeout=600)
+
+
+class Session:
+    """One REAPER run: its events with their arrival times, and its CPU time over the run."""
+
+    def __init__(self, version, plugins, args):
+        self.version, self.events, self.cpu = version, [], []
+        self.dir = args.work / f"{args.format}-{version}"
+        self.dir.mkdir(parents=True)
+        self.name, self.plugin = names(args.format, plugins)
+        if args.format != "AU" and not self.plugin.exists():
+            sys.exit(f"{self.plugin} is missing")
+        if args.format == "AU" and not args.installed_au:
+            install_audio_unit(self.plugin)
+        settings = self.dir / "reaper"
+        write_settings(settings, args, plugins)
+        job = self.dir / "job.lua"
+        job.write_text(
+            f"return {{ out = {json.dumps(self.dir.as_posix())}, fx = {json.dumps(self.name)}, rate = {args.rate}, "
+            f"editor = {str(not args.no_editor).lower()}, patches = {{ {', '.join(map(str, PATCHES * 2))} }} }}\n",
+            encoding="utf-8")
+        home = self.dir / "home"
+        for sub in ("Library/Application Support", "AppData/Roaming", ".local/share"):
+            (home / sub).mkdir(parents=True)
+        env = os.environ | {
+            "VXT_DAW_JOB": str(job), "VXT_PACKAGE": str(args.package.resolve()),
+            "APPDATA": str(home / "AppData/Roaming"), "XDG_DATA_HOME": str(home / ".local/share"),
+        }
+        if sys.platform == "darwin":
+            env["HOME"] = str(home)
+        self.run([args.reaper, "-newinst", "-nosplash", "-noactivate", "-ignoreerrors",
+                  "-cfgfile", str(settings / "reaper.ini"), "-new", str(HERE / "session.lua")], env, args.timeout)
+
+    def run(self, command, env, limit):
+        with (self.dir / "reaper.log").open("wb") as log:
+            process = subprocess.Popen(command, env=env, stdout=log, stderr=log)
+        watched, path, read = psutil.Process(process.pid), self.dir / "events.txt", 0
+        start = time.monotonic()
+        self.peak_memory = 0
+        while process.poll() is None:
+            now = time.monotonic() - start
+            try:
+                used = watched.cpu_times()
+                self.cpu.append((now, used.user + used.system))
+                self.peak_memory = max(self.peak_memory, watched.memory_info().rss)
+            except psutil.Error:
+                pass
+            if path.exists():
+                lines = path.read_text(encoding="utf-8", errors="replace").splitlines(keepends=True)
+                for line in (l for l in lines[read:] if l.endswith("\n")):
+                    read += 1
+                    event, _, value = line.rstrip("\n").partition("\t")
+                    self.events.append((now, event, value))
+                    print(f"  [{self.version} {now:6.1f}s] {event} {value.replace(str(self.dir.as_posix()), '')}", flush=True)
+            if self.of("error") or now > limit or (now > 90 and not self.events):
+                process.kill()
+                break
+            time.sleep(0.05)
+        self.exit = process.wait()
+        self.finished = bool(self.of("done")) and self.exit == 0
+
+    def of(self, event):
+        return [value for _, name, value in self.events if name == event]
+
+    def measures(self):
+        return {k: float(v) for k, v in (m.split("|") for m in self.of("measure"))}
+
+    def cpu_percent(self, phase):
+        """The CPU used in a phase, in percent of one core."""
+        at = {(name, value): t for t, name, value in self.events if name in ("begin", "end")}
+        if ("begin", phase) not in at or ("end", phase) not in at:
+            return None
+        times, used = np.array(self.cpu).T
+        start, stop = at["begin", phase], at["end", phase]
+        return float(np.interp(stop, times, used) - np.interp(start, times, used)) / (stop - start) * 100
+
+    def audio(self, name):
+        """The recordings of one step: {track: (project time of the first frame, rate, frames)}."""
+        found = {}
+        for entry in self.of("audio"):
+            step, track, position, file = entry.split("|", 3)
+            if step == name and pathlib.Path(file).exists():
+                found[int(track)] = (float(position), *read_wav(file))
+        return found
+
+
+def read_wav(path):
+    with wave.open(str(path)) as f:
+        width, channels, rate = f.getsampwidth(), f.getnchannels(), f.getframerate()
+        raw = np.frombuffer(f.readframes(f.getnframes()), dtype=np.uint8)
+    if width != 3:
+        raise ValueError(f"{8 * width}-bit recording, expected 24")
+    raw = raw[: len(raw) // (3 * channels) * 3 * channels].reshape(-1, 3).astype(np.int32)
+    values = (raw[:, 0] << 8 | raw[:, 1] << 16 | raw[:, 2] << 24) >> 8
+    return rate, (values / 2.0**23).reshape(-1, channels)
+
+
+def cut(audio, start, stop):
+    position, rate, frames = audio
+    return frames[max(0, round((start - position) * rate)): max(0, round((stop - position) * rate))]
+
+
+def level_db(frames):
+    return 10 * np.log10(np.mean(frames**2) + 1e-20) if len(frames) else -200.0
+
+
+def onset_ms(audio, at):
+    """When a note that is written at `at` is heard, in ms after it: the level's rise over what was there."""
+    _, rate, _ = audio
+    step = rate // 1000
+    window = np.abs(cut(audio, at - 0.1, at + 0.5)).max(axis=1)
+    envelope = window[: len(window) // step * step].reshape(-1, step).max(axis=1)
+    if len(envelope) < 550:
+        return None
+    before, peak = envelope[:80].max(), envelope[100:].max()
+    if peak < 4 * before + 1e-4:
+        return None
+    return float(np.argmax(envelope > before + 0.2 * (peak - before))) - 100
+
+
+def gaps(audio, start, stop):
+    """Stretches of digital silence of 0.2 ms or more inside a sounding passage: what a dropout leaves."""
+    _, rate, _ = audio
+    part = cut(audio, start, stop)
+    if len(part) == 0 or level_db(part) < -60:
+        return 0, 0.0
+    quiet = np.concatenate([[False], np.abs(part).max(axis=1) < 2**-22, [False]])
+    edges = np.flatnonzero(quiet[1:] != quiet[:-1]).reshape(-1, 2)
+    runs = edges[:, 1] - edges[:, 0]
+    runs = runs[runs >= rate // 5000]
+    return len(runs), float(runs.sum() / rate * 1000)
+
+
+def spectrum(frames, rate):
+    """The level per third of an octave, in dB."""
+    if len(frames) < 4096:
+        return None
+    size = 4096
+    blocks = [frames[i: i + size].mean(axis=1) * np.hanning(size) for i in range(0, len(frames) - size + 1, size // 2)]
+    power = np.mean([np.abs(np.fft.rfft(b)) ** 2 for b in blocks], axis=0)
+    frequency = np.fft.rfftfreq(size, 1 / rate)
+    edges = 60 * 2 ** (np.arange(26) / 3)
+    return np.array([10 * np.log10(power[(frequency >= a) & (frequency < b)].sum() + 1e-12) for a, b in zip(edges, edges[1:])])
+
+
+def distance(a, b):
+    """The mean difference of two spectra in dB, over the bands within 50 dB of the loudest."""
+    if a is None or b is None:
+        return None
+    used = np.maximum(a, b) > max(a.max(), b.max()) - 50
+    return float(np.abs(a - b)[used].mean())
+
+
+def chord(audio, slot):
+    return spectrum(cut(audio, slot * SLOT + 3.1, slot * SLOT + 4.4), audio[1])
+
+
+def total_gaps(session, name, slots):
+    count, ms = 0, 0.0
+    for audio in session.audio(name).values():
+        for slot in range(slots):
+            n, t = gaps(audio, slot * SLOT + 3.2, slot * SLOT + 4.4)
+            count, ms = count + n, ms + t
+    return count, ms
+
+
+class Report:
+    def __init__(self):
+        self.rows, self.checks = [], []
+
+    def value(self, name, text):
+        self.rows.append((name, text))
+
+    def check(self, name, passed, text):
+        self.checks.append((name, bool(passed), text))
+
+
+def analyse(session, args):
+    """The checks one version must pass by itself, and its measurements."""
+    report, slots = Report(), len(PATCHES) * 2
+    measures = session.measures()
+    report.check("session finishes and REAPER exits normally", session.finished,
+                 "yes" if session.finished else f"exit {session.exit}, {'; '.join(session.of('error')) or 'stopped early'}")
+    if args.format != "AU":
+        inside = [session.plugin.parent.as_posix() in f.replace("\\", "/") for f in session.of("fx_file")]
+        report.check("REAPER loaded the build under test", inside and all(inside), f"{sum(inside)}/{len(inside)}")
+
+    play = session.audio("play").get(0)
+    if play:
+        levels = [level_db(cut(play, s * SLOT + 3.1, s * SLOT + 4.4)) for s in range(slots)]
+        report.check("every patch sounds", min(levels) > -55, f"quietest {min(levels):.0f} dB")
+        report.check("nothing clips", np.abs(play[2]).max() < 0.999, f"peak {20 * np.log10(np.abs(play[2]).max() + 1e-9):.1f} dBFS")
+        n, ms = total_gaps(session, "play", slots)
+        report.check("no gaps while playing", n == 0, f"{n} ({ms:.0f} ms)")
+        times = [[onset_ms(play, s * SLOT + at) for at in (1, 2)] for s in range(slots)]
+        session.onsets = {(s, k): t for s, pair in enumerate(times) for k, t in enumerate(pair) if t is not None}
+        half = len(PATCHES)
+        spread = [abs(t - session.onsets[s + half, k]) for (s, k), t in session.onsets.items() if (s + half, k) in session.onsets]
+        report.check("a repeated note is heard at the same time", spread and max(spread) <= TIMING_MARGIN_MS,
+                     f"worst {max(spread):.0f} ms, {len(spread)} notes" if spread else "no note could be timed")
+        if session.onsets:
+            report.value("note heard after its written time (median)", f"{np.median(list(session.onsets.values())):.0f} ms")
+        session.chords = [chord(play, s) for s in range(slots)]
+        session.repeat = [distance(session.chords[s], session.chords[s + half]) or 0.0 for s in range(half)]
+        for name, limit in (("render_realtime", "export at real-time speed"), ("render_fast", "export at full speed")):
+            made = session.audio(name).get(0)
+            if not made:
+                report.check(f"{limit}: same sound, no gaps", False, "no file")
+                continue
+            n, ms = total_gaps(session, name, half)
+            worst = max((distance(chord(made, s), session.chords[s]) or 99) - session.repeat[s] for s in range(half))
+            report.check(f"{limit}: same sound, no gaps", n == 0 and worst <= SPECTRUM_MARGIN, f"{n} gaps ({ms:.0f} ms), {worst:+.1f} dB")
+    else:
+        report.check("every patch sounds", False, "no recording")
+
+    before, after = session.audio("before_save").get(0), session.audio("after_reopen").get(0)
+    if before and after:
+        apart = distance(*(spectrum(cut(a, 501.1, 502.9), a[1]) for a in (before, after)))
+        report.check("a reopened project sounds the same", apart is not None and apart <= SPECTRUM_MARGIN, f"{apart:.1f} dB apart")
+    else:
+        report.check("a reopened project sounds the same", False, "no recording")
+
+    four = session.audio("four")
+    if four:
+        n, ms = total_gaps(session, "four", 4)
+        quiet = min(level_db(cut(a, 3.1, 4.4)) for a in four.values())
+        report.check("four instances: all sound, no gaps", len(four) == 4 and n == 0 and quiet > -55, f"{len(four)} sound, {n} gaps ({ms:.0f} ms)")
+    if not args.no_editor and session.audio("editor"):
+        n, ms = total_gaps(session, "editor", 4)
+        report.check("editor open: no gaps", n == 0, f"{n} ({ms:.0f} ms)")
+
+    base = session.cpu_percent("without_plugin")
+    for phase, text in (("idle", "CPU, idle"), ("play", "CPU, playing"), ("editor", "CPU, playing with the editor open"), ("four", "CPU, four instances playing")):
+        used = session.cpu_percent(phase)
+        if used is not None:
+            report.value(text, f"{used - (base or 0):.0f}%")
+    for key, text in (("insert_seconds", "insert the plugin"), ("first_sound_seconds", "first ever start to first sound"), ("reopen_seconds", "reopened project to first sound")):
+        if key in measures:
+            report.value(text, f"{measures[key]:.1f} s")
+    if "render_fast_speed" in measures:
+        report.value("export at full speed", f"{measures['render_fast_speed']:.1f}x real time")
+    report.value("peak memory of REAPER", f"{session.peak_memory / 2**20:.0f} MB")
+    return report
+
+
+def compare(base, new):
+    """The checks of one version against the other: (name, passed, text)."""
+    if not (hasattr(base, "chords") and hasattr(new, "chords")):
+        return [("same sound as the released version", False, "a recording is missing")]
+    half = len(PATCHES)
+    worst = max((distance(new.chords[s], base.chords[s]) or 99) - max(base.repeat[s % half], new.repeat[s % half]) for s in range(2 * half))
+    late = [abs(t - base.onsets[k]) for k, t in new.onsets.items() if k in base.onsets]
+    return [
+        ("same sound as the released version", worst <= SPECTRUM_MARGIN, f"{worst:+.1f} dB beyond its own variation"),
+        ("notes come at the same time as in the released version", late and np.median(late) <= TIMING_MARGIN_MS, f"median {np.median(late):.0f} ms, worst {max(late):.0f} ms" if late else "none timed"),
+    ]
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--reaper", required=True)
+    parser.add_argument("--package", type=pathlib.Path, required=True)
+    parser.add_argument("--work", type=pathlib.Path, required=True)
+    parser.add_argument("--format", choices=["VST3", "CLAP", "AU"], default="VST3")
+    parser.add_argument("--block", type=int, default=128)
+    parser.add_argument("--rate", type=int, default=48000)
+    parser.add_argument("--timeout", type=int, default=1800)
+    parser.add_argument("--scan-cache", type=pathlib.Path)
+    parser.add_argument("--installed-au", action="store_true")
+    parser.add_argument("--no-editor", action="store_true")
+    parser.add_argument("versions", nargs="+", help="base=<folder> new=<folder>")
+    args = parser.parse_args()
+    args.work = args.work.resolve()
+
+    sessions, reports = {}, {}
+    for entry in args.versions:
+        version, _, folder = entry.partition("=")
+        print(f"{version}: {args.format}, {args.block} frames at {args.rate} Hz", flush=True)
+        sessions[version] = Session(version, pathlib.Path(folder).resolve(), args)
+        reports[version] = analyse(sessions[version], args)
+
+    versions = list(sessions)
+    lines = [f"### {args.format}, {args.block} frames, {args.rate} Hz", "", "| | " + " | ".join(versions) + " |", "|---|" + "---|" * len(versions)]
+    checks = {v: {n: (p, t) for n, p, t in reports[v].checks} for v in versions}
+    values = {v: dict(reports[v].rows) for v in versions}
+    failed = []
+    for name in dict.fromkeys(n for v in versions for n in checks[v]):
+        cells = [checks[v].get(name) for v in versions]
+        lines.append(f"| {name} | " + " | ".join("-" if c is None else ("ok, " if c[0] else "**FAILED**, ") + c[1] for c in cells) + " |")
+        if "new" in checks and name in checks["new"] and not checks["new"][name][0]:
+            shared = "base" in checks and name in checks["base"] and not checks["base"][name][0]
+            failed += [] if shared else [name]
+    for name in dict.fromkeys(n for v in versions for n in values[v]):
+        lines.append(f"| {name} | " + " | ".join(values[v].get(name, "-") for v in versions) + " |")
+    lines.append("")
+    if "base" in sessions and "new" in sessions:
+        for name, passed, text in compare(sessions["base"], sessions["new"]):
+            lines.append(f"- {'ok' if passed else '**FAILED**'}: {name} ({text})")
+            failed += [] if passed else [name]
+    lines.append(f"- {'New failures: ' + ', '.join(failed) if failed else 'No new failures'}")
+    text = "\n".join(lines) + "\n"
+    print("\n" + text)
+    if summary := os.environ.get("GITHUB_STEP_SUMMARY"):
+        with open(summary, "a", encoding="utf-8") as f:
+            f.write(text + "\n")
+    sys.exit(1 if failed else 0)
+
+
+if __name__ == "__main__":
+    main()
