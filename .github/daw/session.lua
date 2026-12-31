@@ -59,10 +59,23 @@ local function add_instrument(track)
   return r.time_precise() - start
 end
 
+-- An instrument track and, after it, a track that is fed by it and records it: REAPER does not play the
+-- notes of a track that records.
 local function new_track()
-  r.InsertTrackAtIndex(r.CountTracks(0), false)
-  return r.GetTrack(0, r.CountTracks(0) - 1)
+  local count = r.CountTracks(0)
+  r.InsertTrackAtIndex(count, false)
+  r.InsertTrackAtIndex(count + 1, false)
+  local track, recorder = r.GetTrack(0, count), r.GetTrack(0, count + 1)
+  r.CreateTrackSend(track, recorder)
+  r.SetMediaTrackInfo_Value(recorder, "B_MAINSEND", 0)
+  r.SetMediaTrackInfo_Value(recorder, "I_RECMODE", 3) -- its output in stereo, latency compensated
+  r.SetMediaTrackInfo_Value(recorder, "I_RECMON", 0)
+  return track
 end
+
+local function instruments() return r.CountTracks(0) // 2 end
+local function instrument(i) return r.GetTrack(0, 2 * i) end
+local function recorder(i) return r.GetTrack(0, 2 * i + 1) end
 
 local function stop() r.Main_OnCommand(40667, 0) end -- stop, save all recorded media
 
@@ -72,8 +85,8 @@ local function until_ready(seconds)
   r.Main_OnCommand(1007, 0)
   local took = wait_for("the first sound", seconds, function()
     if r.GetPlayPosition() > PROBE + 170 then r.SetEditCurPos(PROBE, false, true) end
-    for i = 0, r.CountTracks(0) - 1 do
-      if r.Track_GetPeakInfo(r.GetTrack(0, i), 0) < 0.001 then return false end
+    for i = 0, instruments() - 1 do
+      if r.Track_GetPeakInfo(instrument(i), 0) < 0.03 then return false end
     end
     return true
   end)
@@ -82,14 +95,9 @@ local function until_ready(seconds)
   return took
 end
 
--- Record every track's output, in real time, from project time `from` for `length` seconds.
+-- Record every instrument, in real time, from project time `from` for `length` seconds.
 local function record(name, from, length)
-  for i = 0, r.CountTracks(0) - 1 do
-    local track = r.GetTrack(0, i)
-    r.SetMediaTrackInfo_Value(track, "I_RECMODE", 3) -- stereo output, latency compensated
-    r.SetMediaTrackInfo_Value(track, "I_RECMON", 0)
-    r.SetMediaTrackInfo_Value(track, "I_RECARM", 1)
-  end
+  for i = 0, instruments() - 1 do r.SetMediaTrackInfo_Value(recorder(i), "I_RECARM", 1) end
   local before = r.GetUnderrunTime()
   r.SetEditCurPos(from, false, false)
   log("begin", name)
@@ -98,24 +106,20 @@ local function record(name, from, length)
   log("end", name)
   stop()
   if r.GetUnderrunTime() ~= before then log("host_underrun", name) end
-  for i = 0, r.CountTracks(0) - 1 do
-    local track = r.GetTrack(0, i)
-    for k = r.CountTrackMediaItems(track) - 1, 0, -1 do
-      local item = r.GetTrackMediaItem(track, k)
-      local take = r.GetActiveTake(item)
-      if not r.TakeIsMIDI(take) then
-        local file = r.GetMediaSourceFileName(r.GetMediaItemTake_Source(take))
-        log("audio", table.concat({ name, i, r.GetMediaItemInfo_Value(item, "D_POSITION"), file }, "|"))
-        r.DeleteTrackMediaItem(track, item)
-      end
-    end
+  for i = 0, instruments() - 1 do
+    local track = recorder(i)
+    local item = r.GetTrackMediaItem(track, 0)
+    if not item then error("nothing was recorded") end
+    local file = r.GetMediaSourceFileName(r.GetMediaItemTake_Source(r.GetActiveTake(item)))
+    log("audio", table.concat({ name, i, r.GetMediaItemInfo_Value(item, "D_POSITION"), file }, "|"))
+    r.DeleteTrackMediaItem(track, item)
     r.SetMediaTrackInfo_Value(track, "I_RECARM", 0)
   end
 end
 
 local function open(path)
   r.Main_openProject("noprompt:" .. path)
-  if r.CountTracks(0) ~= 1 or r.TrackFX_GetCount(r.GetTrack(0, 0)) ~= 1 then
+  if instruments() ~= 1 or r.TrackFX_GetCount(r.GetTrack(0, 0)) ~= 1 then
     error("the reopened project has lost its track or plugin")
   end
 end
@@ -160,6 +164,8 @@ local function session()
   r.GetSetProjectInfo(0, "PROJECT_SRATE_USE", 1, true)
   local track = new_track()
   add_score(track)
+  local saved = out .. "session.rpp"
+  r.Main_SaveProjectEx(0, saved, 0) -- the recordings go next to it
   wait(3)
   local _, block = r.GetAudioDeviceInfo("BSIZE")
   local _, rate = r.GetAudioDeviceInfo("SRATE")
@@ -187,7 +193,6 @@ local function session()
 
   log("step", "save and reopen")
   wait(8)
-  local saved = out .. "session.rpp"
   r.Main_SaveProjectEx(0, saved, 0)
   open(saved)
   log("measure", "reopen_seconds|" .. until_ready(120))
@@ -209,9 +214,9 @@ local function session()
 
   log("step", "remove and insert again")
   for _ = 1, 3 do
-    for i = 0, r.CountTracks(0) - 1 do r.TrackFX_Delete(r.GetTrack(0, i), 0) end
+    for i = 0, instruments() - 1 do r.TrackFX_Delete(instrument(i), 0) end
     wait(0.5)
-    for i = 0, r.CountTracks(0) - 1 do add_instrument(r.GetTrack(0, i)) end
+    for i = 0, instruments() - 1 do add_instrument(instrument(i)) end
     wait(0.5)
   end
   until_ready(120)
