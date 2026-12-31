@@ -95,9 +95,9 @@ fn type_stepper(ui: &mut egui::Ui, id: &str, pos: Pos2, st: &mut CardUiState, ac
     let inc = Rect::from_center_size(Pos2::new(num_x + w + 28.0, pos.y), Vec2::new(40.0, 72.0));
     let num_hit = Rect::from_min_max(Pos2::new(num_x - 8.0, pos.y - 48.0), Pos2::new(num_x + w + 8.0, pos.y + 48.0));
 
-    let dec_resp = ui.interact(dec, ui.id().with(("vc2_fx_dec", id)), egui::Sense::click());
-    let inc_resp = ui.interact(inc, ui.id().with(("vc2_fx_inc", id)), egui::Sense::click());
-    let num_resp = ui.interact(num_hit, ui.id().with(("vc2_fx_num", id)), egui::Sense::click());
+    let dec_resp = ui.interact(dec, ui.scope_id().with(("vc2_fx_dec", id)), egui::Sense::click());
+    let inc_resp = ui.interact(inc, ui.scope_id().with(("vc2_fx_inc", id)), egui::Sense::click());
+    let num_resp = ui.interact(num_hit, ui.scope_id().with(("vc2_fx_num", id)), egui::Sense::click());
 
     let col = |hot: bool| if hot { theme::INK } else { theme::INK_SEC };
     kit::draw_chevron(&painter, dec.center(), -1, col(dec_resp.hovered()));
@@ -140,7 +140,7 @@ mod tests {
     fn stepper_frame(s: &mut Screen, st: &mut CardUiState, actions: &mut Vec<NativeAction>, events: Vec<nih_plug_egui::egui::Event>, modifiers: Modifiers) -> egui::Id {
         let mut root = None;
         s.frame(events, modifiers, |ui| {
-            root = Some(ui.id());
+            root = Some(ui.scope_id());
             type_stepper(ui, "mfx", Pos2::new(100.0, 100.0), st, actions, &params::MFX_TYPE);
         });
         root.expect("the stepper was drawn")
@@ -150,7 +150,7 @@ mod tests {
     fn wheel_up_at(at: Pos2) -> Vec<nih_plug_egui::egui::Event> {
         vec![
             nih_plug_egui::egui::Event::PointerMoved(at),
-            nih_plug_egui::egui::Event::MouseWheel { unit: nih_plug_egui::egui::MouseWheelUnit::Line, delta: nih_plug_egui::egui::Vec2::new(0.0, 1.0), modifiers: Modifiers::NONE },
+            nih_plug_egui::egui::Event::MouseWheel { unit: nih_plug_egui::egui::MouseWheelUnit::Line, delta: nih_plug_egui::egui::Vec2::new(0.0, 1.0), modifiers: Modifiers::NONE, phase: nih_plug_egui::egui::TouchPhase::Move, source: nih_plug_egui::egui::MouseWheelSource::Unknown },
         ]
     }
 

@@ -42,7 +42,7 @@ fn structure_picker(ui: &mut egui::Ui, content: Rect, st: &mut CardUiState, acti
     for s in 0..7 {
         let cx = content.left() + slot * (s as f32 + 0.5);
         let rect = Rect::from_center_size(Pos2::new(cx, cy), Vec2::new(slot, 80.0));
-        let resp = ui.interact(rect, ui.id().with(("vc1_struct", s)), Sense::click());
+        let resp = ui.interact(rect, ui.scope_id().with(("vc1_struct", s)), Sense::click());
         let sel = s == cur;
         let col = if sel {
             theme::ACCENT

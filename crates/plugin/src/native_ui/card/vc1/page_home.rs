@@ -51,7 +51,7 @@ fn hero(ui: &mut egui::Ui, content: Rect, st: &mut CardUiState, actions: &mut Ve
     // The program number types in by double-click, and Enter sends that program as a program change.
     let number = program_label(st.vc1.program);
     let number_at = kit::numeral_rect(&painter, Pos2::new(num_x, mid), Align2::CENTER_CENTER, &number, 128.0);
-    let number_resp = ui.interact(number_at, ui.id().with("vc1_program_num"), Sense::click());
+    let number_resp = ui.interact(number_at, ui.scope_id().with("vc1_program_num"), Sense::click());
     let read = |t: &str| typed::read(t, 0, 63, &|v: i32| program_label(v as u8));
     let entry = typed::name_entry(ui, &number_resp, number_at, &number, &read, false);
     if let Some(v) = entry.value {
@@ -66,7 +66,7 @@ fn hero(ui: &mut egui::Ui, content: Rect, st: &mut CardUiState, actions: &mut Ve
 
     for (dir, cx, step) in [(-1_i8, left + 12.0, 63_u8), (1, num_x + 120.0, 1)] {
         let rect = Rect::from_center_size(Pos2::new(cx, mid), Vec2::new(40.0, 72.0));
-        let resp = ui.interact(rect, ui.id().with(("vc1_program", dir)), Sense::click());
+        let resp = ui.interact(rect, ui.scope_id().with(("vc1_program", dir)), Sense::click());
         let color = if resp.hovered() { theme::INK } else { theme::INK_SEC };
         kit::draw_chevron(&painter, rect.center(), dir, color);
         if resp.clicked() {
@@ -112,7 +112,7 @@ fn lane(ui: &mut egui::Ui, content: Rect, st: &mut CardUiState, actions: &mut Ve
     for (k, pcm) in [P1_PCM[s], P2_PCM[s]].into_iter().enumerate() {
         let c = Pos2::new(x0 + 112.0 * k as f32, cy);
         let sounds = mute & (1 << k) != 0;
-        let resp = ui.interact(Rect::from_center_size(c, Vec2::splat(44.0)), ui.id().with(("vc1_mute", tone, k)), Sense::click());
+        let resp = ui.interact(Rect::from_center_size(c, Vec2::splat(44.0)), ui.scope_id().with(("vc1_mute", tone, k)), Sense::click());
         if resp.clicked() {
             st.set(actions, common + 0x2E, mute ^ (1 << k));
         }
@@ -204,7 +204,7 @@ mod tests {
     fn hero_frame(s: &mut Screen, st: &mut CardUiState, actions: &mut Vec<NativeAction>, events: Vec<nih_plug_egui::egui::Event>) -> egui::Id {
         let mut root = None;
         s.frame(events, Modifiers::NONE, |ui| {
-            root = Some(ui.id());
+            root = Some(ui.scope_id());
             hero(ui, content(), st, actions);
         });
         root.expect("the hero was drawn")

@@ -31,7 +31,7 @@ pub fn draw_picker_overlay(
 ) {
     let mut close = false;
     let mut chosen: Option<u16> = None;
-    egui::Area::new(ui.id().with("picker_layer"))
+    egui::Area::new(ui.scope_id().with("picker_layer"))
         .order(egui::Order::Foreground)
         .fixed_pos(body_rect.min)
         .movable(false)
@@ -64,7 +64,7 @@ fn picker_layer(
 ) {
     // Scrim backdrop: it takes drags and clicks over the whole body. Registered before the dialog's own
     // widgets, so those win on the dialog's area.
-    let scrim = ui.interact(body_rect, ui.id().with("picker_scrim"), Sense::click_and_drag());
+    let scrim = ui.interact(body_rect, ui.scope_id().with("picker_scrim"), Sense::click_and_drag());
     ui.painter().rect_filled(body_rect, CornerRadius::ZERO, with_alpha(theme::VOID, 220));
 
     let modal = body_rect.shrink2(Vec2::new(48.0, 26.0));
@@ -82,7 +82,7 @@ fn picker_layer(
     let _ = zerosize_ui::paint_tracked(ui.painter(), Pos2::new(hdr.left() + PAD, hdr.center().y), Align2::LEFT_CENTER, &title, Type::BUTTON, theme::INK);
 
     let close_r = Rect::from_center_size(Pos2::new(hdr.right() - PAD - CLOSE_W / 2.0, hdr.center().y), Vec2::new(CLOSE_W, metrics::BUTTON_H));
-    let close_resp = ui.interact(close_r, ui.id().with("picker_close"), Sense::click());
+    let close_resp = ui.interact(close_r, ui.scope_id().with("picker_close"), Sense::click());
     let close_color = if close_resp.hovered() { theme::INK } else { theme::INK_SEC };
     Icon::Close.paint(ui.painter(), close_r.center(), close_color);
     let click_in_dialog = scrim.interact_pointer_pos().is_some_and(|p| modal.contains(p));
@@ -97,7 +97,7 @@ fn picker_layer(
     let mut s_ui = ui.new_child(egui::UiBuilder::new().max_rect(search_r.shrink2(Vec2::new(PAD, metrics::SPACE_2))));
     s_ui.add(
         egui::TextEdit::singleline(&mut state.picker_search)
-            .frame(false)
+            .frame(egui::Frame::NONE)
             .font(Type::VALUE_SM.font())
             .hint_text("Filter…")
             .text_color(theme::INK)
@@ -136,7 +136,7 @@ fn picker_layer(
                     for (c, cell_item) in cells.iter().enumerate() {
                         let Some((val, lbl)) = cell_item else { continue };
                         let cell = Rect::from_min_size(Pos2::new(rr.left() + c as f32 * (col_w + CELL_GAP), rr.top() + 2.0), Vec2::new(col_w, row_h - 4.0));
-                        let resp = ui.interact(cell, ui.id().with(("pick_it", *val)), Sense::click());
+                        let resp = ui.interact(cell, ui.scope_id().with(("pick_it", *val)), Sense::click());
                         let sel = *val == current;
                         if resp.hovered() || sel {
                             ui.painter().rect_filled(cell, CornerRadius::same(2), if sel { theme::ELEVATED } else { theme::HOVER });

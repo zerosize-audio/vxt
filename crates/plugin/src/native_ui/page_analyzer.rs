@@ -230,7 +230,7 @@ fn control_row(
 
 /// LIVE: a capsule with an ACCENT dot while the analysis follows the output, a hollow dot when frozen.
 fn live_pill(ui: &egui::Ui, rect: Rect, page: &mut PageState) {
-    let resp = ui.interact(rect, ui.id().with("live"), Sense::click());
+    let resp = ui.interact(rect, ui.scope_id().with("live"), Sense::click());
     if resp.clicked() {
         page.live = !page.live;
     }
@@ -275,7 +275,7 @@ fn edge_row(ui: &egui::Ui, rect: Rect, lay: &Layout, analyzer: &mut Analyzer) {
 /// A caption on a control row: INK with an ACCENT underline when `on`, otherwise muted (brighter
 /// under the pointer). Returns `true` when it is clicked.
 fn option(ui: &egui::Ui, origin: Pos2, hit: Rect, key: &'static str, text: &str, on: bool) -> bool {
-    let resp = ui.interact(hit, ui.id().with(key), Sense::click());
+    let resp = ui.interact(hit, ui.scope_id().with(key), Sense::click());
     let color = if on || resp.hovered() {
         theme::INK
     } else {
@@ -629,11 +629,11 @@ mod tests {
                 predicted_dt: 1.0 / 60.0,
                 ..Default::default()
             };
-            let _ = self.ctx.run(raw, |ctx| {
+            self.ctx.run_ui(raw, |ui| {
                 egui::CentralPanel::default()
                     .frame(egui::Frame::NONE)
-                    .show(ctx, |ui| draw(ui, page_rect(), analyzer, page));
-            });
+                    .show(ui, |ui| draw(ui, page_rect(), analyzer, page));
+            }).drop_without_applying_deltas();
         }
 
         /// A primary click at `at`: the pointer rests there, then presses and releases.
@@ -788,10 +788,10 @@ mod tests {
             screen_rect: Some(Rect::from_min_size(Pos2::ZERO, SCREEN)),
             ..Default::default()
         };
-        let _ = ctx.run(raw, |ctx| {
+        ctx.run_ui(raw, |ui| {
             egui::CentralPanel::default()
                 .frame(egui::Frame::NONE)
-                .show(ctx, |ui| {
+                .show(ui, |ui| {
                     let painter = ui.painter();
                     let x1 = track_x1(painter);
                     for text in ["-0.0 DB", "-20.4 DB", "-119.9 DB", "-INF DB"] {
@@ -802,6 +802,6 @@ mod tests {
                         );
                     }
                 });
-        });
+        }).drop_without_applying_deltas();
     }
 }

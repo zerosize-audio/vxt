@@ -99,7 +99,7 @@ fn split_keyboard(ui: &mut egui::Ui, content: Rect, st: &mut CardUiState, action
 
     let split = p::K_SPLIT.at(PATCH_BASE);
     let raw = i32::from(st.value(&split));
-    let resp = ui.interact(kb, ui.id().with("vc1_split"), Sense::click_and_drag());
+    let resp = ui.interact(kb, ui.scope_id().with("vc1_split"), Sense::click_and_drag());
     let mut shown = raw;
     if (resp.dragged() || resp.clicked())
         && let Some(ptr) = ui.input(|i| i.pointer.interact_pos())

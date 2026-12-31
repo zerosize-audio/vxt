@@ -302,9 +302,9 @@ impl Sounds {
     }
 
     /// Open `dialog`, made by `make`.
-    fn open(&mut self, dialog: Dialog, make: impl FnOnce() -> PickManyFuture + Send + 'static) {
+    fn open(&mut self, dialog: Dialog, make: impl FnOnce() -> PickManyFuture) {
         self.begin();
-        open_dialog(&self.dialog, move || (dialog, make()));
+        open_dialog(&self.dialog, || (dialog, make()));
     }
 }
 
@@ -1270,7 +1270,7 @@ fn menu<T: Copy>(ctx: &egui::Context, id: &str, open: &mut Option<egui::Rect>, i
     const ROW: f32 = 36.0;
     let button = (*open)?;
     let mut chosen = None;
-    let area = egui::Area::new(egui::Id::new(id))
+    let area = egui::Area::new(egui::Id::unique(id))
         .order(egui::Order::Foreground)
         .fixed_pos(button.left_bottom() + Vec2::new(0.0, 3.0))
         .show(ctx, |ui| {
@@ -1281,7 +1281,7 @@ fn menu<T: Copy>(ctx: &egui::Context, id: &str, open: &mut Option<egui::Rect>, i
             for (i, (label, choice)) in items.iter().enumerate() {
                 let item = egui::Rect::from_min_size(egui::pos2(rect.min.x + 2.0, top), Vec2::new(rect.width() - 4.0, ROW));
                 top += ROW;
-                let response = ui.interact(item, ui.id().with(i), Sense::click());
+                let response = ui.interact(item, ui.scope_id().with(i), Sense::click());
                 if response.hovered() {
                     ui.painter().rect_filled(item, egui::CornerRadius::same(3), theme::CARD_HEADER);
                 }

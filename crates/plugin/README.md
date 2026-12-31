@@ -207,6 +207,20 @@ Changes (search for "Patched in by vxt-plugin" or "vxt-plugin" in `vendor/`):
   names its elided lifetimes, `src/win/drop_target.rs` allows the Windows API parameter names, and
   `vendor/nih_plug_egui/src/widgets/param_slider.rs` types a float literal.
 
+The egui 0.37 port and the window sizing:
+
+- `vendor/egui-baseview/src/window.rs`: each frame runs through `Context::run_ui`, which lays a discarded
+  pass out again itself. An `InnerSize` command is in egui's zoomed points, and only a frame's last one
+  is used. A frame with texture changes is painted even if nothing asked for a repaint. Modifier keys
+  reach egui as `ModifiersChanged` events. Resizing and dragging past the window's edge are the UI
+  kit's (`zerosize_ui::window`), so nothing here holds the pointer back.
+- `vendor/baseview/src/x11/window.rs`, `Cargo.toml`: `has_focus` and `focus` use `zerosize-x11`, and
+  `vendor/egui-baseview` takes the keyboard when a text field becomes active on Linux as on macOS.
+- `vendor/baseview/src/x11/keyboard.rs`: Alt, Num Lock and Meta are read from the X modifier masks. Upstream
+  reads mouse button masks, so on Linux every release of the left button came with Alt held.
+- The `wgpu` renderer is not used and not built. Its texture upload follows egui 0.37, but its `wgpu`
+  version does not match `egui-wgpu` 0.37.
+
 Not verified in VCV (the user's check): that VCV's interface survives the editor being closed and
 reopened. The standalone opens and runs without errors (`--backend dummy`); a window open and close
 through the GUI was not automated.

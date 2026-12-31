@@ -37,7 +37,7 @@ pub(super) fn caption(painter: &egui::Painter, pos: Pos2, align: Align2, text: &
 
 /// The rect `style` text takes when drawn as `text` at `pos` with `align`, without drawing it.
 pub(super) fn text_box(painter: &egui::Painter, pos: Pos2, align: Align2, text: &str, style: zerosize_ui::Type) -> Rect {
-    let height = painter.fonts(|f| f.row_height(&zerosize_ui::text::resolve(f, style.font())));
+    let height = painter.fonts_mut(|f| f.row_height(&zerosize_ui::text::resolve(f, style.font())));
     align.anchor_size(pos, Vec2::new(zerosize_ui::tracked_width(painter, style, text), height))
 }
 
@@ -111,7 +111,7 @@ pub(super) struct Drag {
 
 /// The key of a numeric control's typed-value field: the one [`drag_value`] checks for `id_salt`.
 pub(crate) fn drag_key(ui: &egui::Ui, id_salt: &str) -> egui::Id {
-    ui.id().with(("drag_value", id_salt)).with("typed")
+    ui.scope_id().with(("drag_value", id_salt)).with("typed")
 }
 
 /// The text a numeric control shows for `v`: `+` on positive values of a signed control.
@@ -248,7 +248,7 @@ pub(super) fn env_well(ui: &mut egui::Ui, id: &str, rect: Rect, state: &mut Nati
 /// or scrolled while that field is open. Drags are accumulated in egui memory so small moves add up.
 /// Shift makes the drag finer.
 pub(super) fn drag_value(ui: &egui::Ui, id_salt: &str, rect: Rect, value: i32, min: i32, max: i32, default: i32) -> Drag {
-    let resp = ui.interact(rect, ui.id().with(("drag_value", id_salt)), Sense::click_and_drag());
+    let resp = ui.interact(rect, ui.scope_id().with(("drag_value", id_salt)), Sense::click_and_drag());
     let acc_id = resp.id.with("acc");
     let double_clicked = resp.double_clicked() && !ui.input(|i| i.modifiers.alt);
     let mut next = None;
@@ -276,13 +276,7 @@ pub(super) fn drag_value(ui: &egui::Ui, id_salt: &str, rect: Rect, value: i32, m
             }
         }
         if resp.hovered() {
-            let scroll = ui.input_mut(|i| {
-                let s = i.smooth_scroll_delta.y;
-                if s.abs() > 0.01 {
-                    i.smooth_scroll_delta.y = 0.0;
-                }
-                s
-            });
+            let scroll = crate::native_ui::kit::wheel(ui);
             if scroll.abs() > 0.5 {
                 let stepped = (value + if scroll > 0.0 { 1 } else { -1 }).clamp(min, max);
                 if stepped != value {

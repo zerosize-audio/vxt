@@ -502,7 +502,7 @@ pub fn draw(ui: &mut egui::Ui, rect: Rect, state: &mut NativeUiState, _catalog: 
 
     // Brush row: the brush (TIE and REST while STEP REC is on), REAL REC, STEP REC, CLEAR LINE and
     // CLEAR ALL.
-    let brush: Brush = ctx.data(|d| d.get_temp(Id::new(BRUSH))).unwrap_or(Brush::Value(127));
+    let brush: Brush = ctx.data(|d| d.get_temp(Id::unique(BRUSH))).unwrap_or(Brush::Value(127));
     let brush_sel = match brush {
         Brush::Tie => 5,
         Brush::Value(v) => BRUSH_VALUES.iter().position(|&b| b == v).unwrap_or(4),
@@ -526,7 +526,7 @@ pub fn draw(ui: &mut egui::Ui, rect: Rect, state: &mut NativeUiState, _catalog: 
         }
     } else if let Some(i) = kit::segment(ui, "arp_brush", brush_origin, &BRUSH_LABELS, brush_sel, Type::SEGMENT) {
         let new = if i == 5 { Brush::Tie } else { Brush::Value(BRUSH_VALUES[i]) };
-        ctx.data_mut(|d| d.insert_temp(Id::new(BRUSH), new));
+        ctx.data_mut(|d| d.insert_temp(Id::unique(BRUSH), new));
     }
     let clr_right = res_origin.x - 48.0;
     let line_rect = Rect::from_min_size(Pos2::new(clr_right - 2.0 * CLEAR_W - 16.0, top + BRUSH_Y - 18.0), Vec2::new(CLEAR_W, 36.0));
@@ -538,7 +538,7 @@ pub fn draw(ui: &mut egui::Ui, rect: Rect, state: &mut NativeUiState, _catalog: 
     let real_rect = Rect::from_min_size(Pos2::new(step_rect.left() - REC_GAP - REC_W, top + BRUSH_Y - 18.0), rec_size);
     ctx.data_mut(|d| {
         d.insert_temp(
-            Id::new(REC_LAYOUT),
+            Id::unique(REC_LAYOUT),
             RecLayout {
                 real: real_rect,
                 step: step_rect,
@@ -561,7 +561,7 @@ pub fn draw(ui: &mut egui::Ui, rect: Rect, state: &mut NativeUiState, _catalog: 
     }
     // CLEAR LINE clears the line of the last step pressed on the grid (of this patch); with none
     // pressed it is muted and inert.
-    let target = clear_line_target(ctx.data(|d| d.get_temp::<LastPress>(Id::new(LAST_PRESS))), state.local.patch_num);
+    let target = clear_line_target(ctx.data(|d| d.get_temp::<LastPress>(Id::unique(LAST_PRESS))), state.local.patch_num);
     let line_label = target.map_or_else(|| "CLEAR LINE".to_owned(), |l| format!("CLEAR LINE {}", l + 1));
     if kit::outline_button(ui, "arp_clr_line", line_rect, &line_label, target.is_some())
         && let Some(line) = target
@@ -570,7 +570,7 @@ pub fn draw(ui: &mut egui::Ui, rect: Rect, state: &mut NativeUiState, _catalog: 
         state.emit(actions, bytes);
     }
     if kit::outline_button(ui, "arp_clr_all", all_rect, "CLEAR ALL", true) {
-        ctx.data_mut(|d| d.insert_temp(Id::new(CONFIRM), true));
+        ctx.data_mut(|d| d.insert_temp(Id::unique(CONFIRM), true));
     }
     confirm_clear(&ctx, all_rect, state, actions);
     painter.line_segment(
@@ -583,7 +583,7 @@ pub fn draw(ui: &mut egui::Ui, rect: Rect, state: &mut NativeUiState, _catalog: 
     // STEP REC: a click on the step-number strip above the grid moves the cursor to its column.
     let strip_top = grid_rect.top() - STEP_ROW_H;
     let strip = Rect::from_min_max(Pos2::new(grid_rect.left(), strip_top), Pos2::new(grid_rect.right(), grid_rect.top()));
-    let strip_resp = ui.interact(strip, Id::new("arp_step_row"), Sense::click());
+    let strip_resp = ui.interact(strip, Id::unique("arp_step_row"), Sense::click());
     if strip_resp.clicked()
         && let Some(at) = strip_resp.interact_pointer_pos()
         && let Some(rec) = state.arp_rec.as_mut()
@@ -816,7 +816,7 @@ fn draw_header(
     // NOTE or CTRL: one plain word, clicked to switch the line's kind.
     let word = if l.ctrl { "CTRL" } else { "NOTE" };
     let word_rect = Rect::from_min_size(Pos2::new(x0 + 40.0, cy - 8.0), Vec2::new(40.0, 16.0));
-    let resp = ui.interact(word_rect, Id::new(("arp_kind", line)), egui::Sense::click());
+    let resp = ui.interact(word_rect, Id::unique(("arp_kind", line)), egui::Sense::click());
     let color = if resp.hovered() || l.ctrl { theme::INK } else { theme::INK_SEC };
     let _ = paint_tracked(painter, word_rect.left_center(), Align2::LEFT_CENTER, word, Type::SUBLABEL, color);
     if resp.clicked() {
@@ -851,7 +851,7 @@ fn draw_header(
 /// The CLEAR ALL confirmation: a popover under the button, with CLEAR ALL to go ahead and CANCEL or
 /// Escape to back out.
 fn confirm_clear(ctx: &egui::Context, button: Rect, state: &mut NativeUiState, actions: &mut Vec<NativeAction>) {
-    let key = Id::new(CONFIRM);
+    let key = Id::unique(CONFIRM);
     if !ctx.data(|d| d.get_temp::<bool>(key)).unwrap_or(false) {
         return;
     }
@@ -908,18 +908,18 @@ fn grid_event(state: &mut NativeUiState, ctx: &egui::Context, brush: Brush, even
     let current = state.local.arp.lines[line].steps[step];
     let bytes = match event {
         GridEvent::Press { .. } => {
-            let last = ctx.data(|d| d.get_temp::<LastPress>(Id::new(LAST_PRESS)));
+            let last = ctx.data(|d| d.get_temp::<LastPress>(Id::unique(LAST_PRESS)));
             let (byte, press) = press_result(last, line, step, current, brush, ctrl, now, state.local.patch_num);
-            ctx.data_mut(|d| d.insert_temp(Id::new(LAST_PRESS), press));
+            ctx.data_mut(|d| d.insert_temp(Id::unique(LAST_PRESS), press));
             let stroke = Stroke {
                 place: stroke_for_press(current, brush),
                 patch: state.local.patch_num,
             };
-            ctx.data_mut(|d| d.insert_temp(Id::new(STROKE), stroke));
+            ctx.data_mut(|d| d.insert_temp(Id::unique(STROKE), stroke));
             (byte != current).then(|| write_arp(state, ArpField::Step(line, step), i32::from(byte)))
         }
         GridEvent::Paint { .. } => {
-            let stroke = ctx.data(|d| d.get_temp::<Stroke>(Id::new(STROKE)));
+            let stroke = ctx.data(|d| d.get_temp::<Stroke>(Id::unique(STROKE)));
             stroke.and_then(|s| paint_bytes(state, s, line, step))
         }
         GridEvent::Scroll { delta, .. } => {
@@ -1290,7 +1290,7 @@ mod tests {
 
     /// The REC and TIE / REST buttons the last frame laid out.
     fn rec_layout(s: &Screen) -> RecLayout {
-        s.ctx.data(|d| d.get_temp(Id::new(REC_LAYOUT))).expect("the page laid out its REC buttons")
+        s.ctx.data(|d| d.get_temp(Id::unique(REC_LAYOUT))).expect("the page laid out its REC buttons")
     }
 
     /// The centre of step `col`'s number on the step-number row above the grid.

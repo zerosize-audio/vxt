@@ -150,11 +150,12 @@ mod tests {
                         screen_rect: Some(Rect::from_min_size(Pos2::ZERO, crate::native_ui::CANVAS)),
                         ..Default::default()
                     };
-                    let out = ctx.run(raw, |ctx| {
-                        egui::CentralPanel::default().frame(egui::Frame::NONE).show(ctx, |ui| {
+                    let mut out = ctx.run_ui(raw, |ui| {
+                        egui::CentralPanel::default().frame(egui::Frame::NONE).show(ui, |ui| {
                             let _ = super::super::draw(ui, Rect::from_min_size(Pos2::ZERO, crate::native_ui::CANVAS), &mut st, true, false);
                         });
                     });
+                    out.textures_delta.clear();
                     assert!(!out.shapes.is_empty(), "page {name} tone {tone} partial {partial} produced no shapes");
                 }
             }

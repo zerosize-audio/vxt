@@ -194,7 +194,7 @@ fn controller_value(engine: [u8; 5], c: Controller) -> u8 {
 /// One controller as a mini ring with its caption and value beside it. A drag, scroll, typed value or
 /// Alt-click queues the gesture's edits. Double-click to type, Alt-click to reset.
 fn controller_ring(ui: &mut egui::Ui, cv: &Canvas, actions: &mut Vec<NativeAction>, c: Controller, name: &str, x: f32, engine: u8) {
-    let id = ui.id().with(("mx_ctl", name));
+    let id = ui.scope_id().with(("mx_ctl", name));
     let running: Option<u8> = get_temp(ui, id);
     let pressed = ui.input(|i| i.pointer.primary_down());
     let ring = Rect::from_center_size(cv.at(x, RING_Y), Vec2::splat(RingSize::Mini.diameter()));
@@ -247,7 +247,7 @@ fn ring_gesture(c: Controller, running: Option<u8>, changed: Option<u8>, pressed
 /// the dot, clamped to the square; releasing it returns the pad to the centre unless Pad Hold is on.
 fn xy_pad(ui: &mut egui::Ui, cv: &Canvas, actions: &mut Vec<NativeAction>, hold: bool, engine: (u8, u8)) {
     let square = Rect::from_min_max(cv.at(PAD_TL.0, PAD_TL.1), cv.at(PAD_BR.0, PAD_BR.1));
-    let id = ui.id().with("mx_pad");
+    let id = ui.scope_id().with("mx_pad");
     let resp = ui.interact(square, id, Sense::click_and_drag());
     let running: Option<(u8, u8)> = get_temp(ui, id);
     let down = resp.is_pointer_button_down_on();
@@ -318,7 +318,9 @@ fn get_temp<T: Clone + Send + Sync + 'static>(ui: &egui::Ui, id: egui::Id) -> Op
 /// Keep `value` in egui's memory for the widget `id`, or forget it when `None`.
 fn set_temp<T: Clone + Send + Sync + 'static>(ui: &egui::Ui, id: egui::Id, value: Option<T>) {
     ui.data_mut(|d| match value {
-        Some(v) => d.insert_temp(id, v),
+        Some(v) => {
+            d.insert_temp(id, v);
+        }
         None => d.remove::<T>(id),
     });
 }
@@ -328,7 +330,7 @@ fn set_temp<T: Clone + Send + Sync + 'static>(ui: &egui::Ui, id: egui::Id, value
 fn source_cell(ui: &mut egui::Ui, cv: &Canvas, state: &mut NativeUiState, actions: &mut Vec<NativeAction>, row: Row, source: u8) {
     let (short, words) = label_text(matrix_labels::source(source));
     let hit = Rect::from_min_max(cv.at(SOURCE_X - 6.0, row.yc - 22.0), cv.at(SOURCE_X + SOURCE_LABEL_W, row.yc + 22.0));
-    let resp = ui.interact(hit, ui.id().with(("mx_source", row.slot)), Sense::click());
+    let resp = ui.interact(hit, ui.scope_id().with(("mx_source", row.slot)), Sense::click());
     let at = cv.text_rect(SOURCE_X, row.yc - 3.0, SHORT, short);
     let last = i32::try_from(matrix_labels::SOURCES.len() - 1).unwrap_or(0);
     let read = |t: &str| typed::read(t, 0, last, &|v: i32| matrix_labels::SOURCES[v as usize].short.to_owned());
@@ -397,7 +399,7 @@ fn dest_cell(ui: &mut egui::Ui, cv: &Canvas, state: &mut NativeUiState, actions:
     let off = row.off || label.is_some_and(|l| l.group == Group::Off);
     let x = DEST_RING_X[d] + DEST_LABEL_DX;
     let hit = Rect::from_min_max(cv.at(x - 6.0, row.yc - 22.0), cv.at(x + DEST_LABEL_W, row.yc + 22.0));
-    let resp = ui.interact(hit, ui.id().with(("mx_dest", row.slot, d)), Sense::click());
+    let resp = ui.interact(hit, ui.scope_id().with(("mx_dest", row.slot, d)), Sense::click());
     let at = cv.text_rect(x, row.yc - 3.0, SHORT, short);
     let last = i32::try_from(matrix_labels::DESTS.len() - 1).unwrap_or(0);
     let read = |t: &str| typed::read(t, 0, last, &|v: i32| matrix_labels::DESTS[v as usize].short.to_owned());

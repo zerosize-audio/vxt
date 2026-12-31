@@ -27,7 +27,7 @@ pub(crate) fn panel(ui: &mut egui::Ui, state: &mut State, snap: &Snapshot) {
     let strip = strip_of(rect);
     ui.painter().rect_filled(strip, CornerRadius { sw: 4, ..CornerRadius::ZERO }, theme::with_alpha(theme::VOID, 230));
     // Clicks on the backing do not reach the firmware's LCD under it.
-    let _ = ui.interact(strip, ui.id().with("hd-floating-keys"), Sense::click_and_drag());
+    let _ = ui.interact(strip, ui.scope_id().with("hd-floating-keys"), Sense::click_and_drag());
     let engine = editor::engine_info(state, snap);
     let mut actions = Vec::new();
     native_ui::system_keys(ui, strip, &engine, &mut actions);
