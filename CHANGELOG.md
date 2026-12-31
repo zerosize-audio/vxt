@@ -10,6 +10,7 @@ Each release's notes. The section of a version also goes into its GitHub release
 - VXT sends its oscillators, LFOs, envelopes and output to other synths, and C1, C2, Pad X and Pad Y are sources too.
 - VXT takes modulation at every destination of the synth's own matrix; pitch, pulse width and time, formant and fat, level, pan, the effect sends and the TVFs' cutoff and resonance follow at audio rate.
 - EXT IN takes another synth's audio for an oscillator that is set to ExtIn.
+- While a route moves VXT, it reports a host buffer and 4 ms more latency, so that notes and modulation are on time when the song plays. Without such a route nothing changes.
 - XMOD routes are saved with the DAW project and never change the patch. Modulation of the voices needs OS 2.02.
 
 ## 0.3.1

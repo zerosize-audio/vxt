@@ -261,13 +261,15 @@ pub(crate) fn pull_at_initialize(running: usize, pull: usize) -> Option<usize> {
 }
 
 impl<K: Kind> Vxt<K> {
-    /// Report `fill` as the latency: to the editor now, and to the host through `set`.
+    /// Report `fill`, and what the synth waits for others (see [`crate::late`]), as the latency: to the editor now, and to the host through `set`.
     pub(crate) fn report_latency(&mut self, fill: usize, set: impl FnOnce(u32)) {
-        let samples = latency_samples(fill, self.sample_rate, self.resampler.as_ref());
+        let wait = self.late.frames();
+        let samples = latency_samples(fill, self.sample_rate, self.resampler.as_ref()) + wait;
         self.hub
             .set_latency_ms(latency_ms(samples, self.sample_rate));
         set(samples);
         self.reported_fill = fill;
+        self.reported_wait = wait;
     }
 
     /// `initialize`: set the BUFFER floor for a host whose blocks are at most `max_block` frames.
@@ -344,7 +346,7 @@ impl<K: Kind> Vxt<K> {
                 self.hub.saved.forget_behind();
             }
         }
-        if want != self.reported_fill {
+        if want != self.reported_fill || self.late.frames() != self.reported_wait {
             self.report_latency(want, |samples| context.set_latency_samples(samples));
         }
     }

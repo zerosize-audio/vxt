@@ -88,6 +88,8 @@ Press **+ ROUTE** to connect a source to a destination. What arrives is added to
 
 Routes are saved with the project. C1, C2, Pad X and Pad Y are sources for all synths. Modulation of the voices needs OS 2.02; with another version, VXT still sends its output and takes EXT IN. The LCD skin has no XMOD page, but the routes work there too.
 
+While a route moves VXT, it adds a little latency, a host buffer and 4 ms, and reports it to your DAW, so notes and modulation are both on time when the song plays. Played live, it answers that much later. Without such a route nothing changes. Routes in a loop, such as two synths that move each other, stay about a buffer late, and the page shows it. Logic Pro and GarageBand may need the plugin reloaded after the first route is added or the last one removed.
+
 ## Samples, presets and projects
 
 SETUP → SOUNDS loads your own samples, saves and loads presets and projects, and handles the PC card:
