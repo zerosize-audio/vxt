@@ -146,10 +146,10 @@ jobs:
           set -euo pipefail
           curl -fsSL --retry 3 -o "$RUNNER_TEMP/reaper.dmg" "https://www.reaper.fm/files/7.x/reaper${REAPER}_universal.dmg"
           # Converting drops the license page, which would wait for a key press.
-          hdiutil convert -quiet "$RUNNER_TEMP/reaper.dmg" -format UDTO -o "$RUNNER_TEMP/reaper"
-          hdiutil attach -quiet -nobrowse -mountpoint "$RUNNER_TEMP/mount" "$RUNNER_TEMP/reaper.cdr"
+          hdiutil convert "$RUNNER_TEMP/reaper.dmg" -format UDTO -o "$RUNNER_TEMP/reaper"
+          hdiutil attach -nobrowse -mountpoint "$RUNNER_TEMP/mount" "$RUNNER_TEMP/reaper.cdr"
           cp -R "$RUNNER_TEMP/mount/REAPER.app" "$RUNNER_TEMP/"
-          hdiutil detach -quiet "$RUNNER_TEMP/mount"
+          hdiutil detach "$RUNNER_TEMP/mount" || echo "still mounted, which does no harm"
           echo "REAPER_EXE=$RUNNER_TEMP/REAPER.app/Contents/MacOS/REAPER" >> "$GITHUB_ENV"
 
       - name: DAW session
