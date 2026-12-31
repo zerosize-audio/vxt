@@ -159,7 +159,7 @@ fn difference(a: &[[i32; 2]], b: &[[i32; 2]]) -> f64 {
 }
 
 /// With nothing routed, neither the sound nor one byte of the machine is different, with both oscillators
-/// recorded too, and together with the HD editor's hooks.
+/// recorded too, and with the OS's draw-call recorder on.
 #[test]
 fn unrouted_nothing_changes() {
     let Some(m) = machine() else { return };

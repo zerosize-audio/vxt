@@ -387,7 +387,7 @@ pub fn switch(ui: &mut egui::Ui, id: &str, rect: Rect, label: &str, st: &mut Car
     }
 }
 
-/// The status line's right end: the LCD, SETUP and PANIC keys.
+/// The status line's right end: the SETUP and PANIC keys.
 pub fn system_keys(ui: &mut egui::Ui, rect: Rect, st: &CardUiState, actions: &mut Vec<NativeAction>) {
     super::system_keys(ui, rect, &st.engine, actions);
 }

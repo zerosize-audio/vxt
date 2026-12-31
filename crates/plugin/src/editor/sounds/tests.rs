@@ -185,13 +185,9 @@ fn closing_setup_closes_the_sounds_menus() {
     crate::editor::toggle_setup(&mut s);
     assert_eq!(s.sounds.save_menu, None, "and does not come back when SETUP opens again");
 
-    // The header's close key or the window: SETUP's flag drops, the next frame closes the menu.
+    // The page's close key closes SETUP through `set_setup_open`, which closes the menu.
     s.sounds.load_menu = Some(button);
-    s.setup_open = false;
-    let ctx = egui::Context::default();
-    ctx.set_fonts(crate::skin::fonts());
-    let snap = s.hub.snapshot();
-    ctx.run_ui(egui::RawInput::default(), |_| crate::editor::setup_window(&ctx, &mut s, &snap)).drop_without_applying_deltas();
+    crate::editor::set_setup_open(&mut s, false);
     assert_eq!(s.sounds.load_menu, None, "the LOAD PRESET\u{2026} menu closed with SETUP");
 }
 
@@ -575,7 +571,8 @@ fn render_sounds_preview() {
         let mut atlas = crate::native_ui::tests::Atlas::default();
         let (rgba, w, h) = crate::native_ui::tests::render_view(&ctx, &mut atlas, canvas, 1.0, &mut |ui, screen| {
             ui.painter().rect_filled(screen, 0.0, theme::VOID);
-            crate::editor::setup_window(ui.ctx(), &mut s, &snap);
+            let body = screen.shrink(40.0);
+            crate::editor::setup_page(ui, &mut s, &snap, body, true);
         });
         crate::native_ui::tests::write_png(&out_dir.join(name), w as u32, h as u32, &rgba);
     }
@@ -883,7 +880,7 @@ fn sounds_against_the_os() {
 
     // The editor adopts the engine's new catalog on its next frame, and the oscillator's PCM wave
     // picker lists the imported sample by its number and name.
-    crate::editor::refresh_lcd(&ctx, &mut s);
+    crate::editor::sync_from_engine(&ctx, &mut s);
     let held = s.catalog.clone().expect("the editor holds a catalog");
     assert!(!Arc::ptr_eq(&held, &factory), "a new catalog was published after the import");
     assert_eq!(held.waves.iter().find(|w| w.index == 225).map(|w| w.name.as_str()), Some("Test Tone"));
@@ -1201,8 +1198,8 @@ impl Drop for Puller {
     }
 }
 
-/// Tap the LCD at `(x, y)` through the front panel, as the screen does.
-fn tap_lcd(s: &State, x: u16, y: u16) {
+/// Tap the firmware's screen at `(x, y)` through the panel input, as its pen does.
+fn tap_screen(s: &State, x: u16, y: u16) {
     assert!(s.hub.panel_input(vxt_engine::PanelInput::Touch { x, y, down: true }));
     std::thread::sleep(Duration::from_millis(300));
     assert!(s.hub.panel_input(vxt_engine::PanelInput::Touch { x, y, down: false }));
@@ -1283,8 +1280,8 @@ fn work_survives_a_rejected_state() {
     // An edit on the OS's own screen (OSC1 tab, Pitch tab, edit knob 1), no plugin control: the
     // state is dirty, and the edit gets into the copy.
     assert!(!s.hub.saved.is_dirty(), "clean after the refresh");
-    tap_lcd(&s, 50, 226);
-    tap_lcd(&s, 20, 55);
+    tap_screen(&s, 50, 226);
+    tap_screen(&s, 20, 55);
     assert!(s.hub.panel_input(vxt_engine::PanelInput::Knob { knob: 0, value: 127 }));
     std::thread::sleep(Duration::from_secs(2));
     assert!(s.hub.saved.is_dirty(), "a panel edit marks the state dirty");

@@ -11,7 +11,7 @@ warms up for 10 s and then spends 30 s in each case:
 
 - Idle: audio pulled, no notes.
 - Playing: a four-note chord, on for a second and off for a second, the root moving each time.
-- Editor open: the same playing, with the LCD and HD screens rendered and read.
+- Editor open: the same playing, with the synth's state published and read as the editor does.
 
 Machine: Apple M4 Max (10 performance and 4 efficiency cores, 36 GB), with other work running on it
 during the runs (load average 3–9). CPU is a share of one core: 100 % is one core busy all the time.

@@ -1,6 +1,7 @@
-//! Where the display framebuffer lives in VRAM.
+//! Where the emulated display's pixels sit in VRAM. The machine tests and the `poc` tool render the
+//! display chip through this window.
 
-/// Display framebuffer description: a window of VRAM read through the palette.
+/// Description of the emulated display: a window of VRAM read through the palette.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Framebuffer {
     /// VRAM offset of the first pixel.

@@ -15,7 +15,6 @@ pub mod controllers;
 pub mod disk;
 pub mod flow;
 pub mod cache;
-pub mod hd_render;
 pub mod load_mute;
 mod machine_id;
 mod sealed;
@@ -43,7 +42,7 @@ mod worker;
 pub use card_sysex::{CARD_PATCHES, CardImage, PatchNames};
 pub use card_work::{CardWork, CardWorkError};
 pub use pc_card::{CardCommand, CardFileError, CardFileReply, CardFileResult, CardStatus};
-pub use engine::{CardMode, Config, Engine, EngineHandle, HdFrame, Options, PanelInput, Stats, Status, Switch};
+pub use engine::{CardMode, Config, Engine, EngineHandle, Options, PanelInput, Stats, Status, Switch};
 #[cfg(feature = "profiling")]
 pub use engine::ProfileCounters;
 pub use synth_state::{SynthCatalog, SynthState, SysexImage};

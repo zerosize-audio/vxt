@@ -134,133 +134,16 @@ fn xt_package_boots_caches_and_plays() {
     let _ = std::fs::remove_dir_all(&cache);
 }
 
-/// Write a 320x240 framebuffer (`0x00RRGGBB` words) as a PNG.
-fn write_png(path: &std::path::Path, framebuffer: &[u32]) {
-    let file = std::fs::File::create(path).expect("create png");
-    let mut encoder = png::Encoder::new(std::io::BufWriter::new(file), 320, 240);
-    encoder.set_color(png::ColorType::Rgb);
-    encoder.set_depth(png::BitDepth::Eight);
-    let mut writer = encoder.write_header().expect("png header");
-    let rgb: Vec<u8> = framebuffer
-        .iter()
-        .take(320 * 240)
-        .flat_map(|w| {
-            let [_, r, g, b] = w.to_be_bytes();
-            [r, g, b]
-        })
-        .collect();
-    writer.write_image_data(&rgb).expect("png data");
-}
-
-/// Tap the OSC1 tab on the bottom row through the panel input and expect the LCD to change there.
-/// The before and after PNGs go to `VSYNTH_TOUCH_OUT` when it is set.
-#[test]
-fn xt_touch_on_osc1_tab_changes_the_lcd() {
-    let Some(zip) = std::env::var_os("VSYNTH_XT_ZIP").map(PathBuf::from) else {
-        eprintln!("skipped: set VSYNTH_XT_ZIP to the V-Synth XT OS package to run this test");
-        return;
-    };
-    let cache = std::env::var_os("VSYNTH_TOUCH_CACHE").map_or_else(|| scratch_dir("touch"), PathBuf::from);
-    let mut engine = Engine::start(Config::new(&zip, &cache)).expect("spawn");
-    let status = engine.wait_ready(Duration::from_mins(15));
-    assert!(matches!(status, Status::Ready { .. }), "not ready: {status:?}");
-    engine.set_framebuffer_enabled(true);
-    // The worker runs the machine only as fast as the audio side takes frames, so the test drains
-    // audio while it waits, as the host does.
-    let mut audio = engine.take_audio().expect("audio port");
-    let gate = Instant::now();
-    while !audio.is_ready() && gate.elapsed() < Duration::from_mins(2) {
-        std::thread::sleep(Duration::from_millis(10));
-    }
-    assert!(audio.is_ready(), "the audio side never became ready");
-    play_paced(&mut audio, Duration::from_secs(1));
-    let before = engine.framebuffer().expect("framebuffer");
-
-    // Pixel (50, 226) is the centre of the OSC1 tab. Press for 300 ms of play, then lift.
-    assert!(engine.send_panel_input(PanelInput::Touch { x: 50, y: 226, down: true }));
-    play_paced(&mut audio, Duration::from_millis(300));
-    assert!(engine.send_panel_input(PanelInput::Touch { x: 50, y: 226, down: false }));
-    play_paced(&mut audio, Duration::from_millis(1500));
-    let after = engine.framebuffer().expect("framebuffer");
-
-    if let Some(dir) = std::env::var_os("VSYNTH_TOUCH_OUT").map(PathBuf::from) {
-        std::fs::create_dir_all(&dir).expect("output dir");
-        write_png(&dir.join("osc1_before.png"), &before);
-        write_png(&dir.join("osc1_after.png"), &after);
-    }
-    // The tab row is y 215..240. Other parts of the screen can animate, so only the tab row counts.
-    let tab_row = |fb: &[u32]| fb[215 * 320..240 * 320].to_vec();
-    assert_ne!(tab_row(&before), tab_row(&after), "the OSC1 tap did not change the tab row");
-}
-
-/// The framebuffer rectangle `x0..x1` by `y0..y1`, row by row.
-fn region(fb: &[u32], (x0, y0, x1, y1): (usize, usize, usize, usize)) -> Vec<u32> {
-    (y0..y1).flat_map(|y| fb[y * 320 + x0..y * 320 + x1].to_vec()).collect()
-}
-
-/// Taps through the panel switches, as the plugin's buttons send them. ENTER opens the PATCH List
-/// and EXIT closes it; INC and DEC step the patch number, which is shown in the box at (88, 18).
-/// The title text and the number box are the only parts compared, since the rest of the screen
-/// animates. The before and after PNGs go to `VSYNTH_SWITCH_OUT` when it is set.
-#[test]
-fn xt_switches_open_close_the_patch_list_and_step_the_patch_number() {
-    let Some(zip) = std::env::var_os("VSYNTH_XT_ZIP").map(PathBuf::from) else {
-        eprintln!("skipped: set VSYNTH_XT_ZIP to the V-Synth XT OS package to run this test");
-        return;
-    };
-    let cache = std::env::var_os("VSYNTH_TOUCH_CACHE").map_or_else(|| scratch_dir("switch"), PathBuf::from);
-    let mut engine = Engine::start(Config::new(&zip, &cache)).expect("spawn");
-    let status = engine.wait_ready(Duration::from_mins(15));
-    assert!(matches!(status, Status::Ready { .. }), "not ready: {status:?}");
-    engine.set_framebuffer_enabled(true);
-    let mut audio = engine.take_audio().expect("audio port");
-    let gate = Instant::now();
-    while !audio.is_ready() && gate.elapsed() < Duration::from_mins(2) {
-        std::thread::sleep(Duration::from_millis(10));
-    }
-    assert!(audio.is_ready(), "the audio side never became ready");
-    play_paced(&mut audio, Duration::from_secs(1));
-    let title = (0, 0, 90, 12);
-    let number = (88, 18, 134, 56);
-    let start = engine.framebuffer().expect("framebuffer");
-
-    assert!(engine.send_panel_input(PanelInput::Tap { switch: Switch::Enter }));
-    play_paced(&mut audio, Duration::from_secs(1));
-    let list = engine.framebuffer().expect("framebuffer");
-
-    assert!(engine.send_panel_input(PanelInput::Tap { switch: Switch::Exit }));
-    play_paced(&mut audio, Duration::from_secs(1));
-    let closed = engine.framebuffer().expect("framebuffer");
-
-    assert!(engine.send_panel_input(PanelInput::Tap { switch: Switch::Inc }));
-    play_paced(&mut audio, Duration::from_secs(1));
-    let stepped = engine.framebuffer().expect("framebuffer");
-
-    assert!(engine.send_panel_input(PanelInput::Tap { switch: Switch::Dec }));
-    play_paced(&mut audio, Duration::from_secs(1));
-    let back = engine.framebuffer().expect("framebuffer");
-
-    if let Some(dir) = std::env::var_os("VSYNTH_SWITCH_OUT").map(PathBuf::from) {
-        std::fs::create_dir_all(&dir).expect("output dir");
-        for (name, fb) in [("start", &start), ("list", &list), ("closed", &closed), ("inc", &stepped)] {
-            write_png(&dir.join(format!("{name}.png")), fb);
-        }
-    }
-    assert_ne!(region(&start, title), region(&list, title), "ENTER did not open the PATCH List");
-    assert_eq!(region(&start, title), region(&closed, title), "EXIT did not close the PATCH List");
-    assert_ne!(region(&start, number), region(&stepped, number), "INC did not change the patch number");
-    assert_eq!(region(&start, number), region(&back, number), "DEC did not return the patch number");
-}
-
 /// Start the XT package named by `VSYNTH_XT_ZIP`, wait until it is ready and let it play for a
-/// second. `None` when the variable is not set.
+/// second. `None` when the variable is not set. The synth state is published while the engine runs,
+/// so the tests read the patch and the parameters from it.
 fn start_xt(name: &str) -> Option<(vxt_engine::EngineHandle, AudioPort)> {
     let zip = std::env::var_os("VSYNTH_XT_ZIP").map(PathBuf::from)?;
     let cache = std::env::var_os("VSYNTH_TOUCH_CACHE").map_or_else(|| scratch_dir(name), PathBuf::from);
     let mut engine = Engine::start(Config::new(&zip, &cache)).expect("spawn");
     let status = engine.wait_ready(Duration::from_mins(15));
     assert!(matches!(status, Status::Ready { .. }), "not ready: {status:?}");
-    engine.set_framebuffer_enabled(true);
+    engine.set_state_publishing(true);
     let mut audio = engine.take_audio().expect("audio port");
     let gate = Instant::now();
     while !audio.is_ready() && gate.elapsed() < Duration::from_mins(2) {
@@ -271,38 +154,67 @@ fn start_xt(name: &str) -> Option<(vxt_engine::EngineHandle, AudioPort)> {
     Some((engine, audio))
 }
 
-/// The value dial sends encoder packets: one detent up moves PATCH PLAY from 001 to 002, three up
-/// and three down return it. The patch number box is compared.
+/// The latest published synth state. Publishing is on, so this is at most one interval old.
+fn latest(engine: &vxt_engine::EngineHandle) -> vxt_engine::SynthState {
+    engine.synth_state(0).expect("synth state while publishing")
+}
+
+/// Taps through the panel switches. ENTER opens the PATCH List
+/// and EXIT closes it; INC and DEC step the patch number, which the synth state reports. INC must
+/// still step the patch after the list was opened and closed.
+#[test]
+fn xt_switches_step_the_patch_number_after_the_patch_list_closes() {
+    let Some((engine, mut audio)) = start_xt("switch") else {
+        eprintln!("skipped: set VSYNTH_XT_ZIP to the V-Synth XT OS package to run this test");
+        return;
+    };
+    let start = latest(&engine).patch_num;
+
+    assert!(engine.send_panel_input(PanelInput::Tap { switch: Switch::Enter }));
+    play_paced(&mut audio, Duration::from_secs(1));
+    assert!(engine.send_panel_input(PanelInput::Tap { switch: Switch::Exit }));
+    play_paced(&mut audio, Duration::from_secs(1));
+
+    assert!(engine.send_panel_input(PanelInput::Tap { switch: Switch::Inc }));
+    play_paced(&mut audio, Duration::from_secs(1));
+    let stepped = latest(&engine).patch_num;
+
+    assert!(engine.send_panel_input(PanelInput::Tap { switch: Switch::Dec }));
+    play_paced(&mut audio, Duration::from_secs(1));
+    let back = latest(&engine).patch_num;
+
+    eprintln!("patch number: start {start}, after INC {stepped}, after DEC {back}");
+    assert_eq!(stepped, start + 1, "INC did not step the patch number after the PATCH List was opened and closed");
+    assert_eq!(back, start, "DEC did not return the patch number");
+}
+
+/// The value dial sends encoder packets: three detents up step the patch number by three, and three
+/// detents down return it.
 #[test]
 fn xt_value_dial_steps_the_patch_number_with_encoder_packets() {
     let Some((engine, mut audio)) = start_xt("dial") else {
         eprintln!("skipped: set VSYNTH_XT_ZIP to the V-Synth XT OS package to run this test");
         return;
     };
-    let number = (88, 18, 134, 56);
-    let start = engine.framebuffer().expect("framebuffer");
+    let start = latest(&engine).patch_num;
 
     assert!(engine.send_panel_input(PanelInput::Dial { steps: 3 }));
     play_paced(&mut audio, Duration::from_secs(1));
-    let up = engine.framebuffer().expect("framebuffer");
+    let up = latest(&engine).patch_num;
 
     assert!(engine.send_panel_input(PanelInput::Dial { steps: -3 }));
     play_paced(&mut audio, Duration::from_secs(1));
-    let back = engine.framebuffer().expect("framebuffer");
+    let back = latest(&engine).patch_num;
 
-    if let Some(dir) = std::env::var_os("VSYNTH_KNOB_OUT").map(PathBuf::from) {
-        std::fs::create_dir_all(&dir).expect("output dir");
-        for (name, fb) in [("dial_start", &start), ("dial_up3", &up), ("dial_back", &back)] {
-            write_png(&dir.join(format!("{name}.png")), fb);
-        }
-    }
-    assert_ne!(region(&start, number), region(&up, number), "three detents up did not change the patch number");
-    assert_eq!(region(&start, number), region(&back, number), "three detents down did not return the patch number");
+    eprintln!("patch number: start {start}, three up {up}, three down {back}");
+    assert_eq!(up, start + 3, "three detents up did not step the patch number");
+    assert_eq!(back, start, "three detents down did not return the patch number");
 }
 
 /// An edit knob changes a parameter on the page: on the OSC1 Pitch page, knob 1 (LCD number 1) turns
-/// the Pitch value shown under the first knob. The page is opened by touching the OSC1 tab, then the
-/// Pitch tab, as the screen does.
+/// the Pitch value shown under the first knob, which is the OSC1 pitch of zone 0. The page is opened
+/// by touching the OSC1 tab, then the Pitch tab, as the screen does; the knob changes nothing if
+/// either tap misses its target, so this test also covers the two taps.
 #[test]
 fn xt_edit_knob_changes_the_pitch_value_on_the_pitch_page() {
     let Some((engine, mut audio)) = start_xt("knob") else {
@@ -318,25 +230,20 @@ fn xt_edit_knob_changes_the_pitch_value_on_the_pitch_page() {
     // OSC1 tab, then the Pitch tab on the OSC1 page (LCD pixels).
     tap_pixel(&engine, &mut audio, 50, 226);
     tap_pixel(&engine, &mut audio, 20, 55);
-    let pitch_value = (56, 62, 84, 74);
-    let before = engine.framebuffer().expect("framebuffer");
+    let before = latest(&engine).zones[0].osc1.pitch;
 
     // Knob 1 to its top end (value 127 shows +63 on the Pitch knob).
     assert!(engine.send_panel_input(PanelInput::Knob { knob: 0, value: 127 }));
     play_paced(&mut audio, Duration::from_secs(1));
-    let turned = engine.framebuffer().expect("framebuffer");
+    let turned = latest(&engine).zones[0].osc1.pitch;
 
-    if let Some(dir) = std::env::var_os("VSYNTH_KNOB_OUT").map(PathBuf::from) {
-        std::fs::create_dir_all(&dir).expect("output dir");
-        write_png(&dir.join("pitch_before.png"), &before);
-        write_png(&dir.join("pitch_knob1_127.png"), &turned);
-    }
-    assert_ne!(region(&before, pitch_value), region(&turned, pitch_value), "knob 1 did not change the Pitch value");
+    eprintln!("OSC1 pitch of zone 0: before {before}, knob 1 at 127 {turned}");
+    assert_ne!(before, turned, "knob 1 did not change the OSC1 pitch");
 }
 
 /// Dragging a point of the ENVELOPE graph changes the envelope, as on the hardware (the sliders
 /// only select on a touch). On the PATCH Edit TVA page the sustain point sits at (279, 157); a drag
-/// down in 3 px steps every 30 ms, as the editor sends them, lowers the Sustain value under its slider.
+/// down in 3 px steps every 30 ms, as the editor sends them, changes the Sustain of zone 0.
 #[test]
 fn xt_envelope_drag_changes_the_sustain_value() {
     let Some((engine, mut audio)) = start_xt("envdrag") else {
@@ -351,8 +258,7 @@ fn xt_envelope_drag_changes_the_sustain_value() {
     play_paced(&mut audio, Duration::from_millis(300));
     touch(&engine, 225, 226, false);
     play_paced(&mut audio, Duration::from_millis(1500));
-    let sustain_value = (118, 188, 147, 198);
-    let before = engine.framebuffer().expect("framebuffer");
+    let before = latest(&engine).zones[0].tva_env.sustain;
 
     touch(&engine, 279, 157, true);
     play_paced(&mut audio, Duration::from_millis(60));
@@ -362,14 +268,10 @@ fn xt_envelope_drag_changes_the_sustain_value() {
     }
     touch(&engine, 279, 181, false);
     play_paced(&mut audio, Duration::from_secs(1));
-    let after = engine.framebuffer().expect("framebuffer");
+    let after = latest(&engine).zones[0].tva_env.sustain;
 
-    if let Some(dir) = std::env::var_os("VSYNTH_TOUCH_OUT").map(PathBuf::from) {
-        std::fs::create_dir_all(&dir).expect("output dir");
-        write_png(&dir.join("env_before.png"), &before);
-        write_png(&dir.join("env_dragged.png"), &after);
-    }
-    assert_ne!(region(&before, sustain_value), region(&after, sustain_value), "the envelope drag did not change Sustain");
+    eprintln!("TVA sustain of zone 0: before {before}, after the drag {after}");
+    assert_ne!(before, after, "the envelope drag did not change Sustain");
 }
 
 #[test]
@@ -382,7 +284,6 @@ fn xt_native_synth_state_sysex_and_patch_browser() {
     };
     let cache = std::env::var_os("VSYNTH_XT_CACHE").map_or_else(|| scratch_dir("native"), PathBuf::from);
     let mut engine = Engine::start(Config::new(zip, cache)).expect("spawn");
-    engine.set_hd_enabled(true);
     let status = engine.wait_ready(Duration::from_secs(120));
     assert!(matches!(status, Status::Ready { .. }), "expected Ready, got {status:?}");
 
@@ -398,7 +299,7 @@ fn xt_native_synth_state_sysex_and_patch_browser() {
     assert!(catalog.waves.len() >= 200, "expected >= 200 PCM waves, got {}", catalog.waves.len());
 
     // 2. Initial SynthState is available immediately at boot (even before audio starts).
-    engine.set_framebuffer_enabled(true);
+    engine.set_state_publishing(true);
     let boot_state = engine.synth_state(0).expect("initial synth state");
     assert_eq!(boot_state.patch_num, 0);
     assert_eq!(boot_state.patch_name, catalog.patches[0].name, "boot patch name should match catalog entry 0");
@@ -436,13 +337,6 @@ fn xt_native_synth_state_sysex_and_patch_browser() {
     assert_eq!(after_patch.patch_num, 131);
     assert_eq!(after_patch.patch_name, catalog.patches[131].name, "patch 132 name should match catalog entry 131");
     assert_ne!(after_patch.patch_name, boot_state.patch_name, "patch change should alter the patch name");
-
-    // 5. Original 320x240 LCD fallback publishes live VRAM when HD is toggled off.
-    engine.set_hd_enabled(false);
-    play_paced(&mut audio, Duration::from_millis(250));
-    let vram = engine.framebuffer().expect("vram framebuffer");
-    assert_eq!(vram.len(), 320 * 240);
-    assert!(vram.iter().any(|&px| px != 0), "LCD framebuffer should be non-blank");
 }
 
 /// A burst of host `SysEx` writes (sixteen zones, three parameters each) is sent at twice cable speed:
@@ -457,7 +351,7 @@ fn xt_vsynth_applies_a_burst_of_writes_back_to_back() {
     };
     let cache = std::env::var_os("VSYNTH_XT_CACHE").map_or_else(|| scratch_dir("burst"), PathBuf::from);
     let mut engine = Engine::start(Config::new(zip, cache)).expect("spawn");
-    engine.set_framebuffer_enabled(true);
+    engine.set_state_publishing(true);
     let status = engine.wait_ready(Duration::from_secs(120));
     assert!(matches!(status, Status::Ready { .. }), "expected Ready, got {status:?}");
     let mut audio = engine.take_audio().expect("audio port");
@@ -529,7 +423,7 @@ fn xt_vsynth_applies_type_changes_and_values_back_to_back() {
     };
     let cache = std::env::var_os("VSYNTH_XT_CACHE").map_or_else(|| scratch_dir("types-burst"), PathBuf::from);
     let mut engine = Engine::start(Config::new(zip, cache)).expect("spawn");
-    engine.set_framebuffer_enabled(true);
+    engine.set_state_publishing(true);
     let status = engine.wait_ready(Duration::from_secs(120));
     assert!(matches!(status, Status::Ready { .. }), "expected Ready, got {status:?}");
     let mut audio = engine.take_audio().expect("audio port");
@@ -619,7 +513,7 @@ fn xt_vsynth_applies_multi_byte_block_writes() {
     };
     let cache = std::env::var_os("VSYNTH_XT_CACHE").map_or_else(|| scratch_dir("multi-byte"), PathBuf::from);
     let mut engine = Engine::start(Config::new(zip, cache)).expect("spawn");
-    engine.set_framebuffer_enabled(true);
+    engine.set_state_publishing(true);
     let status = engine.wait_ready(Duration::from_secs(120));
     assert!(matches!(status, Status::Ready { .. }), "expected Ready, got {status:?}");
     let mut audio = engine.take_audio().expect("audio port");
@@ -692,7 +586,7 @@ fn xt_vsynth_sysex_image_writes_back_unchanged() {
     };
     let cache = std::env::var_os("VSYNTH_XT_CACHE").map_or_else(|| scratch_dir("sysex-image"), PathBuf::from);
     let mut engine = Engine::start(Config::new(zip, cache)).expect("spawn");
-    engine.set_framebuffer_enabled(true);
+    engine.set_state_publishing(true);
     let status = engine.wait_ready(Duration::from_mins(2));
     assert!(matches!(status, Status::Ready { .. }), "expected Ready, got {status:?}");
     let mut audio = engine.take_audio().expect("audio port");

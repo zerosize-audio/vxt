@@ -5,7 +5,7 @@
 //! its paths from the environment:
 //! - `VSYNTH_XT_ZIP`: the V-Synth XT OS package;
 //! - `VSYNTH_XT_CACHE`: the boot-snapshot cache (booted once into it when empty);
-//! - `VXT_E2E_OUT`: where the card files, screenshots and the report go (in `card/`).
+//! - `VXT_E2E_OUT`: where the card files and the report go (in `card/`).
 //!
 //! The audio it plays is synthetic (sine WAVs made here).
 //!
@@ -30,7 +30,7 @@ use std::time::{Duration, Instant};
 use vxt_engine::disk::{AudioFile, Backing, DiskInfo, DiskReply, DiskRequest, DiskTarget};
 use vxt_engine::flow::{FlowReply, FlowRequest, FlowResult};
 use vxt_engine::{
-    CardFileError, CardFileReply, CardFileResult, Config, Engine, EngineHandle, Framebuffer, Status,
+    CardFileError, CardFileReply, CardFileResult, Config, Engine, EngineHandle, Status,
 };
 
 const MIB: u64 = 1 << 20;
@@ -76,7 +76,7 @@ impl Running {
         let engine = Engine::start(config).expect("spawn engine");
         let status = engine.wait_ready(Duration::from_hours(1));
         assert!(matches!(status, Status::Ready { .. }), "engine not ready: {status:?}");
-        engine.set_framebuffer_enabled(true);
+        engine.set_state_publishing(true);
         Self::pull(engine)
     }
 
@@ -136,23 +136,6 @@ impl Running {
             Ok(DiskReply::Info(info)) => info,
             other => panic!("disk info: {other:?}"),
         }
-    }
-
-    fn shot(&self, path: &Path) {
-        // A frame or two for the screen to settle.
-        std::thread::sleep(Duration::from_millis(200));
-        let Some(fb) = self.e().framebuffer() else { return };
-        let geo = Framebuffer::default();
-        let file = std::fs::File::create(path).expect("png");
-        let mut enc = png::Encoder::new(std::io::BufWriter::new(file), geo.width as u32, geo.height as u32);
-        enc.set_color(png::ColorType::Rgb);
-        enc.set_depth(png::BitDepth::Eight);
-        let mut w = enc.write_header().expect("png header");
-        let rgb: Vec<u8> = fb.iter().flat_map(|p| {
-            let [_, r, g, b] = p.to_be_bytes();
-            [r, g, b]
-        }).collect();
-        w.write_image_data(&rgb).expect("png data");
     }
 
     fn catalog_waves(&self) -> usize {
@@ -254,7 +237,6 @@ fn the_card_and_the_reset_on_the_real_os() {
     let target = DiskTarget::card(PROJECT);
     let t = Instant::now();
     let saved = a.flow(Some(target.clone()), FlowRequest::SaveProject);
-    a.shot(&env.out.join("1-saved-to-card.png"));
     r.line(format!("save project to card: {saved:?} in {:.1} s", t.elapsed().as_secs_f64()));
     assert_eq!(saved, Ok(FlowReply::Saved { written: None }));
     let info = a.info(target.clone());
@@ -272,7 +254,6 @@ fn the_card_and_the_reset_on_the_real_os() {
     ];
     let t = Instant::now();
     let imported = a.flow(None, FlowRequest::ImportSamples(wavs));
-    a.shot(&env.out.join("2-imported.png"));
     r.line(format!("import 2 WAVs into the current project: {imported:?} in {:.1} s", t.elapsed().as_secs_f64()));
     let Ok(FlowReply::Imported(waves)) = imported else { panic!("import failed: {imported:?}") };
     assert_eq!(waves.len(), 2);
@@ -332,7 +313,6 @@ fn the_card_and_the_reset_on_the_real_os() {
     assert_eq!(info.current, Some(target.clone()));
     let restored_ram_waves = b.catalog_waves();
     let reload = b.flow(Some(target.clone()), FlowRequest::LoadProject { files: Vec::new(), discard_unsaved: true });
-    b.shot(&env.out.join("3-restored-load-project.png"));
     r.line(format!("restored: Load Project from card {:?}; {restored_ram_waves} waves in the catalog", reload.as_ref().map(|_| "ok")));
     assert!(matches!(reload, Ok(FlowReply::ProjectLoaded(_))), "{reload:?}");
 
@@ -351,12 +331,11 @@ fn the_card_and_the_reset_on_the_real_os() {
     let status = reset.wait_ready(Duration::from_hours(1));
     assert!(matches!(status, Status::Ready { .. }), "{status:?}");
     let reset = Running::pull(reset);
-    reset.e().set_framebuffer_enabled(true);
+    reset.e().set_state_publishing(true);
     let back = reset.card_result();
     let reset_info = reset.info(DiskTarget::internal());
     let reset_patch = reset.e().synth_state(0).map(|s| (s.patch_num, s.patch_name)).expect("synth state");
     let reset_ram_waves = reset.catalog_waves();
-    reset.shot(&env.out.join("4-after-reset.png"));
     r.line(format!(
         "reset in {:.1} s: card {back:?}; patch {reset_patch:?}; internal {} user waves, {} links, {} free; current {:?}; {reset_ram_waves} waves in the catalog (fresh {fresh_ram_waves}, before reset {restored_ram_waves})",
         t.elapsed().as_secs_f64(),
@@ -402,7 +381,6 @@ fn the_card_and_the_reset_on_the_real_os() {
     let before = std::fs::read(&small).expect("small card");
     let big = AudioFile { name: "Too Big.wav".into(), bytes: sine_wav(220.0, (free as f64 + MIB as f64) / 88_200.0) };
     let refused = e.flow(None, FlowRequest::ImportSamples(vec![big]));
-    e.shot(&env.out.join("5-card-full.png"));
     let _ = e.e().request_state(Duration::from_secs(30)).expect("state");
     let after = std::fs::read(&small).expect("small card");
     r.line(format!(

@@ -1,20 +1,12 @@
-//! The editor: the host window for the plugin's two skins, wired to the engine.
+//! The editor: the host window, wired to the engine.
 //!
-//! The skin is chosen in SETUP and saved with the plugin state, and kept for new instances (see
-//! `crate::settings`):
-//! - the HD screen, drawn in `crate::panels::hd`, which fills the whole window;
-//! - the hardware-copy panel, drawn in `crate::panels::xt` over its own faceplate
-//!   (`skin::xt_chassis`), with the original 320 x 240 LCD in its screen.
+//! The screen is drawn in `crate::panels::hd`: the native synth UI of the V-Synth (or the VC-1 /
+//! VC-2 editor) once the engine's state has arrived, and until then a loading view. This module
+//! holds the state the screen reads and writes, and the helpers it shares: the screen itself, the
+//! readouts, and SETUP, which is a page of the screen.
 //!
-//! This module holds the state both skins read and write, and the helpers they share: the screen
-//! (loading view, native synth UI or firmware LCD, with pen touch), the switch, dial and knob
-//! input, the readouts, and the SETUP and BANK popovers.
-//!
-//! The LCD shows the framebuffer the engine publishes while the editor is open and takes touch. Until
-//! the engine is ready and its first picture has arrived, the LCD shows a loading screen instead.
-//! Switches send presses (press on mouse down, release on mouse up). The LCD skin's VALUE wheel sends
-//! dial detents; its edit knobs send their values. The HD face has no value wheel: its editor drives
-//! every value from its own on-screen UI. SETUP opens the package, backlight and engine numbers.
+//! Until the engine is ready and its editor has its state, the screen shows a loading view instead.
+//! SETUP opens the package, sounds, display and engine numbers.
 
 use std::any::Any;
 use std::future::Future;
@@ -26,13 +18,11 @@ use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
 
 use nih_plug::prelude::{Editor, GuiContext, ParamSetter, ParentWindowHandle};
-use nih_plug_egui::egui::{
-    self, Align2, Color32, ColorImage, Pos2, Rect, RichText, Sense, Shape, TextureHandle, TextureOptions, Vec2,
-};
+use nih_plug_egui::egui::{self, Align2, Color32, Pos2, Rect, RichText, Sense, Shape, Vec2};
 use crate::buffer::Buffer;
 use vxt_engine::controllers::Controller;
 use vxt_engine::p00::{self, P00Error, FILE_LEN};
-use vxt_engine::{CardMode, PanelInput, Stats, Status, Switch, SynthCatalog, ENGINE_RATE};
+use vxt_engine::{CardMode, PanelInput, Stats, Status, SynthCatalog, ENGINE_RATE};
 
 use crate::config;
 use crate::controller::{self, ControllerEdit};
@@ -44,18 +34,10 @@ use crate::native_ui::{self, kit, theme, NativeAction, NativeUiState};
 use zerosize_ui::metrics::{SPACE_2, SPACE_3, SPACE_4, SPACE_6};
 use zerosize_ui::{settings_row, Icon, Mark, Readout, Segment, Type};
 use crate::settings::Change;
-use crate::skin::layout::{self, Area, Backlight, SkinMode};
 use crate::skin::{self, Readouts};
 use crate::VxtParams;
 
 mod sounds;
-
-/// LCD size in pixels, as the engine's default framebuffer.
-pub const LCD_WIDTH: usize = 320;
-pub const LCD_HEIGHT: usize = 240;
-/// The last LCD column and row, as the float bounds the pen position is clamped to.
-pub(crate) const LCD_MAX_X: f32 = 319.0;
-pub(crate) const LCD_MAX_Y: f32 = 239.0;
 
 /// The analog channels of the front-panel model (`machine::panel::ANALOG_CHANNELS`).
 const ADC_CHANNELS: usize = 32;
@@ -66,33 +48,6 @@ const ADC_BOOT_CHANNEL: usize = 0x0B;
 const ADC_RESET: u16 = 0x200;
 /// Largest 10-bit analog value.
 const ADC_MAX: u16 = 0x3FF;
-
-/// The edit knobs the engine takes, numbered 0..8 (the panel's encoders 1 to 8).
-pub(crate) const KNOB_COUNT: usize = 8;
-/// Largest knob value (7 bits).
-pub(crate) const KNOB_MAX: u8 = 127;
-/// Value a knob starts at. Nothing is sent until a knob is turned.
-const KNOB_START: u8 = 64;
-/// Pixels of drag (or points of scroll) per knob step.
-const KNOB_STEP: f32 = 2.0;
-/// Pixels of drag, or points of scroll, per value step of the dial.
-pub(crate) const DIAL_STEP: f32 = 8.0;
-/// Most dial steps one frame may send, so a fast fling cannot queue seconds of taps.
-const DIAL_STEPS_PER_FRAME: f32 = 16.0;
-
-/// The switches of the BANK popover's NUM keys, 1 to 10.
-pub(crate) const NUM_SWITCHES: [Switch; 10] = [
-    Switch::Num1,
-    Switch::Num2,
-    Switch::Num3,
-    Switch::Num4,
-    Switch::Num5,
-    Switch::Num6,
-    Switch::Num7,
-    Switch::Num8,
-    Switch::Num9,
-    Switch::Num10,
-];
 
 const BG: Color32 = Color32::from_rgb(0x17, 0x19, 0x1d);
 const PANEL: Color32 = Color32::from_rgb(0x22, 0x25, 0x2b);
@@ -107,20 +62,11 @@ type PickManyFuture = Pin<Box<dyn Future<Output = Option<Vec<rfd::FileHandle>>> 
 pub struct State {
     pub(crate) hub: Arc<Hub>,
     pub(crate) params: Arc<VxtParams>,
-    /// The backlight colour, saved in the plugin state.
-    pub(crate) backlight: Backlight,
-    /// Visual skin mode (`Hd` native studio synth UI or `Lcd` original 320×240 LCD), saved in plugin state.
-    pub(crate) skin: SkinMode,
     /// Active V-Card OS (`V-Synth 2.0`, `VC-1 D-50`, or `VC-2 Vocal Designer`), saved in plugin state.
     pub(crate) card: CardMode,
-    /// Whether the SETUP and BANK popovers are open.
+    /// Whether SETUP, the screen's page, is open.
     pub(crate) setup_open: bool,
-    pub(crate) bank_open: bool,
-    /// The original 320×240 LCD texture of the current window. Recreated by [`build`].
-    pub(crate) lcd: Option<TextureHandle>,
-    /// The framebuffer last uploaded to `lcd`.
-    pub(crate) lcd_shown: Vec<u32>,
-    /// Native interactive studio synth UI state (used in `SkinMode::Hd` on V-Synth 2.0).
+    /// Native interactive studio synth UI state (on V-Synth 2.0).
     pub(crate) native_ui: NativeUiState,
     /// The VC-1 / VC-2 native editors' state (the card image and their pages).
     pub(crate) card_ui: CardUiState,
@@ -132,18 +78,6 @@ pub struct State {
     pub(crate) adc: [u16; ADC_CHANNELS],
     /// Engine generation the panel state was last sent to.
     pub(crate) adc_generation: u64,
-    /// The pen on the LCD: whether a press started there, and the pixel last sent.
-    pub(crate) pen_active: bool,
-    pub(crate) pen: Option<(u16, u16)>,
-    /// The switch whose button is held down, if any.
-    pub(crate) held_switch: Option<Switch>,
-    /// Dial drag or scroll not yet turned into steps, and the dial's net steps (for the dimple).
-    pub(crate) dial_drag: f32,
-    pub(crate) dial_turn: i32,
-    /// The edit knobs' values (0..=127, shown on the encoder pointers), and each knob's drag or
-    /// scroll not yet turned into steps.
-    pub(crate) knobs: [u8; KNOB_COUNT],
-    pub(crate) knob_drag: [f32; KNOB_COUNT],
     /// Stats at the last rate sample, and the rates derived from the two.
     pub(crate) last_stats: Option<(Instant, Stats)>,
     pub(crate) speed: Option<f64>,
@@ -155,9 +89,9 @@ pub struct State {
     pub(crate) pending_pick: Arc<Mutex<Option<PickFuture>>>,
     /// The SOUNDS tab's samples, presets, projects, PC card and reset.
     sounds: sounds::Sounds,
-    /// A window scale the user settled on (by the grip or a skin switch) and asked the host for,
-    /// kept for new instances once the window has it (see [`keep_settled_scale`]).
-    pub(crate) settled_scale: Option<(SkinMode, f32)>,
+    /// A window scale the user settled on with the grip and asked the host for, kept for new
+    /// instances once the window has it (see [`keep_settled_scale`]).
+    pub(crate) settled_scale: Option<f32>,
     /// Level knob gestures made this frame, applied through the host in [`update`].
     pub(crate) gain_edits: Vec<GainEdit>,
     /// Controller gestures made this frame (the MATRIX strip), applied through the host in [`update`].
@@ -178,33 +112,20 @@ impl State {
     pub fn new(hub: Arc<Hub>, params: Arc<VxtParams>) -> Self {
         let mut adc = [ADC_RESET; ADC_CHANNELS];
         adc[ADC_BOOT_CHANNEL] = 0;
-        let Saved { backlight, skin, card } = Saved::read(&params, &hub);
-        hub.set_hd_wanted(skin == SkinMode::Hd);
+        let card = saved_card(&params, &hub);
         hub.forget_analog_sent();
         let bg3d = Bg3d::new(params.bg3d.load(Ordering::Relaxed));
         Self {
             hub,
             params,
             bg3d,
-            backlight,
-            skin,
             card,
             setup_open: false,
-            bank_open: false,
-            lcd: None,
-            lcd_shown: Vec::new(),
             native_ui: NativeUiState::default(),
             card_ui: CardUiState::default(),
             catalog: None,
             adc,
             adc_generation: 0,
-            pen_active: false,
-            pen: None,
-            held_switch: None,
-            dial_drag: 0.0,
-            dial_turn: 0,
-            knobs: [KNOB_START; KNOB_COUNT],
-            knob_drag: [0.0; KNOB_COUNT],
             last_stats: None,
             speed: None,
             cpu_load: None,
@@ -221,62 +142,24 @@ impl State {
         }
     }
 
-    /// The LCD as the texture data the editor uploads: `0x00RRGGBB` pixels to opaque colours. A
-    /// short framebuffer is padded with black.
-    #[must_use]
-    pub fn lcd_image(framebuffer: &[u32]) -> ColorImage {
-        let pixels = (0..LCD_WIDTH * LCD_HEIGHT)
-            .map(|i| {
-                let [_, r, g, b] = framebuffer.get(i).copied().unwrap_or(0).to_be_bytes();
-                Color32::from_rgb(r, g, b)
-            })
-            .collect();
-        ColorImage::new([LCD_WIDTH, LCD_HEIGHT], pixels)
-    }
 }
 
-/// The settings the plugin state carries for the editor: backlight, skin and card.
-struct Saved {
-    backlight: Backlight,
-    skin: SkinMode,
-    card: CardMode,
+/// The V-Card the plugin state saves, or the engine's card when there is none (or it is unknown).
+fn saved_card(params: &VxtParams, hub: &Hub) -> CardMode {
+    params
+        .card
+        .lock()
+        .ok()
+        .and_then(|name| CardMode::from_name(&name))
+        .unwrap_or_else(|| hub.card())
 }
 
-impl Saved {
-    /// Read them from `params`, with the defaults (and the engine's card) for missing ones.
-    fn read(params: &VxtParams, hub: &Hub) -> Self {
-        let backlight = params
-            .backlight
-            .lock()
-            .ok()
-            .and_then(|name| Backlight::from_name(&name))
-            .unwrap_or_default();
-        let skin = params
-            .skin
-            .lock()
-            .ok()
-            .and_then(|name| SkinMode::from_name(&name))
-            .unwrap_or_default();
-        let card = params
-            .card
-            .lock()
-            .ok()
-            .and_then(|name| CardMode::from_name(&name))
-            .unwrap_or_else(|| hub.card());
-        Self { backlight, skin, card }
-    }
-}
-
-/// Window construction, run each time the editor opens. Takes the saved settings, sets the theme
-/// and the fonts and creates the LCD texture.
+/// Window construction, run each time the editor opens. Takes the saved card, sets the theme and the
+/// fonts, and resets the panels.
 pub fn build(ctx: &egui::Context, state: &mut State) {
     // The host may have loaded a saved state since the editor was made (the editor is made with
-    // the plugin, before the host restores a project), and the window was sized for that state's
-    // skin: take the saved settings again, so the skin drawn is the one the window is sized for.
-    let Saved { backlight, skin, card } = Saved::read(&state.params, &state.hub);
-    state.backlight = backlight;
-    state.skin = skin;
-    state.card = card;
+    // the plugin, before the host restores a project): take the saved card again.
+    state.card = saved_card(&state.params, &state.hub);
     // The UI kit's skin sets the widgets' colours and egui's own visuals (text fields, selection);
     // the panels keep their own grounds.
     native_ui::theme::SKIN.install(ctx);
@@ -285,9 +168,6 @@ pub fn build(ctx: &egui::Context, state: &mut State) {
         style.visuals.window_fill = PANEL;
     });
     ctx.set_fonts(skin::fonts());
-    let black = ColorImage::filled([LCD_WIDTH, LCD_HEIGHT], Color32::BLACK);
-    state.lcd = Some(ctx.load_texture("vxt-lcd", black, TextureOptions::NEAREST));
-    state.lcd_shown.clear();
     state.native_ui.reset();
     state.card_ui.reset();
     // The state outlives the window, so the analysis last drawn may be old: the first frame drawn
@@ -296,7 +176,6 @@ pub fn build(ctx: &egui::Context, state: &mut State) {
     // The window's context is new: the old background scene's objects went with the old one.
     state.bg3d.forget_gl();
     state.catalog = None;
-    state.hub.set_hd_wanted(state.skin == SkinMode::Hd);
 }
 
 /// Per-frame update: the host's repaint loop calls this with the window's root `Ui`.
@@ -313,37 +192,22 @@ pub fn draw(ui: &mut egui::Ui, state: &mut State) {
     resend_panel_state(state);
     poll_choose_package(ctx, state);
     sounds::poll(ctx, state);
-    refresh_lcd(ctx, state);
+    sync_from_engine(ctx, state);
     sample_rates(state);
     let snap = state.hub.snapshot();
-    crate::window_scale::apply_zoom(ctx, &state.params.editor_state, state.skin);
+    crate::window_scale::apply_zoom(ctx, &state.params.editor_state);
 
     egui::CentralPanel::default().frame(egui::Frame::NONE.fill(BG)).show(ui, |ui| {
         // The panel at its design size, centred: the whole window unless the host left the window
         // another shape (a refused resize), when the spare space stays background.
-        let area = crate::window_scale::panel_rect(ui.max_rect(), crate::editor_size(state.skin));
+        let area = crate::window_scale::panel_rect(ui.max_rect(), crate::editor_size());
         let mut panel_ui = ui.new_child(egui::UiBuilder::new().max_rect(area));
         panel_ui.set_clip_rect(area);
         panel(&mut panel_ui, state, &snap);
-        if let Some(scale) = crate::window_scale::resize_grip(ui, &state.params.editor_state, state.skin) {
-            state.settled_scale = Some((state.skin, scale));
+        if let Some(scale) = crate::window_scale::resize_grip(ui, &state.params.editor_state) {
+            state.settled_scale = Some(scale);
         }
     });
-    setup_overlay(ctx, state, &snap);
-    bank_window(ctx, state);
-}
-
-/// Whether SETUP is a window this frame: on the LCD skin only. On the HD skin it is the page in the
-/// screen (see [`screen_area`]).
-fn setup_window_shown(state: &State) -> bool {
-    state.skin == SkinMode::Lcd && state.setup_open
-}
-
-/// SETUP's window, when it is shown (see [`setup_window_shown`]).
-fn setup_overlay(ctx: &egui::Context, state: &mut State, snap: &Snapshot) {
-    if setup_window_shown(state) {
-        setup_window(ctx, state, snap);
-    }
 }
 
 /// Send the panel state to the engine when the engine has been replaced. A new engine boots with
@@ -354,8 +218,7 @@ fn resend_panel_state(state: &mut State) {
         return;
     }
     state.adc_generation = generation;
-    // The new engine's picture is not the old one: the loading screen shows until it arrives.
-    state.lcd_shown.clear();
+    // The new engine's state is not the old one: the loading view shows until it arrives.
     state.native_ui.reset();
     state.card_ui.reset();
     state.catalog = None;
@@ -373,9 +236,10 @@ fn send_analog(hub: &Hub, ch: usize, value: u16) {
     }
 }
 
-/// Sync live native synth state + 512-patch catalog, and upload the original 320×240 VRAM LCD
-/// texture whenever the LCD skin or a V-Card (VC-1 / VC-2) is active.
-fn refresh_lcd(ctx: &egui::Context, state: &mut State) {
+/// Sync the engine's state into the editor, each frame: the live V-Synth state and the 512-patch
+/// catalog, the card's image and names, the host's notes for the ARP recording, and the mute and
+/// SysEx flags.
+fn sync_from_engine(ctx: &egui::Context, state: &mut State) {
     adopt_hub_card(state);
     // Every frame: the hub call takes the slot lock and the catalog mutex only to clone an `Arc`.
     // The engine publishes a new catalog after a flow or a disk operation.
@@ -405,21 +269,6 @@ fn refresh_lcd(ctx: &egui::Context, state: &mut State) {
     }
     state.card_ui.audio_muted = state.hub.mute_acknowledged();
     state.card_ui.sysex_queued = state.hub.sysex_queued();
-
-    if !shows_native_ui(state) {
-        let Some(framebuffer) = state.hub.framebuffer() else {
-            return;
-        };
-        if framebuffer == state.lcd_shown {
-            return;
-        }
-        let image = State::lcd_image(&framebuffer);
-        match state.lcd.as_mut() {
-            Some(texture) => texture.set(image, TextureOptions::NEAREST),
-            None => state.lcd = Some(ctx.load_texture("vxt-lcd", image, TextureOptions::NEAREST)),
-        }
-        state.lcd_shown = framebuffer;
-    }
 }
 
 /// Adopt the hub's V-Card when it changed under the editor, as when a project with another card is
@@ -432,7 +281,6 @@ fn adopt_hub_card(state: &mut State) {
     state.card = card;
     state.native_ui.reset();
     state.card_ui.reset();
-    state.lcd_shown.clear();
 }
 
 /// Speed and CPU load, sampled from the engine's counters about twice a second.
@@ -469,19 +317,6 @@ fn sample_rates(state: &mut State) {
     }
 }
 
-/// Outer widths of the SETUP popover (the kit's default) and the BANK popover.
-const SETUP_WIDTH: f32 = zerosize_ui::Popover::WIDTH;
-const BANK_WIDTH: f32 = 480.0;
-/// Where SETUP's top edge sits below the top of the window, and the height its frame, header and
-/// divider take above and below the scrolling body: the kit's popover padding of 32 pt top and
-/// bottom, its 44 pt header, the 16 pt under it, the divider, and a margin to the window's bottom.
-const SETUP_TOP: f32 = 48.0;
-const SETUP_CHROME: f32 = 2.0 * 32.0 + 44.0 + 16.0 + 25.0 + 16.0;
-/// BANK's keys: two wide keys, then the number keys five to a row. BANK's height, to seat the
-/// popover at the window's bottom right.
-const BANK_KEY_W: f32 = 200.0;
-const NUM_KEY_W: f32 = 72.0;
-const BANK_HEIGHT: f32 = 280.0;
 /// The label column of a settings row.
 const LABEL_WIDTH: f32 = 200.0;
 /// Status dot colours: ready, busy and error. With no package the dot is muted.
@@ -489,7 +324,7 @@ const DOT_READY: Color32 = Color32::from_rgb(0x5A, 0xA4, 0x2F);
 const DOT_BUSY: Color32 = Color32::from_rgb(0xE0, 0x9A, 0x2A);
 const DOT_ERROR: Color32 = Color32::from_rgb(0xE0, 0x36, 0x2A);
 
-/// The status text and dot colour for a snapshot (shown in the SETUP popover).
+/// The status text and dot colour for a snapshot (shown in SETUP).
 fn status_pill(snap: &Snapshot, compiling: Option<f32>) -> (String, Color32) {
     if let Some(error) = &snap.error {
         return (format!("Error: {error}"), DOT_ERROR);
@@ -522,60 +357,33 @@ fn status_line(ui: &mut egui::Ui, text: &str, dot: Color32) {
     }
 }
 
-pub(crate) fn area_rect(origin: Pos2, area: Area) -> Rect {
-    Rect::from_min_size(origin + Vec2::new(area.x, area.y), Vec2::new(area.w, area.h))
-}
-
-/// An interaction over `area` of the panel, with an id made from `salt`.
-pub(crate) fn hit(ui: &mut egui::Ui, origin: Pos2, area: Area, salt: impl egui::AsIdSalt) -> egui::Response {
-    let id = ui.scope_id().with(salt);
-    ui.interact(area_rect(origin, area), id, Sense::click_and_drag())
-}
-
-/// The whole panel for the current skin. Each skin owns its layout, painting and input in
-/// `crate::panels`; they share the screen, switch, dial and knob helpers in this module.
+/// The whole panel: the screen (see [`crate::panels::hd`]).
 fn panel(ui: &mut egui::Ui, state: &mut State, snap: &Snapshot) {
-    match state.skin {
-        SkinMode::Hd => crate::panels::hd::panel(ui, state, snap),
-        SkinMode::Lcd => crate::panels::xt::panel(ui, state, snap),
+    crate::panels::hd::panel(ui, state, snap);
+}
+
+/// Whether the native HD editor shows this frame: the live state for the card that runs (the
+/// V-Synth editor, or the VC-1 / VC-2 editor once the card's image is complete).
+pub(crate) fn shows_native_ui(state: &State) -> bool {
+    match state.card {
+        CardMode::VSynth => state.native_ui.has_state,
+        card => state.card_ui.has_state && state.card_ui.model().map(vxt_engine::card_sysex::Model::card) == Some(card),
     }
 }
 
-/// Whether `rect` shows a native HD editor this frame: the HD skin, and live state in for the card
-/// that runs (the V-Synth editor, or the VC-1 / VC-2 editor once the card's image is complete).
-pub(crate) fn shows_native_ui(state: &State) -> bool {
-    state.skin == SkinMode::Hd
-        && match state.card {
-            CardMode::VSynth => state.native_ui.has_state,
-            card => state.card_ui.has_state && state.card_ui.model().map(vxt_engine::card_sysex::Model::card) == Some(card),
-        }
-}
-
-/// The screen inside `rect`, for any skin: the loading view until the engine's first picture is
-/// in, then the native HD synth UI ([`shows_native_ui`]) or the firmware's 320×240 LCD scaled to
-/// `rect` with pen touch and scroll-to-dial. Dispatches the native UI's actions.
+/// The screen inside `rect`: the native HD synth UI ([`shows_native_ui`]) once the engine's state is
+/// in, and the loading view until then. Dispatches the native UI's actions.
 pub(crate) fn screen_area(ui: &mut egui::Ui, state: &mut State, snap: &Snapshot, rect: Rect) {
     let use_native_hd = shows_native_ui(state);
-    let has_picture = use_native_hd || !state.lcd_shown.is_empty();
-    let loading = skin::loading_of(snap, has_picture);
+    let engine_has_state = state.hub.has_synth_state();
+    let loading = skin::loading_of(snap, state.card, use_native_hd, engine_has_state);
 
     // The HD ANALYZER page reads the output on each frame it is drawn live. Any other frame reads
     // nothing, and the copy stops once the last lease runs out.
-    if analyzer_drains(state, use_native_hd && loading.is_none()) {
+    if analyzer_drains(state, loading.is_none()) {
         drain_analyzer(ui.ctx(), state);
     } else {
         state.analyzer_drained = None;
-    }
-
-    // SETUP on the HD skin is a page over whatever the screen shows, and the pen goes to the
-    // firmware only while its LCD is visible.
-    let setup_page_on_hd = state.skin == SkinMode::Hd && state.setup_open;
-    if !use_native_hd && loading.is_none() && !setup_page_on_hd {
-        let lcd = ui.interact(rect, ui.scope_id().with("lcd"), Sense::click_and_drag());
-        update_pen(ui, state, &lcd, rect);
-    } else if state.pen_active {
-        // The LCD is covered (SETUP, an editor or the loading view): lift a pen still held on it.
-        release_pen(state);
     }
 
     if use_native_hd {
@@ -594,22 +402,22 @@ pub(crate) fn screen_area(ui: &mut egui::Ui, state: &mut State, snap: &Snapshot,
     // Where the XMOD page goes, when it is the screen's page.
     let mut xmod_body = None;
     match &loading {
-        None if use_native_hd && state.card == CardMode::VSynth => {
+        None if state.card == CardMode::VSynth => {
             let painted_3d = bg3d_frame(ui, state, rect);
             let (actions, body) = native_ui::draw(ui, rect, &mut state.native_ui, state.catalog.as_deref(), !painted_3d, state.setup_open);
             native_actions = actions;
             setup_body = state.setup_open.then_some(body);
             xmod_body = on_xmod(state).then_some(body);
         }
-        None if use_native_hd => {
+        None => {
             let painted_3d = bg3d_frame(ui, state, rect);
             let (actions, body) = native_ui::card::draw(ui, rect, &mut state.card_ui, !painted_3d, state.setup_open);
             native_actions = actions;
             setup_body = state.setup_open.then_some(body);
             xmod_body = on_xmod(state).then_some(body);
         }
-        _ if setup_page_on_hd => {
-            // Over the loading view or the firmware's LCD: an opaque page under the floating keys.
+        _ if state.setup_open => {
+            // Over the loading view: an opaque page under the floating keys.
             free_bg3d(ui, state, rect);
             ui.painter().rect_filled(rect, egui::CornerRadius::ZERO, theme::VOID);
             setup_body = Some(crate::panels::hd::page_body(rect));
@@ -617,17 +425,13 @@ pub(crate) fn screen_area(ui: &mut egui::Ui, state: &mut State, snap: &Snapshot,
         }
         Some(view) => {
             free_bg3d(ui, state, rect);
-            skin::draw_loading(ui.painter(), rect, view, state.backlight);
-        }
-        None => {
-            free_bg3d(ui, state, rect);
-            draw_lcd(ui.painter(), state, rect);
+            skin::draw_loading(ui.painter(), rect, view);
         }
     }
     // The feed is armed only while the HD ARP page records (and that page was drawn this frame).
     state.hub.record.set_armed(use_native_hd && state.native_ui.rec_armed());
     // The editor's actions belong to the screen it drew this frame: they go out before the page can
-    // change the card or the skin.
+    // change the card.
     dispatch(state, native_actions);
     if let Some(body) = xmod_body {
         state.params.xmod.show(ui, body);
@@ -648,8 +452,8 @@ fn on_xmod(state: &State) -> bool {
 }
 
 /// SETUP's sections as the HD screen's page: a scrolling column in `body`, the width of the page.
-/// `titled` puts the window's SETUP header and close key above them, for a page no navigation line
-/// names (over the loading view or the firmware's LCD).
+/// `titled` puts SETUP's header and close key above them, for a page no navigation line
+/// names (over the loading view).
 fn setup_page(ui: &mut egui::Ui, state: &mut State, snap: &Snapshot, body: Rect, titled: bool) {
     let mut page = ui.new_child(egui::UiBuilder::new().max_rect(body));
     page.set_clip_rect(body);
@@ -763,15 +567,13 @@ fn bg_view(state: &State) -> BgView {
     }
 }
 
-/// Carry out the native editors' actions: MIDI to the engine, the LCD skin, SETUP and
-/// all notes off.
+/// Carry out the native editors' actions: MIDI to the engine, SETUP and all notes off.
 pub(crate) fn dispatch(state: &mut State, actions: Vec<NativeAction>) {
     for action in actions {
         match action {
             NativeAction::MidiRaw(bytes) => {
                 state.hub.send_midi_raw(bytes);
             }
-            NativeAction::SwitchToLcd => set_skin_mode(state, SkinMode::Lcd),
             NativeAction::ToggleSetup => toggle_setup(state),
             NativeAction::SetSetup(open) => set_setup_open(state, open),
             NativeAction::Panic => state.hub.request_all_notes_off(),
@@ -810,40 +612,11 @@ pub(crate) fn engine_info(state: &State, snap: &Snapshot) -> native_ui::EngineIn
     }
 }
 
-pub(crate) fn set_skin_mode(state: &mut State, mode: SkinMode) {
-    if state.skin == mode {
-        return;
-    }
-    // The new skin keeps the zoom the window has against the old skin's default, so a window at
-    // its default opens the other skin at that skin's default (the two defaults differ).
-    let scale = crate::window_scale::current_scale(&state.params.editor_state, state.skin)
-        / crate::window_scale::default_scale(state.skin)
-        * crate::window_scale::default_scale(mode);
-    state.skin = mode;
-    if let Ok(mut saved) = state.params.skin.lock() {
-        mode.name().clone_into(&mut saved);
-    }
-    state.params.settings.remember(Change::Skin(mode));
-    state.hub.set_hd_wanted(mode == SkinMode::Hd);
-    if mode == SkinMode::Lcd {
-        state.lcd_shown.clear();
-    }
-    let (min, max) = crate::window_scale::scale_range(crate::editor_size(mode));
-    let scale = scale.clamp(min, max);
-    state.params.editor_state.set_requested_size(crate::window_scale::scaled_size(crate::editor_size(mode), scale));
-    state.settled_scale = Some((mode, scale));
-}
-
-/// Keep the scale the user last settled on for new instances, if the window has it now. The host
-/// answers a size request before the editor draws again (the editor loop in `nih_plug_egui` asks
-/// it first thing in each pass, and keeps the new size only when the host agrees), so at the next
-/// draw the window is at the asked size or the host refused it; then nothing is kept. A host that
-/// agrees but makes the window another size can't be told apart.
 fn keep_settled_scale(state: &mut State) {
-    if let Some((skin, scale)) = state.settled_scale.take()
-        && state.params.editor_state.size() == crate::window_scale::scaled_size(crate::editor_size(skin), scale)
+    if let Some(scale) = state.settled_scale.take()
+        && state.params.editor_state.size() == crate::window_scale::scaled_size(crate::editor_size(), scale)
     {
-        state.params.settings.remember(Change::Scale(skin, scale));
+        state.params.settings.remember(Change::Scale(scale));
     }
 }
 
@@ -895,155 +668,8 @@ fn latency_readout(reported_ms: f32, stats: Option<&Stats>) -> (String, Option<S
     (format!("{:.1} ms", reported_ms + ms(extra)), Some(note))
 }
 
-/// The original 320×240 VRAM LCD texture on the screen area (used in `SkinMode::Lcd` and when a
-/// V-Card such as VC-1 D-50 or VC-2 Vocal Designer is booted).
-pub(crate) fn draw_lcd(painter: &egui::Painter, state: &State, rect: Rect) {
-    if let Some(texture) = state.lcd.as_ref() {
-        painter.image(
-            texture.id(),
-            rect,
-            Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
-            Color32::WHITE,
-        );
-        if state.skin == SkinMode::Lcd {
-            skin::draw_lcd_glass_overlay(painter, rect);
-        }
-    }
-}
-
-/// The LCD pixel under a screen offset `offset` (logical points) on a screen `extent` points long
-/// showing `pixels` LCD pixels, clamped to the LCD.
-#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "clamped to 0..size before the cast")]
-fn lcd_pixel(offset: f32, extent: f32, pixels: usize, max: f32) -> u16 {
-    #[allow(clippy::cast_precision_loss, reason = "the LCD is 320 x 240")]
-    let per_point = pixels as f32 / extent.max(1.0);
-    (offset * per_point).floor().clamp(0.0, max) as u16
-}
-
-/// Send the pen to the engine: down at the pixel under the pointer while the press started on the
-/// LCD, moved as the pointer moves, and lifted on release. Also forwards mouse-wheel scrolling
-/// while hovering the LCD to the VALUE dial so any selected onscreen knob or slider can be adjusted
-/// directly under the cursor. Only changes are sent.
-#[allow(
-    clippy::cast_possible_truncation,
-    reason = "dial steps are clamped to +-DIAL_STEPS_PER_FRAME before the cast"
-)]
-pub(crate) fn update_pen(ui: &egui::Ui, state: &mut State, response: &egui::Response, lcd_rect: Rect) {
-    if response.hovered() {
-        let scroll = ui.input_mut(|i| std::mem::replace(&mut i.smooth_scroll_delta, Vec2::ZERO));
-        if scroll.y != 0.0 {
-            state.dial_drag += scroll.y;
-            let steps = (state.dial_drag / DIAL_STEP).trunc().clamp(-DIAL_STEPS_PER_FRAME, DIAL_STEPS_PER_FRAME);
-            if steps != 0.0 {
-                state.dial_drag -= steps * DIAL_STEP;
-                state.hub.panel_input(PanelInput::Dial { steps: steps as i8 });
-                state.dial_turn += steps as i32;
-            }
-        }
-    }
-    let (held, pointer) = ui.input(|i| (i.pointer.primary_down(), i.pointer.interact_pos()));
-    if !held {
-        if state.pen_active {
-            release_pen(state);
-        }
-        return;
-    }
-    if !state.pen_active && !response.is_pointer_button_down_on() {
-        return;
-    }
-    let Some(pos) = pointer else {
-        return;
-    };
-    state.pen_active = true;
-    let x = lcd_pixel(pos.x - lcd_rect.left(), lcd_rect.width(), LCD_WIDTH, LCD_MAX_X);
-    let y = lcd_pixel(pos.y - lcd_rect.top(), lcd_rect.height(), LCD_HEIGHT, LCD_MAX_Y);
-    if state.pen != Some((x, y)) {
-        state.pen = Some((x, y));
-        state.hub.panel_input(PanelInput::Touch { x, y, down: true });
-    }
-}
-
-/// Press or release a switch on the engine. Only one switch is held at a time: pressing another
-/// releases the first. Repeat keys keep repeating while held.
-pub(crate) fn sync_switch(state: &mut State, switch: Switch, down: bool) {
-    if down {
-        if state.held_switch != Some(switch) {
-            if let Some(previous) = state.held_switch.take() {
-                state.hub.panel_input(PanelInput::Switch { switch: previous, down: false });
-            }
-            state.held_switch = Some(switch);
-            state.hub.panel_input(PanelInput::Switch { switch, down: true });
-        }
-    } else if state.held_switch == Some(switch) {
-        state.held_switch = None;
-        state.hub.panel_input(PanelInput::Switch { switch, down: false });
-    }
-}
-
-/// The dimple's angle: one wheel step is [`layout::DEGREES_PER_STEP`].
-#[allow(clippy::cast_precision_loss, reason = "the turn is a few detents; far below 2^24")]
-pub(crate) fn dimple_degrees(turn: i32) -> f32 {
-    turn as f32 * layout::DEGREES_PER_STEP
-}
-
-/// The value dial. Dragging right or up, or scrolling up, turns it one detent per [`DIAL_STEP`] pixels
-/// or points; dragging left or down, or scrolling down, turns it the other way. Each detent is one
-/// encoder packet, so the patch number moves by one per detent.
-#[allow(clippy::cast_possible_truncation, clippy::cast_precision_loss, reason = "the step count is clamped to +-DIAL_STEPS_PER_FRAME before the cast; the turn is small")]
-pub(crate) fn turn_dial(ui: &mut egui::Ui, state: &mut State, response: &egui::Response) {
-    if response.dragged() {
-        let d = response.drag_delta();
-        state.dial_drag += d.x - d.y;
-    }
-    if response.hovered() {
-        let scroll = ui.input_mut(|i| std::mem::replace(&mut i.smooth_scroll_delta, Vec2::ZERO));
-        state.dial_drag += scroll.y;
-    }
-    if response.drag_stopped() {
-        state.dial_drag = 0.0;
-    }
-    let steps = (state.dial_drag / DIAL_STEP).trunc().clamp(-DIAL_STEPS_PER_FRAME, DIAL_STEPS_PER_FRAME);
-    if steps != 0.0 {
-        state.dial_drag -= steps * DIAL_STEP;
-        state.hub.panel_input(PanelInput::Dial { steps: steps as i8 });
-        state.dial_turn += steps as i32;
-    }
-}
-
-/// Edit knob `knob` (0..8, the panel's knob `knob + 1`). Dragging up or right, or scrolling up, turns
-/// it up; the value is 0..=127 and a packet is sent only when it changes.
-#[allow(clippy::cast_possible_truncation, reason = "the knob index is below KNOB_COUNT, which fits in u8")]
-pub(crate) fn turn_knob(ui: &mut egui::Ui, state: &mut State, knob: usize, response: &egui::Response) {
-    if response.dragged() {
-        let d = response.drag_delta();
-        state.knob_drag[knob] += d.x - d.y;
-    }
-    if response.hovered() {
-        let scroll = ui.input_mut(|i| std::mem::replace(&mut i.smooth_scroll_delta, Vec2::ZERO));
-        state.knob_drag[knob] += scroll.y;
-    }
-    if response.drag_stopped() {
-        state.knob_drag[knob] = 0.0;
-    }
-    let steps = (state.knob_drag[knob] / KNOB_STEP).trunc().clamp(-64.0, 64.0);
-    if steps != 0.0 {
-        state.knob_drag[knob] -= steps * KNOB_STEP;
-        let value = knob_after(state.knobs[knob], steps as i32);
-        if value != state.knobs[knob] {
-            state.knobs[knob] = value;
-            state.hub.panel_input(PanelInput::Knob { knob: knob as u8, value });
-        }
-    }
-}
-
-/// The knob value `steps` steps from `value`, kept to the 7-bit range.
-#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "clamped to 0..=KNOB_MAX before the cast")]
-fn knob_after(value: u8, steps: i32) -> u8 {
-    (i32::from(value) + steps).clamp(0, i32::from(KNOB_MAX)) as u8
-}
-
 /// The HD page's own header, for the page no navigation line names: SETUP in tracked caps and the
-/// close cross, as a popover's header. Returns `true` when the cross is clicked.
+/// close cross, as the kit's popover header. Returns `true` when the cross is clicked.
 fn page_header(ui: &mut egui::Ui, title: &str) -> bool {
     let (row, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 44.0), Sense::hover());
     let hit = Rect::from_center_size(Pos2::new(row.right() - 16.0, row.center().y), Vec2::splat(40.0));
@@ -1083,45 +709,12 @@ fn segment(ui: &mut egui::Ui, labels: &[String], selected: usize) -> Option<usiz
     response.changed().then_some(picked)
 }
 
-/// The SETUP popover: a status header over the four sections (GENERAL, SOUNDS, DISPLAY, ENGINE).
-/// Its body scrolls when the window is shorter than the list.
-fn setup_window(ctx: &egui::Context, state: &mut State, snap: &Snapshot) {
-    // Closed: no window, and the menus inside it do not come back with it.
-    if !state.setup_open {
-        set_setup_open(state, false);
-        return;
-    }
-    let screen = ctx.content_rect();
-    let at = Pos2::new(screen.center().x - SETUP_WIDTH / 2.0, screen.top() + SETUP_TOP);
-    let body_max = (screen.height() - SETUP_TOP - SETUP_CHROME).max(120.0);
-    let popover = zerosize_ui::Popover::new("SETUP").width(SETUP_WIDTH).id_salt("setup").show(ctx, at, |ui| {
-        divider(ui);
-        fit_scroll(ui, "setup_scroll", body_max, |ui| setup_sections(ui, state, snap));
-    });
-    if popover.close {
-        set_setup_open(state, false);
-    }
-}
-
-/// A scrolling body at most `max` tall that shrinks to its content. A popover's area offers its
-/// contents the size it had last frame, and a scroll area's own size is what the area keeps, so
-/// the body could never grow back from a short first frame. It therefore asks for at least the
-/// content height it measured last frame (the whole `max` on the first frame).
-fn fit_scroll<R>(ui: &mut egui::Ui, id: &str, max: f32, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
-    let memory = egui::Id::unique(("setup-body-height", id));
-    let known = ui.ctx().data(|d| d.get_temp::<f32>(memory)).unwrap_or(max);
-    let shown = egui::ScrollArea::vertical().id_salt(id).max_height(max).min_scrolled_height(known.min(max)).show(ui, add);
-    ui.ctx().data_mut(|d| d.insert_temp(memory, shown.content_size.y.min(max)));
-    shown.inner
-}
-
-/// Open or close SETUP. Opening it closes every other overlay (the screen's pickers, BANK), and
+/// Open or close SETUP. Opening it closes every other overlay (the screen's pickers), and
 /// none opens while it is open (see `NativeUiState::overlays_locked`). Closing it closes the SOUNDS
 /// tab's menus, which live inside it. Pending file dialogs are left alone.
 pub(crate) fn set_setup_open(state: &mut State, open: bool) {
     if open {
         state.native_ui.close_overlays();
-        state.bank_open = false;
     } else {
         state.sounds.close_menus();
     }
@@ -1238,37 +831,16 @@ fn general_tab(ui: &mut egui::Ui, state: &mut State, snap: &Snapshot) {
     });
 }
 
-/// DISPLAY: the skin and the backlight.
+/// DISPLAY: the 3D background.
 fn display_tab(ui: &mut egui::Ui, state: &mut State) {
-    settings_row(ui, "SKIN", LABEL_WIDTH, |ui| {
-        let labels: Vec<String> = SkinMode::ALL.iter().map(|mode| mode.label().to_uppercase()).collect();
-        let selected = SkinMode::ALL.iter().position(|&mode| mode == state.skin).unwrap_or(0);
-        if let Some(i) = segment(ui, &labels, selected) {
-            set_skin_mode(state, SkinMode::ALL[i]);
+    settings_row(ui, "3D BACKGROUND", LABEL_WIDTH, |ui| {
+        let labels = ["OFF".to_owned(), "ON".to_owned()];
+        let on = state.params.bg3d.load(Ordering::Relaxed);
+        if let Some(i) = segment(ui, &labels, usize::from(on)) {
+            choose_bg3d(state, i == 1);
         }
     });
     ui.add_space(SPACE_3);
-
-    settings_row(ui, "BACKLIGHT", LABEL_WIDTH, |ui| {
-        const COLOURS: [Backlight; 3] = [Backlight::Red, Backlight::Amber, Backlight::Green];
-        let labels: Vec<String> = COLOURS.iter().map(|colour| colour.name().to_uppercase()).collect();
-        let selected = COLOURS.iter().position(|&colour| colour == state.backlight).unwrap_or(0);
-        if let Some(i) = segment(ui, &labels, selected) {
-            choose_backlight(state, COLOURS[i]);
-        }
-    });
-    ui.add_space(SPACE_3);
-
-    if state.skin == SkinMode::Hd {
-        settings_row(ui, "3D BACKGROUND", LABEL_WIDTH, |ui| {
-            let labels = ["OFF".to_owned(), "ON".to_owned()];
-            let on = state.params.bg3d.load(Ordering::Relaxed);
-            if let Some(i) = segment(ui, &labels, usize::from(on)) {
-                choose_bg3d(state, i == 1);
-            }
-        });
-        ui.add_space(SPACE_3);
-    }
 }
 
 /// ENGINE: the buffer, the engine's numbers and the analog channels.
@@ -1303,20 +875,7 @@ fn choose_card(state: &mut State, card: CardMode) {
     }
     state.native_ui.reset();
     state.card_ui.reset();
-    state.lcd_shown.clear();
     state.hub.set_card(state.card);
-}
-
-/// The user's backlight: shown, saved with the project and kept for new instances.
-fn choose_backlight(state: &mut State, backlight: Backlight) {
-    if state.backlight == backlight {
-        return;
-    }
-    state.backlight = backlight;
-    if let Ok(mut saved) = state.params.backlight.lock() {
-        backlight.name().clone_into(&mut saved);
-    }
-    state.params.settings.remember(Change::Backlight(backlight));
 }
 
 /// The user's 3D BACKGROUND: shown at once, kept for the instance and for new instances. Not saved
@@ -1344,50 +903,6 @@ fn choose_daw_sync(params: &VxtParams, on: bool) {
 /// Whether DAW SYNC is on: the saved setting, on unless it says `off`.
 fn daw_sync_on(params: &VxtParams) -> bool {
     params.daw_sync.lock().map_or(true, |name| name.as_str() != "off")
-}
-
-/// The BANK popover: BANK down and up, and NUM 1 to 10 (the palette keys).
-fn bank_window(ctx: &egui::Context, state: &mut State) {
-    if !state.bank_open {
-        return;
-    }
-    let screen = ctx.content_rect();
-    let at = Pos2::new(screen.right() - 20.0 - BANK_WIDTH, screen.bottom() - 20.0 - BANK_HEIGHT);
-    let popover = zerosize_ui::Popover::new("BANK").width(BANK_WIDTH).id_salt("bank").show(ctx, at, |ui| {
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = SPACE_4;
-            let down = zerosize_ui::Button::new("BANK").icon(Icon::Down).width(BANK_KEY_W);
-            popover_switch(ui, state, down, Switch::BankDown, "BANK down: bank down by 10 patches.");
-            let up = zerosize_ui::Button::new("BANK").icon(Icon::Up).width(BANK_KEY_W);
-            popover_switch(ui, state, up, Switch::BankUp, "BANK up: bank up by 10 patches.");
-        });
-        ui.add_space(SPACE_3);
-        ui.add(zerosize_ui::Label::caption("NUM 1 TO 10 (PALETTE PAGE)"));
-        ui.add_space(SPACE_2);
-        for (row, switches) in NUM_SWITCHES.chunks(5).enumerate() {
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = SPACE_3;
-                for (i, switch) in switches.iter().enumerate() {
-                    let number = row * 5 + i;
-                    let label = if number == 9 { "0".to_owned() } else { (number + 1).to_string() };
-                    let key = zerosize_ui::Button::new(&label).width(NUM_KEY_W);
-                    popover_switch(ui, state, key, *switch, "Loads the patch shown on this tile of the PALETTE page.");
-                }
-            });
-        }
-    });
-    if popover.close {
-        state.bank_open = false;
-    }
-    // BANK never shows over SETUP: SETUP closes it when it opens, and it stays closed meanwhile.
-    state.bank_open = state.bank_open && !state.setup_open;
-}
-
-/// A popover key that sends a switch while it is held.
-fn popover_switch(ui: &mut egui::Ui, state: &mut State, key: zerosize_ui::Button<'_>, switch: Switch, hint: &str) {
-    let response = ui.add(key);
-    sync_switch(state, switch, response.is_pointer_button_down_on());
-    response.on_hover_text(hint);
 }
 
 /// The open flag of the analog channels. It lives in the egui context, so it is kept between frames
@@ -1562,8 +1077,8 @@ fn read_p00_bytes(path: &Path) -> Result<(String, Vec<u8>), String> {
     Ok((name, bytes))
 }
 
-/// Wraps the egui editor so the engine publishes its framebuffer only while a window is open, and
-/// pins the window to the persisted skin's panel size.
+/// Wraps the egui editor so the engine publishes its synth state only while a window is open, and
+/// pins the window to the design's size.
 pub struct Monitor {
     inner: Box<dyn Editor>,
     hub: Arc<Hub>,
@@ -1582,11 +1097,11 @@ impl Editor for Monitor {
         // The window opens at the size the inner editor reads from its state, so pin that first.
         crate::pin_persisted_editor_size(&self.params);
         let window = self.inner.spawn(parent, context);
-        self.hub.set_framebuffer_wanted(true);
+        self.hub.set_editor_open(true);
         Box::new(OpenWindow { _window: window, hub: Arc::clone(&self.hub) })
     }
 
-    /// The panel's size for the current skin, in logical points: the requested size while the host
+    /// The panel's size in logical points: the requested size while the host
     /// is being asked to resize, the pinned size otherwise. A host asks for it before `spawn`, so
     /// the persisted size is pinned here too (as `spawn` does), unless the window is open: then
     /// the size is the open window's, and is left alone.
@@ -1620,7 +1135,7 @@ impl Editor for Monitor {
     }
 }
 
-/// The open window. Dropping it turns the framebuffer publishing off.
+/// The open window. Dropping it turns the synth state's publishing off.
 struct OpenWindow {
     _window: Box<dyn Any + Send>,
     hub: Arc<Hub>,
@@ -1628,20 +1143,13 @@ struct OpenWindow {
 
 impl Drop for OpenWindow {
     fn drop(&mut self) {
-        self.hub.set_framebuffer_wanted(false);
+        self.hub.set_editor_open(false);
         // A closed window records nothing; the drops count starts again with the next window.
         self.hub.record.set_armed(false);
         self.hub.record.reset_dropped();
         // Closing the panel is a natural point to save: take the state now, off this thread.
         self.hub.save_soon();
     }
-}
-
-/// Lift the pen from the firmware's LCD.
-fn release_pen(state: &mut State) {
-    state.pen_active = false;
-    state.pen = None;
-    state.hub.panel_input(PanelInput::Touch { x: 0, y: 0, down: false });
 }
 
 #[cfg(test)]
@@ -1804,8 +1312,6 @@ mod tests {
             pad_y: crate::controller::int_param(vxt_engine::controllers::Controller::PadY),
             beam: crate::controller::int_param(vxt_engine::controllers::Controller::Beam),
             package_path: std::sync::Mutex::new(String::new()),
-            backlight: std::sync::Mutex::new(String::new()),
-            skin: std::sync::Mutex::new(String::new()),
             buffer: crate::buffer::BufferField::new(Arc::clone(&hub)),
             daw_sync: std::sync::Mutex::new(String::new()),
             bg3d: std::sync::atomic::AtomicBool::new(true),
@@ -1822,28 +1328,26 @@ mod tests {
         State::new(hub, Arc::new(params))
     }
 
-    /// SETUP opening closes the screen's wave picker and BANK, by either of its keys (the screen's
-    /// SETUP key and the XT panel's); closing and opening it again brings neither back.
+    /// SETUP opening closes the screen's wave picker; closing and opening it again brings it back
+    /// only when the picker is opened again.
     #[test]
     fn opening_setup_closes_the_other_overlays() {
         let mut s = state();
         s.native_ui.picker = Some(native_ui::ActivePicker::PcmWave { osc2: false });
-        s.bank_open = true;
         dispatch(&mut s, vec![NativeAction::ToggleSetup]);
         assert!(s.setup_open);
         assert_eq!(s.native_ui.picker, None, "the sample selector closed");
-        assert!(!s.bank_open, "BANK closed");
         dispatch(&mut s, vec![NativeAction::ToggleSetup]);
         assert!(!s.setup_open);
         assert_eq!(s.native_ui.picker, None);
 
         s.native_ui.picker = Some(native_ui::ActivePicker::MatrixDest { slot: 2, second: true });
         toggle_setup(&mut s);
-        assert!(s.setup_open && s.native_ui.picker.is_none(), "the XT panel's SETUP key closes it too");
+        assert!(s.setup_open && s.native_ui.picker.is_none(), "the SETUP key closes the picker too");
     }
 
     /// While SETUP is open the screen is drawn with its overlays locked, so no picker opens (see
-    /// `native_ui::tests::no_picker_opens_while_setup_is_open`), and BANK stays closed.
+    /// `native_ui::tests::no_picker_opens_while_setup_is_open`).
     #[test]
     fn while_setup_is_open_no_overlay_opens() {
         let ctx = egui::Context::default();
@@ -1855,14 +1359,11 @@ mod tests {
             let raw = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
             ctx.run_ui(raw, |ui| {
                 egui::CentralPanel::default().frame(egui::Frame::NONE).show(ui, |ui| screen_area(ui, s, &snap, screen));
-                bank_window(&ctx, s);
             }).drop_without_applying_deltas();
         };
         toggle_setup(&mut s);
-        s.bank_open = true;
         frame(&mut s);
         assert!(s.native_ui.overlays_locked, "the screen is told SETUP is open");
-        assert!(!s.bank_open, "BANK does not open over SETUP");
         s.native_ui.open_picker(native_ui::ActivePicker::PcmWave { osc2: true });
         assert_eq!(s.native_ui.picker, None);
 
@@ -1891,7 +1392,7 @@ mod tests {
         fn param_values_changed(&self) {}
     }
 
-    /// A monitor over an editor whose persisted size is `size`, for an unset (HD) skin.
+    /// A monitor over an editor whose persisted size is `size`.
     fn monitor_with_size(size: (u32, u32)) -> Monitor {
         let hub = Arc::new(Hub::new());
         let params = Arc::new(VxtParams {
@@ -1903,8 +1404,6 @@ mod tests {
             pad_y: crate::controller::int_param(vxt_engine::controllers::Controller::PadY),
             beam: crate::controller::int_param(vxt_engine::controllers::Controller::Beam),
             package_path: std::sync::Mutex::new(String::new()),
-            backlight: std::sync::Mutex::new(String::new()),
-            skin: std::sync::Mutex::new(String::new()),
             buffer: crate::buffer::BufferField::new(Arc::clone(&hub)),
             daw_sync: std::sync::Mutex::new(String::new()),
             bg3d: std::sync::atomic::AtomicBool::new(true),
@@ -1924,47 +1423,12 @@ mod tests {
 
     #[test]
     fn a_host_asking_for_the_size_before_spawn_gets_the_pinned_size() {
-        // A project saved by an older build (1040 x 606) opens at the HD skin's default size.
+        // A project saved by an older build (1040 x 606) opens at the default size.
         let monitor = monitor_with_size((1040, 606));
-        assert_eq!(monitor.size(), crate::default_editor_size(crate::skin::layout::SkinMode::Hd));
-        // A saved size that is the skin's panel at a scale in range is kept.
+        assert_eq!(monitor.size(), crate::default_editor_size());
+        // A saved size that is the design's shape at a scale in range is kept.
         let kept = crate::window_scale::scaled_size(crate::EDITOR_SIZE, 0.75);
         assert_eq!(monitor_with_size(kept).size(), kept);
-    }
-
-    #[test]
-    fn knob_values_step_and_stop_at_the_ends_of_the_range() {
-        assert_eq!(knob_after(64, 1), 65);
-        assert_eq!(knob_after(64, -3), 61);
-        assert_eq!(knob_after(126, 5), KNOB_MAX);
-        assert_eq!(knob_after(2, -9), 0);
-        assert_eq!(knob_after(KNOB_START, 0), KNOB_START);
-    }
-
-    #[test]
-    fn dimple_turns_twelve_degrees_per_detent() {
-        assert!(dimple_degrees(0).abs() < 1e-6);
-        assert!((dimple_degrees(1) - 12.0).abs() < 1e-6);
-        assert!((dimple_degrees(-2) + 24.0).abs() < 1e-6);
-    }
-
-    #[test]
-    fn lcd_pixels_are_rgb_from_the_framebuffer_word() {
-        let mut fb = vec![0u32; LCD_WIDTH * LCD_HEIGHT];
-        fb[0] = 0x00FF_8000;
-        fb[LCD_WIDTH * LCD_HEIGHT - 1] = 0x0012_3456;
-        let image = State::lcd_image(&fb);
-        assert_eq!(image.size, [LCD_WIDTH, LCD_HEIGHT]);
-        assert_eq!(image.pixels[0], Color32::from_rgb(255, 128, 0));
-        assert_eq!(image.pixels[LCD_WIDTH * LCD_HEIGHT - 1], Color32::from_rgb(0x12, 0x34, 0x56));
-    }
-
-    #[test]
-    fn short_framebuffer_is_padded_with_black() {
-        let image = State::lcd_image(&[0x00FF_FFFF]);
-        assert_eq!(image.pixels[0], Color32::WHITE);
-        assert_eq!(image.pixels[1], Color32::BLACK);
-        assert_eq!(image.pixels.len(), LCD_WIDTH * LCD_HEIGHT);
     }
 
     /// An editor that opens again starts its panel at the power-on values and resends them to the
@@ -2058,29 +1522,20 @@ mod tests {
         assert!(!s.setup_open, "the page click closed SETUP");
     }
 
-    /// SETUP is a window on the LCD skin and a page of the screen on the HD skin.
+    /// SETUP is a page of the screen, over the native editor or the loading view.
     #[test]
-    fn setup_is_a_window_on_the_lcd_skin_and_a_page_on_the_hd_skin() {
+    fn setup_is_a_page_of_the_screen() {
         let mut s = state();
         s.setup_open = true;
-        assert_eq!(s.skin, SkinMode::Hd);
-        assert!(!setup_window_shown(&s));
-        let window = frame_text(&mut s, |ui, s, snap| setup_overlay(ui.ctx(), s, snap));
-        assert!(!window.contains("GENERAL"), "HD: no Setup window");
-        let page = frame_text(&mut s, paint_screen);
-        assert!(page.contains("GENERAL") && page.contains("ENGINE"), "HD: the sections are the page");
-
-        s.skin = SkinMode::Lcd;
-        assert!(setup_window_shown(&s));
-        let window = frame_text(&mut s, |ui, s, snap| setup_overlay(ui.ctx(), s, snap));
-        assert!(window.contains("GENERAL"), "LCD: the Setup window");
+        let window = frame_text(&mut s, |ui, s, snap| paint_screen(ui, s, snap));
+        assert!(window.contains("GENERAL") && window.contains("ENGINE"), "the sections are the page");
+        assert!(setup_text(&mut s).contains("PACKAGE"), "the page lists the package row");
     }
 
     /// Over the loading view (no package yet) the gear opens SETUP's page, which then shows PACKAGE.
     #[test]
     fn over_the_loading_view_the_gear_shows_the_setup_page() {
         let mut s = state();
-        assert_eq!(s.skin, SkinMode::Hd);
         let before = frame_text(&mut s, paint_screen);
         assert!(!before.contains("GENERAL"), "no SETUP page before the gear");
         dispatch(&mut s, vec![NativeAction::ToggleSetup]);
@@ -2098,28 +1553,16 @@ mod tests {
         assert!(s.setup_open);
     }
 
-    /// Choosing the LCD skin while the page is open keeps SETUP open, and the next frame draws its window.
-    #[test]
-    fn choosing_the_lcd_skin_keeps_setup_open_and_its_window_shows() {
-        let mut s = state();
-        s.setup_open = true;
-        set_skin_mode(&mut s, SkinMode::Lcd);
-        assert!(s.setup_open);
-        let text = frame_text(&mut s, |ui, s, snap| setup_overlay(ui.ctx(), s, snap));
-        assert!(text.contains("GENERAL"), "the next frame draws the Setup window");
-    }
-
     #[test]
     fn setup_sections_show_the_four_headings_in_order() {
         let mut s = state();
-        assert_eq!(s.skin, SkinMode::Hd, "the 3D BACKGROUND row shows on the HD skin");
         let text = setup_text(&mut s);
         let at: Vec<usize> = ["GENERAL", "SOUNDS", "DISPLAY", "ENGINE"]
             .into_iter()
             .map(|heading| text.find(heading).unwrap_or_else(|| panic!("{heading} is not painted")))
             .collect();
         assert!(at.windows(2).all(|pair| pair[0] < pair[1]), "headings out of order: {at:?}");
-        for row in ["PACKAGE", "SKIN", "3D BACKGROUND", "BUFFER"] {
+        for row in ["PACKAGE", "3D BACKGROUND", "BUFFER"] {
             assert_eq!(text.matches(row).count(), 1, "{row} is painted once");
         }
     }
@@ -2142,14 +1585,13 @@ mod tests {
             .collect()
     }
 
-    /// The 3D BACKGROUND row is offered on the HD skin only.
+    /// The DISPLAY tab offers the 3D BACKGROUND row.
     #[test]
-    fn the_display_tab_offers_the_3d_background_on_the_hd_skin_only() {
+    fn the_display_tab_offers_the_3d_background() {
         let mut s = state();
-        assert_eq!(s.skin, SkinMode::Hd);
-        assert!(display_text(&mut s).contains("3D BACKGROUND"), "HD skin");
-        s.skin = SkinMode::Lcd;
-        assert!(!display_text(&mut s).contains("3D BACKGROUND"), "LCD skin");
+        let text = display_text(&mut s);
+        assert!(text.contains("3D BACKGROUND"), "the row is offered");
+        assert!(!text.contains("SKIN"), "no skin row: {text}");
     }
 
     /// Choosing OFF or ON in DISPLAY switches the 3D background live, and the parameter the
@@ -2183,8 +1625,9 @@ mod tests {
         assert_eq!(bg_view(&s), BgView::Card);
     }
 
+    /// The V-Card is restored from the saved setting, and the default is the engine's card.
     #[test]
-    fn backlight_is_restored_from_the_saved_setting() {
+    fn the_card_is_restored_from_the_saved_setting() {
         let hub = Arc::new(Hub::new());
         let card = crate::state::CardField::new(Arc::clone(&hub));
         *card.lock().expect("the card name is not poisoned") = "vc1".into();
@@ -2197,8 +1640,6 @@ mod tests {
             pad_y: crate::controller::int_param(vxt_engine::controllers::Controller::PadY),
             beam: crate::controller::int_param(vxt_engine::controllers::Controller::Beam),
             package_path: std::sync::Mutex::new(String::new()),
-            backlight: std::sync::Mutex::new("green".into()),
-            skin: std::sync::Mutex::new("lcd".into()),
             buffer: crate::buffer::BufferField::new(Arc::clone(&hub)),
             daw_sync: std::sync::Mutex::new(String::new()),
             bg3d: std::sync::atomic::AtomicBool::new(true),
@@ -2213,11 +1654,7 @@ mod tests {
             settings: crate::settings::Global::default(),
         };
         let s = State::new(hub, Arc::new(params));
-        assert_eq!(s.backlight, Backlight::Green);
-        assert_eq!(s.skin, SkinMode::Lcd);
         assert_eq!(s.card, CardMode::Vc1);
-        assert_eq!(state().backlight, Backlight::Red);
-        assert_eq!(state().skin, SkinMode::Hd);
         assert_eq!(state().card, CardMode::VSynth);
     }
 
@@ -2227,43 +1664,35 @@ mod tests {
         use crate::settings::{Global, Settings};
         let dir = crate::settings::tests::TempDir::new("user-change");
         let plugin = crate::VxtEmulator::with_settings(Global::load(Some(dir.0.clone())));
-        let mut s = State::new(Arc::clone(&plugin.hub), Arc::clone(&plugin.params));
+        let s = State::new(Arc::clone(&plugin.hub), Arc::clone(&plugin.params));
         let other = crate::VxtEmulator::with_settings(Global::load(Some(dir.0.clone())));
 
-        set_skin_mode(&mut s, SkinMode::Lcd);
-        assert_eq!(Settings::load(Some(&dir.0)).skin, SkinMode::Lcd);
-        choose_backlight(&mut s, Backlight::Amber);
-        assert_eq!(s.params.backlight.lock().expect("not poisoned").as_str(), "amber");
         choose_daw_sync(&s.params, false);
         assert!(!daw_sync_on(&s.params));
         choose_buffer(&s.params, Buffer::Lowest);
-        s.params.settings.remember(Change::Scale(SkinMode::Lcd, 1.25));
+        s.params.settings.remember(Change::Scale(1.25));
 
         let saved = Settings::load(Some(&dir.0));
-        assert_eq!(saved.skin, SkinMode::Lcd);
-        assert_eq!(saved.backlight, Backlight::Amber);
         assert!(!saved.daw_sync);
         assert_eq!(saved.buffer, Buffer::Lowest);
-        assert!((saved.scale_lcd - 1.25).abs() < 1e-3);
+        assert!((saved.scale - 1.25).abs() < 1e-3);
 
         // The next instance starts from them; one already open keeps its own.
         let next = crate::VxtEmulator::with_settings(Global::load(Some(dir.0.clone())));
-        assert_eq!(crate::persisted_skin(&next.params), SkinMode::Lcd);
         assert_eq!(next.params.buffer.get(), Buffer::Lowest);
-        assert_eq!(next.params.editor_state.size(), crate::window_scale::scaled_size(crate::editor_size(SkinMode::Lcd), 1.25));
-        assert_eq!(crate::persisted_skin(&other.params), SkinMode::Hd);
+        assert_eq!(next.params.editor_state.size(), crate::window_scale::scaled_size(crate::editor_size(), 1.25));
         assert_eq!(other.params.buffer.get(), Buffer::DEFAULT);
         assert!(daw_sync_on(&other.params));
     }
 
-    /// A skin switch keeps the new skin's scale for new instances once the host has made the
+    /// A resize keeps the scale the window reaches for new instances, once the host has made the
     /// window that size, and nothing when the host refuses it.
     #[test]
-    fn a_skin_switch_keeps_the_scale_the_window_reaches() {
+    fn a_resize_keeps_the_scale_the_window_reaches() {
         use crate::settings::{Global, Settings};
-        use crate::window_scale::{default_scale, scaled_size};
+        use crate::window_scale::scaled_size;
         use nih_plug::params::persist::PersistentField;
-        let dir = crate::settings::tests::TempDir::new("switch-scale");
+        let dir = crate::settings::tests::TempDir::new("grip-scale");
         let plugin = crate::VxtEmulator::with_settings(Global::load(Some(dir.0.clone())));
         let mut s = State::new(Arc::clone(&plugin.hub), Arc::clone(&plugin.params));
         let host_accepts = |s: &State, size: (u32, u32)| {
@@ -2271,43 +1700,36 @@ mod tests {
             <Arc<nih_plug_egui::EguiState> as PersistentField<'_, _>>::set(&s.params.editor_state, state);
         };
 
-        // HD at 75 %, then LCD: the window goes to LCD at 120 % of its default zoom, as HD is.
         host_accepts(&s, scaled_size(crate::EDITOR_SIZE, 0.75));
-        set_skin_mode(&mut s, SkinMode::Lcd);
-        let lcd = 0.75 / default_scale(SkinMode::Hd) * default_scale(SkinMode::Lcd);
-        let lcd_size = scaled_size(crate::editor_size(SkinMode::Lcd), lcd);
-        host_accepts(&s, lcd_size);
+        s.settled_scale = Some(0.75);
         keep_settled_scale(&mut s);
-        let saved = Settings::load(Some(&dir.0));
-        assert_eq!(saved.skin, SkinMode::Lcd);
-        assert_eq!(scaled_size(crate::editor_size(SkinMode::Lcd), saved.scale_lcd), lcd_size);
+        assert!((Settings::load(Some(&dir.0)).scale - 0.75).abs() < 1e-3);
         let next = crate::VxtEmulator::with_settings(Global::load(Some(dir.0.clone())));
-        assert_eq!(next.params.editor_state.size(), lcd_size, "a new instance opens at that size");
+        assert_eq!(next.params.editor_state.size(), scaled_size(crate::EDITOR_SIZE, 0.75), "a new instance opens at that size");
 
-        // The host refuses the switch back to HD: no HD scale is kept.
-        set_skin_mode(&mut s, SkinMode::Hd);
+        // The host refuses the resize: the scale the grip settled on is not kept.
+        s.settled_scale = Some(1.0);
+        host_accepts(&s, scaled_size(crate::EDITOR_SIZE, 0.5));
         keep_settled_scale(&mut s);
-        assert!((Settings::load(Some(&dir.0)).scale_hd - Settings::default().scale_hd).abs() < 1e-6);
+        assert!((Settings::load(Some(&dir.0)).scale - 0.75).abs() < 1e-3, "the file keeps 0.75");
         assert!(s.settled_scale.is_none());
     }
 
     /// The editor is made with the plugin, before the host restores a project: opening the window
-    /// takes the restored skin, backlight and card, so the skin drawn is the one the window was
-    /// sized for.
+    /// takes the restored card, so the editor drawn is the one the project was saved with.
     #[test]
     fn opening_the_window_takes_the_settings_the_host_restored() {
         let mut s = state();
-        assert_eq!(s.skin, SkinMode::Hd);
-        "lcd".clone_into(&mut s.params.skin.lock().expect("not poisoned"));
-        "green".clone_into(&mut s.params.backlight.lock().expect("not poisoned"));
+        assert_eq!(s.card, CardMode::VSynth);
+        "vc1".clone_into(&mut s.params.card.lock().expect("not poisoned"));
         let ctx = egui::Context::default();
         ctx.run_ui(egui::RawInput::default(), |_| build(&ctx, &mut s)).drop_without_applying_deltas();
-        assert_eq!(s.skin, SkinMode::Lcd);
-        assert_eq!(s.backlight, Backlight::Green);
+        assert_eq!(s.card, CardMode::Vc1);
     }
 
+    /// One headless frame runs with no engine: the loading view shows, and no native editor does.
     #[test]
-    fn one_headless_frame_runs_and_uploads_the_panel() {
+    fn one_headless_frame_runs_and_shows_the_loading_view() {
         let ctx = egui::Context::default();
         let mut s = state();
         let mut built = false;
@@ -2318,10 +1740,7 @@ mod tests {
             }
             draw(ui, &mut s);
         }).drop_without_applying_deltas();
-        // No engine runs in this test, so the LCD keeps the black texture that `build` made.
-        let lcd = s.lcd.as_ref().expect("build creates the LCD texture");
-        assert_eq!(lcd.size(), [LCD_WIDTH, LCD_HEIGHT]);
-        assert!(s.lcd_shown.is_empty());
+        assert!(!shows_native_ui(&s));
     }
 
     #[test]
@@ -2370,58 +1789,6 @@ mod tests {
         bytes[16..24].copy_from_slice(b"PATaKATE");
         bytes[28..32].copy_from_slice(&[0x00, 0x00, 0x14, 0xFA]);
         bytes
-    }
-
-    /// Renders the SETUP popover over the HD canvas (1280 × 960 at 1x), closed analog section and open, to
-    /// `$NATIVE_UI_OUT/setup.png` and `$NATIVE_UI_OUT/setup_adc.png` for visual inspection.
-    #[test]
-    #[ignore = "writes PNG previews to $NATIVE_UI_OUT for visual inspection"]
-    #[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation, reason = "preview sizes are small")]
-    fn render_setup_preview() {
-        let Some(out) = std::env::var_os("NATIVE_UI_OUT") else {
-            eprintln!("NATIVE_UI_OUT is not set: no setup previews written");
-            return;
-        };
-        let out_dir = std::path::PathBuf::from(out);
-        std::fs::create_dir_all(&out_dir).expect("create preview directory");
-        let size = Vec2::new(crate::EDITOR_SIZE.0 as f32, crate::EDITOR_SIZE.1 as f32);
-        let snap = Snapshot {
-            package: Some(std::path::PathBuf::from("/Users/example/Downloads/V-Synth XT OS 1.2.zip")),
-            status: Some(Status::Ready { from_cache: true, elapsed: Duration::from_millis(900) }),
-            error: None,
-            stats: None,
-        };
-        let mut state = state();
-        state.setup_open = true;
-        state.speed = Some(1.0);
-        state.cpu_load = Some(0.42);
-
-        // The analog channels open on a taller canvas, so the section shows whole (on the canvas the
-        // body scrolls to it).
-        let tall = Vec2::new(size.x, 1600.0);
-        for (name, adc_open, canvas) in [("setup.png", false, size), ("setup_adc.png", true, tall)] {
-            let ctx = egui::Context::default();
-            ctx.set_fonts(crate::skin::fonts());
-            ctx.data_mut(|d| d.insert_temp(egui::Id::unique(ADC_OPEN_ID), adc_open));
-            let mut atlas = crate::native_ui::tests::Atlas::default();
-            let (rgba, w, h) = crate::native_ui::tests::render_view(&ctx, &mut atlas, canvas, 1.0, &mut |ui, screen| {
-                ui.painter().rect_filled(screen, 0.0, theme::VOID);
-                setup_window(ui.ctx(), &mut state, &snap);
-            });
-            crate::native_ui::tests::write_png(&out_dir.join(name), w as u32, h as u32, &rgba);
-        }
-
-        // The LCD skin's window (its design size, 1560 × 572 pt) with SETUP as its window, shown at the
-        // width of the other previews: the popover must fit its height, scrolling if it has to.
-        let lcd = Vec2::new(crate::panels::xt::XT_SIZE.0 as f32, crate::panels::xt::XT_SIZE.1 as f32);
-        let ctx = egui::Context::default();
-        ctx.set_fonts(crate::skin::fonts());
-        let ppp = size.x / lcd.x;
-        let (rgba, w, h) = crate::native_ui::tests::render_view(&ctx, &mut crate::native_ui::tests::Atlas::default(), lcd, ppp, &mut |ui, screen| {
-            ui.painter().rect_filled(screen, 0.0, theme::VOID);
-            setup_window(ui.ctx(), &mut state, &snap);
-        });
-        crate::native_ui::tests::write_png(&out_dir.join("setup_lcd.png"), w as u32, h as u32, &rgba);
     }
 
     /// Render the SETUP page at 1x to `$NATIVE_UI_OUT`: over the V-Synth editor, over the VC-2
@@ -2477,26 +1844,4 @@ mod tests {
         write_png(&dir.join("setup_full.png"), w as u32, h as u32, &rgba);
     }
 
-    /// Renders the BANK popover over the HD canvas at 1x to `$NATIVE_UI_OUT/bank.png`.
-    #[test]
-    #[ignore = "writes PNG previews to $NATIVE_UI_OUT for visual inspection"]
-    #[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation, reason = "preview sizes are small")]
-    fn render_bank_preview() {
-        let Some(out) = std::env::var_os("NATIVE_UI_OUT") else {
-            eprintln!("NATIVE_UI_OUT is not set: no BANK preview written");
-            return;
-        };
-        let out_dir = std::path::PathBuf::from(out);
-        std::fs::create_dir_all(&out_dir).expect("create preview directory");
-        let size = Vec2::new(crate::EDITOR_SIZE.0 as f32, crate::EDITOR_SIZE.1 as f32);
-        let mut s = state();
-        s.bank_open = true;
-        let ctx = egui::Context::default();
-        ctx.set_fonts(crate::skin::fonts());
-        let (rgba, w, h) = crate::native_ui::tests::render_view(&ctx, &mut crate::native_ui::tests::Atlas::default(), size, 1.0, &mut |ui, screen| {
-            ui.painter().rect_filled(screen, 0.0, theme::VOID);
-            bank_window(ui.ctx(), &mut s);
-        });
-        crate::native_ui::tests::write_png(&out_dir.join("bank.png"), w as u32, h as u32, &rgba);
-    }
 }

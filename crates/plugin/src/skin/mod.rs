@@ -1,12 +1,7 @@
-//! Skin support shared by the two front panels: the fonts, the loading view, the status readouts'
-//! values and the LCD glass overlay. The panels themselves are in `crate::panels`; the LCD skin's
-//! faceplate is [`xt_chassis`], rasterised with the helpers of [`chassis`].
+//! The editor's shared look: the fonts, the status strip's LED and readout values, and the loading
+//! view that stands in for the native editor until the engine can show one.
 
 pub mod assets;
-pub mod chassis;
-pub mod layout;
-pub mod xt_caps;
-pub mod xt_chassis;
 
 use std::sync::Arc;
 
@@ -14,8 +9,7 @@ use nih_plug_egui::egui::{Align2, Color32, FontData, FontDefinitions, FontFamily
 
 use crate::hub::Snapshot;
 use crate::skin::assets::{JETBRAINS_MONO, ROBOTO_CONDENSED, ROBOTO_CONDENSED_BOLD};
-use crate::skin::layout::Backlight;
-use vxt_engine::Status;
+use vxt_engine::{CardMode, Status};
 
 /// Family name of the readout font.
 const MONO: &str = "JetBrains Mono";
@@ -38,27 +32,6 @@ pub fn fonts() -> FontDefinitions {
     fonts.families.insert(FontFamily::Name(ROBOTO_BOLD.into()), vec![ROBOTO_BOLD.to_owned()]);
     zerosize_ui::text::add_fonts(&mut fonts);
     fonts
-}
-
-/// Whether the device needs the 2x images: a scale factor of 1.5 or more.
-#[must_use]
-pub fn wants_2x(pixels_per_point: f32) -> bool {
-    pixels_per_point >= 1.5
-}
-
-/// Subtle recessed glass inner bevel & faint top sheen painted over the original `320×240` LCD
-/// of the hardware-copy panel (`SkinMode::Lcd`).
-pub fn draw_lcd_glass_overlay(painter: &Painter, rect: Rect) {
-    // Crisp dark recessed inner bezel border.
-    painter.rect_stroke(
-        rect,
-        0.0,
-        nih_plug_egui::egui::Stroke::new(1.5_f32, Color32::from_rgba_unmultiplied(0, 0, 0, 180)),
-        nih_plug_egui::egui::StrokeKind::Inside,
-    );
-    // Very faint top-edge specular sheen so pixels stay 100% legible.
-    let sheen = Rect::from_min_max(rect.min, Pos2::new(rect.max.x, rect.min.y + rect.height() * 0.22));
-    painter.rect_filled(sheen, 0.0, Color32::from_rgba_unmultiplied(255, 255, 255, 8));
 }
 
 /// The status LED's state, with its colour (the busy LED is amber).
@@ -110,16 +83,6 @@ pub struct Readouts {
     pub latency_note: Option<String>,
 }
 
-/// The readout colour of a backlight.
-#[must_use]
-pub fn readout(backlight: Backlight) -> Color32 {
-    match backlight {
-        Backlight::Red => Color32::from_rgb(0xFF, 0x5A, 0x3E),
-        Backlight::Amber => Color32::from_rgb(0xFF, 0xB4, 0x3A),
-        Backlight::Green => Color32::from_rgb(0x7C, 0xE8, 0x5A),
-    }
-}
-
 /// The font family `name` at `size`, or `fallback` while egui has not bound the family yet. egui
 /// applies fonts set in one pass from the next pass on, so the first frame after the editor opens
 /// falls back.
@@ -148,10 +111,11 @@ pub fn geist_mono(painter: &Painter, size: f32) -> FontId {
     named(painter, GEIST_NUMERAL, size, FontFamily::Monospace)
 }
 
-/// What the LCD shows instead of the engine's picture: the engine's state in words, with a bar.
+/// What the screen shows instead of a native editor: the engine's state in words, with a bar, or
+/// what to do.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Loading {
-    /// Starting, or ready but without a first picture yet.
+    /// Starting, or ready but its editor not yet drawn.
     Starting,
     /// Booting from the package: the percentage of the boot cycles, 0 to 100.
     Booting(f32),
@@ -163,12 +127,17 @@ pub enum Loading {
     Error(String),
     /// No package has been chosen.
     NoPackage,
+    /// The engine runs an OS that has no native editor (not V-Synth XT OS 2.02): it plays, but its
+    /// synth state is not published.
+    NoEditor,
 }
 
-/// The loading view for a snapshot, or `None` when the live LCD should show: the engine is ready and
-/// its first framebuffer has arrived (`first_frame`).
+/// The loading view for a snapshot, or `None` when the native editor shows (`native_shown`). The
+/// native editor waits for the engine to be ready: the V-Synth editor also for the synth state
+/// (`engine_has_state`, which the engine publishes once it is ready on OS 2.02) and the card editors
+/// for their image, which is what `native_shown` tells. `card` is the V-Card the engine runs.
 #[must_use]
-pub fn loading_of(snap: &Snapshot, first_frame: bool) -> Option<Loading> {
+pub fn loading_of(snap: &Snapshot, card: CardMode, native_shown: bool, engine_has_state: bool) -> Option<Loading> {
     if let Some(error) = &snap.error {
         return Some(Loading::Error(error.clone()));
     }
@@ -178,7 +147,8 @@ pub fn loading_of(snap: &Snapshot, first_frame: bool) -> Option<Loading> {
         Some(Status::Booting { percent }) => Some(Loading::Booting(percent.clamp(0.0, 100.0))),
         Some(Status::Compiling { percent }) => Some(Loading::Compiling(percent.clamp(0.0, 100.0))),
         Some(Status::Failed(message)) => Some(Loading::Error(message.clone())),
-        Some(Status::Ready { .. }) if first_frame => None,
+        Some(Status::Ready { .. }) if native_shown => None,
+        Some(Status::Ready { .. }) if card == CardMode::VSynth && !engine_has_state => Some(Loading::NoEditor),
         None | Some(Status::Starting | Status::Ready { .. }) => Some(Loading::Starting),
     }
 }
@@ -199,7 +169,7 @@ impl Loading {
         match self {
             Loading::Booting(percent) | Loading::Compiling(percent) => Bar::Fraction(percent / 100.0),
             Loading::Starting | Loading::ReadingSnapshot => Bar::Moving,
-            Loading::Error(_) | Loading::NoPackage => Bar::Hidden,
+            Loading::Error(_) | Loading::NoPackage | Loading::NoEditor => Bar::Hidden,
         }
     }
 
@@ -212,19 +182,29 @@ impl Loading {
             Loading::ReadingSnapshot => "Loading saved state\u{2026}".into(),
             Loading::Error(_) => "The engine did not start".into(),
             Loading::NoPackage => "No package chosen".into(),
+            Loading::NoEditor => "The editor needs V-Synth XT OS 2.02".into(),
+        }
+    }
+
+    /// The line under the state, for what to do; `None` when there is nothing to do.
+    fn hint(&self) -> Option<&'static str> {
+        match self {
+            Loading::Error(_) | Loading::NoPackage => Some("Choose the V-Synth XT OS package ZIP in SETUP"),
+            Loading::NoEditor => Some("This OS still plays. Choose the 2.02 package in SETUP to edit its sounds."),
+            Loading::Starting | Loading::Booting(_) | Loading::Compiling(_) | Loading::ReadingSnapshot => None,
         }
     }
 }
 
-/// The LCD's loading screen: the dark of the faceplate, the plugin's name, the state in words, a bar
-/// and, for errors and no package, what to do. Fills `screen` (the LCD rect, 640 x 480).
-/// Asks for a repaint about 30 times a second, for the moving bar and the boot percentage.
+/// The loading screen: the dark ground, the plugin's name, the state in words, a bar and, where
+/// there is something to do, a hint. Fills `screen`. Asks for a repaint about 30 times a second, for
+/// the moving bar and the boot percentage.
 #[allow(clippy::cast_possible_truncation, reason = "the sweep phase is a fraction in 0..1, which f32 holds")]
-pub fn draw_loading(painter: &Painter, screen: Rect, view: &Loading, backlight: Backlight) {
+pub fn draw_loading(painter: &Painter, screen: Rect, view: &Loading) {
     painter.ctx().request_repaint_after(std::time::Duration::from_millis(33));
     painter.rect_filled(screen, 0.0, LOADING_BG);
     let centre = screen.center();
-    let accent = readout(backlight);
+    let accent = LOADING_ACCENT;
     painter.text(
         Pos2::new(centre.x, centre.y - 96.0),
         Align2::CENTER_TOP,
@@ -262,19 +242,15 @@ pub fn draw_loading(painter: &Painter, screen: Rect, view: &Loading, backlight: 
         painter.text(Pos2::new(centre.x, y), Align2::CENTER_TOP, shown, named(painter, ROBOTO, 15.0, FontFamily::Proportional), LOADING_MUTED);
         y += 26.0;
     }
-    if matches!(view, Loading::Error(_) | Loading::NoPackage) {
-        painter.text(
-            Pos2::new(centre.x, y),
-            Align2::CENTER_TOP,
-            "Choose the V-Synth XT OS package ZIP in SETUP",
-            named(painter, ROBOTO, 16.0, FontFamily::Proportional),
-            LOADING_MUTED,
-        );
+    if let Some(hint) = view.hint() {
+        painter.text(Pos2::new(centre.x, y), Align2::CENTER_TOP, hint, named(painter, ROBOTO, 16.0, FontFamily::Proportional), LOADING_MUTED);
     }
 }
 
 /// Loading screen colours and bar sizes.
 const LOADING_BG: Color32 = Color32::from_rgb(0x0B, 0x0C, 0x0E);
+/// The accent of the title and the bar: the readout colour the window has always shown.
+const LOADING_ACCENT: Color32 = Color32::from_rgb(0xFF, 0x5A, 0x3E);
 const LOADING_TEXT: Color32 = Color32::from_rgb(0xE6, 0xE4, 0xDE);
 const LOADING_MUTED: Color32 = Color32::from_rgb(0x9A, 0x9C, 0xA2);
 const LOADING_TRACK: Color32 = Color32::from_rgb(0x2A, 0x2C, 0x31);
@@ -286,51 +262,92 @@ const LOADING_SWEEP: f32 = 96.0;
 mod tests {
     use super::*;
 
-    #[test]
-    fn readout_colours_follow_the_backlight() {
-        assert_eq!(readout(Backlight::Red), Color32::from_rgb(0xFF, 0x5A, 0x3E));
-        assert_ne!(readout(Backlight::Amber), readout(Backlight::Green));
-    }
-
-    #[test]
-    fn loading_screen_shows_until_the_first_picture_of_a_ready_engine() {
-        let snap = |status: Option<Status>, package: Option<&str>, error: Option<&str>| Snapshot {
+    /// A snapshot with `status` (and a package unless `package` is `None`).
+    fn snap(status: Option<Status>, package: Option<&str>, error: Option<&str>) -> Snapshot {
+        Snapshot {
             package: package.map(Into::into),
             status,
             error: error.map(Into::into),
             stats: None,
-        };
-        let ready = || Status::Ready { from_cache: true, elapsed: std::time::Duration::ZERO };
-        assert_eq!(loading_of(&snap(None, None, None), false), Some(Loading::NoPackage));
-        assert_eq!(loading_of(&snap(None, Some("a.zip"), None), false), Some(Loading::Starting));
-        assert_eq!(loading_of(&snap(Some(Status::Starting), Some("a.zip"), None), false), Some(Loading::Starting));
+        }
+    }
+
+    fn ready() -> Status {
+        Status::Ready { from_cache: true, elapsed: std::time::Duration::ZERO }
+    }
+
+    #[test]
+    fn the_loading_view_follows_the_engine_until_the_native_editor_can_show() {
+        let vsynth = CardMode::VSynth;
+        assert_eq!(loading_of(&snap(None, None, None), vsynth, false, false), Some(Loading::NoPackage));
+        assert_eq!(loading_of(&snap(None, Some("a.zip"), None), vsynth, false, false), Some(Loading::Starting));
+        assert_eq!(loading_of(&snap(Some(Status::Starting), Some("a.zip"), None), vsynth, false, false), Some(Loading::Starting));
         assert_eq!(
-            loading_of(&snap(Some(Status::LoadingSnapshot), Some("a.zip"), None), false),
+            loading_of(&snap(Some(Status::LoadingSnapshot), Some("a.zip"), None), vsynth, false, false),
             Some(Loading::ReadingSnapshot)
         );
         assert_eq!(
-            loading_of(&snap(Some(Status::Booting { percent: 42.4 }), Some("a.zip"), None), false),
+            loading_of(&snap(Some(Status::Booting { percent: 42.4 }), Some("a.zip"), None), vsynth, false, false),
             Some(Loading::Booting(42.4))
         );
         let compiling = snap(Some(Status::Compiling { percent: 63.4 }), Some("a.zip"), None);
-        assert_eq!(loading_of(&compiling, false), Some(Loading::Compiling(63.4)));
-        assert_eq!(loading_of(&compiling, true), Some(Loading::Compiling(63.4)));
+        assert_eq!(loading_of(&compiling, vsynth, false, false), Some(Loading::Compiling(63.4)));
         assert_eq!(state_of(&compiling, None), (Led::Busy, "COMPILING\u{2026}"));
         assert_eq!(
-            loading_of(&snap(Some(Status::Compiling { percent: 140.0 }), Some("a.zip"), None), false),
+            loading_of(&snap(Some(Status::Compiling { percent: 140.0 }), Some("a.zip"), None), vsynth, false, false),
             Some(Loading::Compiling(100.0))
         );
         assert_eq!(
-            loading_of(&snap(Some(Status::Compiling { percent: -3.0 }), Some("a.zip"), None), false),
+            loading_of(&snap(Some(Status::Compiling { percent: -3.0 }), Some("a.zip"), None), vsynth, false, false),
             Some(Loading::Compiling(0.0))
         );
         assert_eq!(
-            loading_of(&snap(Some(Status::Failed("bad zip".into())), Some("a.zip"), None), true),
+            loading_of(&snap(Some(Status::Failed("bad zip".into())), Some("a.zip"), None), vsynth, true, true),
             Some(Loading::Error("bad zip".into()))
         );
-        assert_eq!(loading_of(&snap(None, None, Some("no OS")), false), Some(Loading::Error("no OS".into())));
-        assert_eq!(loading_of(&snap(Some(ready()), Some("a.zip"), None), false), Some(Loading::Starting));
-        assert_eq!(loading_of(&snap(Some(ready()), Some("a.zip"), None), true), None);
+        assert_eq!(
+            loading_of(&snap(None, None, Some("no OS")), vsynth, false, false),
+            Some(Loading::Error("no OS".into()))
+        );
+    }
+
+    /// Ready, the V-Synth editor shows once the engine has published its state and the editor has
+    /// synced it. Until then it is starting; without a published state the OS has no editor.
+    #[test]
+    fn a_ready_engine_starts_its_editor_or_says_the_os_has_none() {
+        let ready = snap(Some(ready()), Some("a.zip"), None);
+        assert_eq!(loading_of(&ready, CardMode::VSynth, true, true), None, "the native editor shows");
+        assert_eq!(
+            loading_of(&ready, CardMode::VSynth, false, true),
+            Some(Loading::Starting),
+            "the state is published but not synced yet"
+        );
+        assert_eq!(
+            loading_of(&ready, CardMode::VSynth, false, false),
+            Some(Loading::NoEditor),
+            "ready with no synth state: final, the OS has no editor"
+        );
+    }
+
+    /// VC-1 and VC-2 wait for their card editor's image, whatever the engine publishes.
+    #[test]
+    fn a_card_editor_is_starting_until_its_image_is_in() {
+        let ready = snap(Some(ready()), Some("a.zip"), None);
+        for card in [CardMode::Vc1, CardMode::Vc2] {
+            assert_eq!(loading_of(&ready, card, false, false), Some(Loading::Starting), "{card:?} without an image");
+            assert_eq!(loading_of(&ready, card, false, true), Some(Loading::Starting), "{card:?} with state");
+            assert_eq!(loading_of(&ready, card, true, false), None, "{card:?} with its image");
+        }
+    }
+
+    #[test]
+    fn the_no_editor_view_says_what_to_do_under_its_line() {
+        let view = Loading::NoEditor;
+        assert_eq!(view.line(), "The editor needs V-Synth XT OS 2.02");
+        assert_eq!(view.hint(), Some("This OS still plays. Choose the 2.02 package in SETUP to edit its sounds."));
+        assert_eq!(view.bar(), Bar::Hidden);
+        assert_eq!(Loading::NoPackage.hint(), Some("Choose the V-Synth XT OS package ZIP in SETUP"));
+        assert_eq!(Loading::Starting.hint(), None);
     }
 
     #[test]
@@ -345,19 +362,8 @@ mod tests {
 
     #[test]
     fn the_state_word_says_compiling_only_while_a_backlog_is_shown() {
-        let ready = Snapshot {
-            package: Some("a.zip".into()),
-            status: Some(Status::Ready { from_cache: true, elapsed: std::time::Duration::ZERO }),
-            error: None,
-            stats: None,
-        };
+        let ready = snap(Some(ready()), Some("a.zip"), None);
         assert_eq!(state_of(&ready, Some(42.0)), (Led::Busy, "COMPILING\u{2026}"));
         assert_eq!(state_of(&ready, None), (Led::Ready, "READY"));
-    }
-
-    #[test]
-    fn two_x_is_chosen_from_the_scale_factor() {
-        assert!(!wants_2x(1.0));
-        assert!(wants_2x(2.0));
     }
 }

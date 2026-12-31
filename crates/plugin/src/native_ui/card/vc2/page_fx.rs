@@ -1,6 +1,6 @@
 //! FX page: MFX, CHORUS and REVERB as three columns. Each shows its type as a big number between
 //! chevrons (the chevrons and the wheel step it), its on/off switch, the level as a large ring and
-//! the sends as small rings. The per-type parameters stay on the firmware LCD for now.
+//! the sends as small rings. The per-type parameters are not shown yet.
 
 use nih_plug_egui::egui::{self, Align2, Pos2, Rect, Stroke, Vec2};
 

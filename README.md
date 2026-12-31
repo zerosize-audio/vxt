@@ -46,17 +46,13 @@ xattr -dr com.apple.quarantine ~/Library/Audio/Plug-Ins/VST3/"VXT Emulator.vst3"
 
 The first start, and the first start after each update, boots the OS from scratch, which takes about a minute. After that a snapshot is cached and the plugin is up in under a second. The very first note of a session can take a couple of seconds while the emulator warms up.
 
-## Two faces
+## The editor
 
-The default HD skin is a new editor for the synth: oscillators, COSM filters, amp, effects, a patch browser, and a RANDOM button that rolls a new patch from the current one. The VC-1 (D-50) and VC-2 (Vocal Designer) cards get editors of their own, with RANDOM too. Input and output level knobs (−12 to +12 dB) sit in both skins and are host parameters you can automate.
+The editor is new, made for this plugin: oscillators, COSM filters, amp, effects, a patch browser, and a RANDOM button that rolls a new patch from the current one. The VC-1 (D-50) and VC-2 (Vocal Designer) cards get editors of their own, with RANDOM too. Input and output level knobs (−12 to +12 dB) sit in the status line and are host parameters you can automate.
 
-Behind the HD editors a dim 3D model of the XT turns to frame each page. SETUP → DISPLAY → 3D BACKGROUND turns it off, and then the plugin creates no 3D context at all.
+Behind the editors a dim 3D model of the XT turns to frame each page. SETUP → DISPLAY → 3D BACKGROUND turns it off, and then the plugin creates no 3D context at all.
 
 ![The OSC page](docs/media/hd-osc.png)
-
-The LCD skin is the front panel, with the synth's own screen, for when you'd rather work the way the hardware does.
-
-![The LCD skin](docs/media/lcd-panel.png)
 
 ## Audio input
 
@@ -86,7 +82,7 @@ Press **+ ROUTE** to connect a source to a destination. What arrives is added to
 - **VXT takes** modulation at every destination of the synth's own matrix. Pitch, pulse width and time, formant and fat, level, amp, pan, the three effect sends and the cutoff and resonance of the TVFs follow at audio rate. The others, such as envelope times and LFO rates, move about 90 times per second.
 - **EXT IN** takes audio, for an oscillator that is set to ExtIn.
 
-Routes are saved with the project. C1, C2, Pad X and Pad Y are sources for all synths. Modulation of the voices needs OS 2.02; with another version, VXT still sends its output and takes EXT IN. The LCD skin has no XMOD page, but the routes work there too.
+Routes are saved with the project. C1, C2, Pad X and Pad Y are sources for all synths. Modulation of the voices needs OS 2.02; with another version, VXT still sends its output and takes EXT IN.
 
 ## Samples, presets and projects
 

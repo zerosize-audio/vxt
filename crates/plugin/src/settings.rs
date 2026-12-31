@@ -1,62 +1,56 @@
-//! The settings a new instance starts from: the skin, the backlight, the buffer, DAW sync, the 3D
-//! background and the window's scale for each skin.
+//! The settings a new instance starts from: the buffer, DAW sync, the 3D background and the
+//! editor's window scale.
 //!
 //! They are kept in `settings.txt` in the application support folder, as `key = value` lines like
 //! `config.txt`:
 //!
 //! ```text
-//! skin = lcd
-//! backlight = amber
 //! buffer = low
 //! daw-sync = off
 //! 3d-background = on
 //! hd-scale = 0.75
-//! scale-lcd = 0.6666667
 //! ```
 //!
 //! A missing key, or a value that can't be read, falls back to the built-in default for that key
-//! alone. A project's own values override these for its instance, and loading one never writes
-//! the file: only a change the user makes in the editor does ([`Global::remember`]). Instances
-//! already open keep their own settings.
+//! alone. Keys this build does not use, such as those of the editor's removed skins, are ignored, and
+//! a write keeps them. A project's own values override these for its instance, and
+//! loading one never writes the file: only a change the user makes in the editor does
+//! ([`Global::remember`]). Instances already open keep their own settings.
 //!
-//! `hd-scale` is over the HD skin's 1280 × 960 canvas. Files from before it have `scale-hd`, over
-//! the 640 × 480 screen the skin had: it is read at half, so the window keeps its size.
+//! `hd-scale` is over the editor's 1280 × 960 canvas. Files from before the canvas doubled have
+//! `scale-hd`, over a 640 × 480 screen: it is read at half, so the window keeps its size.
 
 use std::fs;
 use std::path::{Path, PathBuf};
 
 use crate::buffer::Buffer;
 use crate::config;
-use crate::skin::layout::{Backlight, SkinMode};
 use crate::window_scale;
 
 /// The file's name in the application support folder.
 pub const FILE: &str = "settings.txt";
 
+/// The range `scale-hd` was read in, before the canvas doubled.
+const OLD_SCALE_RANGE: (f32, f32) = (0.6, 2.5);
+
 /// The global settings, with the built-in defaults for what the file does not say.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Settings {
-    pub skin: SkinMode,
-    pub backlight: Backlight,
     pub buffer: Buffer,
     pub daw_sync: bool,
-    /// The HD skin's 3D background behind the native editors.
+    /// The 3D background behind the native editors.
     pub bg3d: bool,
-    /// The window's scale over each skin's design size (see `window_scale`).
-    pub scale_hd: f32,
-    pub scale_lcd: f32,
+    /// The window's scale over the editor's design size (see `window_scale`).
+    pub scale: f32,
 }
 
 impl Default for Settings {
     fn default() -> Self {
         Self {
-            skin: SkinMode::default(),
-            backlight: Backlight::default(),
             buffer: Buffer::DEFAULT,
             daw_sync: true,
             bg3d: true,
-            scale_hd: window_scale::default_scale(SkinMode::Hd),
-            scale_lcd: window_scale::default_scale(SkinMode::Lcd),
+            scale: window_scale::default_scale(),
         }
     }
 }
@@ -68,12 +62,6 @@ impl Settings {
         let defaults = Self::default();
         let value = |key| config::line_value(text, key);
         Self {
-            skin: value("skin")
-                .and_then(SkinMode::from_name)
-                .unwrap_or(defaults.skin),
-            backlight: value("backlight")
-                .and_then(Backlight::from_name)
-                .unwrap_or(defaults.backlight),
             buffer: value("buffer")
                 .and_then(Buffer::from_name)
                 .unwrap_or(defaults.buffer),
@@ -83,13 +71,10 @@ impl Settings {
             bg3d: value("3d-background")
                 .and_then(parse_on_off)
                 .unwrap_or(defaults.bg3d),
-            scale_hd: value("hd-scale")
-                .and_then(|v| parse_scale(v, SkinMode::Hd))
-                .or_else(|| value("scale-hd").and_then(|v| parse_scale(v, SkinMode::Lcd)).map(|old| old / 2.0))
-                .unwrap_or(defaults.scale_hd),
-            scale_lcd: value("scale-lcd")
-                .and_then(|v| parse_scale(v, SkinMode::Lcd))
-                .unwrap_or(defaults.scale_lcd),
+            scale: value("hd-scale")
+                .and_then(parse_scale)
+                .or_else(|| value("scale-hd").and_then(parse_old_scale).map(|old| old / 2.0))
+                .unwrap_or(defaults.scale),
         }
     }
 
@@ -98,15 +83,6 @@ impl Settings {
     pub fn load(dir: Option<&Path>) -> Self {
         dir.and_then(|dir| fs::read_to_string(dir.join(FILE)).ok())
             .map_or_else(Self::default, |text| Self::parse(&text))
-    }
-
-    /// The window scale for `skin`.
-    #[must_use]
-    pub const fn scale(&self, skin: SkinMode) -> f32 {
-        match skin {
-            SkinMode::Hd => self.scale_hd,
-            SkinMode::Lcd => self.scale_lcd,
-        }
     }
 }
 
@@ -118,38 +94,38 @@ fn parse_on_off(value: &str) -> Option<bool> {
     }
 }
 
-/// A scale in `skin`'s range. The old `scale-hd` key is read in the LCD range: that was the HD
-/// screen's range before its canvas doubled.
-fn parse_scale(value: &str, skin: SkinMode) -> Option<f32> {
-    let (min, max) = window_scale::scale_range(crate::editor_size(skin));
+/// A scale in the editor's range.
+fn parse_scale(value: &str) -> Option<f32> {
+    let (min, max) = window_scale::scale_range();
+    value.parse::<f32>().ok().filter(|scale| (min..=max).contains(scale))
+}
+
+/// An old `scale-hd`, in the range it was read in before the canvas doubled.
+fn parse_old_scale(value: &str) -> Option<f32> {
+    let (min, max) = OLD_SCALE_RANGE;
     value.parse::<f32>().ok().filter(|scale| (min..=max).contains(scale))
 }
 
 /// One setting the user changed in the editor.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Change {
-    Skin(SkinMode),
-    Backlight(Backlight),
     Buffer(Buffer),
     DawSync(bool),
     Bg3d(bool),
-    /// The window scale the grip left `SkinMode`'s window at.
-    Scale(SkinMode, f32),
+    /// The window scale the grip left the window at.
+    Scale(f32),
 }
 
 impl Change {
     /// The change as its key and value in the file.
     fn line(self) -> (&'static str, String) {
         match self {
-            Self::Skin(skin) => ("skin", skin.name().to_owned()),
-            Self::Backlight(backlight) => ("backlight", backlight.name().to_owned()),
             Self::Buffer(buffer) => ("buffer", buffer.name().to_owned()),
             Self::DawSync(on) => ("daw-sync", (if on { "on" } else { "off" }).to_owned()),
             Self::Bg3d(on) => ("3d-background", (if on { "on" } else { "off" }).to_owned()),
             // The shortest text that reads back as the same `f32`, so the window opens at the
             // very size it had.
-            Self::Scale(SkinMode::Hd, scale) => ("hd-scale", format!("{scale}")),
-            Self::Scale(SkinMode::Lcd, scale) => ("scale-lcd", format!("{scale}")),
+            Self::Scale(scale) => ("hd-scale", format!("{scale}")),
         }
     }
 }
@@ -238,29 +214,24 @@ pub(crate) mod tests {
     fn every_key_round_trips() {
         let dir = TempDir::new("round-trip");
         let changes = [
-            Change::Skin(SkinMode::Lcd),
-            Change::Backlight(Backlight::Amber),
             Change::Buffer(Buffer::Lowest),
             Change::DawSync(false),
             Change::Bg3d(false),
-            Change::Scale(SkinMode::Hd, 0.75),
-            Change::Scale(SkinMode::Lcd, 0.8),
+            Change::Scale(0.75),
         ];
         for change in changes {
             save(&dir.0, change).expect("written");
         }
         let loaded = Settings::load(Some(&dir.0));
-        assert_eq!(loaded.skin, SkinMode::Lcd);
-        assert_eq!(loaded.backlight, Backlight::Amber);
         assert_eq!(loaded.buffer, Buffer::Lowest);
         assert!(!loaded.daw_sync);
         assert!(!loaded.bg3d);
-        assert!((loaded.scale_hd - 0.75).abs() < 1e-3 && (loaded.scale_lcd - 0.8).abs() < 1e-3);
+        assert!((loaded.scale - 0.75).abs() < 1e-3);
         // Saving a key again replaces its line.
         save(&dir.0, Change::DawSync(true)).expect("written");
         assert!(Settings::load(Some(&dir.0)).daw_sync);
         let text = fs::read_to_string(dir.file()).expect("file");
-        assert_eq!(text.lines().count(), 7, "{text}");
+        assert_eq!(text.lines().count(), 4, "{text}");
         assert_eq!(
             fs::read_dir(&dir.0).expect("folder").count(),
             1,
@@ -268,25 +239,23 @@ pub(crate) mod tests {
         );
     }
 
-    /// A saved scale opens the window at the very size it was saved at: the defaults, and every
+    /// A saved scale opens the window at the very size it was saved at: the default, and every
     /// scale the grip can reach.
     #[test]
     fn a_saved_scale_reopens_at_the_same_size() {
         let dir = TempDir::new("scale-size");
-        for skin in SkinMode::ALL {
-            let design = crate::editor_size(skin);
-            let (min, max) = window_scale::scale_range(design);
-            let steps = (0..=190_u8).map(|i| min + f32::from(i) * 0.01);
-            for scale in std::iter::once(window_scale::default_scale(skin)).chain(steps) {
-                let scale = scale.min(max);
-                save(&dir.0, Change::Scale(skin, scale)).expect("written");
-                let loaded = Settings::load(Some(&dir.0)).scale(skin);
-                assert_eq!(
-                    window_scale::scaled_size(design, loaded),
-                    window_scale::scaled_size(design, scale),
-                    "{skin:?} at {scale}"
-                );
-            }
+        let design = crate::editor_size();
+        let (min, max) = window_scale::scale_range();
+        let steps = (0..=190_u8).map(|i| min + f32::from(i) * 0.01);
+        for scale in std::iter::once(window_scale::default_scale()).chain(steps) {
+            let scale = scale.min(max);
+            save(&dir.0, Change::Scale(scale)).expect("written");
+            let loaded = Settings::load(Some(&dir.0)).scale;
+            assert_eq!(
+                window_scale::scaled_size(design, loaded),
+                window_scale::scaled_size(design, scale),
+                "at {scale}"
+            );
         }
     }
 
@@ -295,14 +264,12 @@ pub(crate) mod tests {
     #[test]
     fn an_old_hd_scale_keeps_the_window_size() {
         let old = Settings::parse("scale-hd = 1.5\n");
-        assert!((old.scale_hd - 0.75).abs() < 1e-6);
-        assert_eq!(
-            window_scale::scaled_size(crate::editor_size(SkinMode::Hd), old.scale_hd),
-            (960, 720)
-        );
+        assert!((old.scale - 0.75).abs() < 1e-6);
+        assert_eq!(window_scale::scaled_size(crate::editor_size(), old.scale), (960, 720));
         let both = Settings::parse("scale-hd = 1.5\nhd-scale = 1.0\n");
-        assert!((both.scale_hd - 1.0).abs() < 1e-6);
-        assert!((Settings::parse("hd-scale = 2.0\n").scale_hd - window_scale::default_scale(SkinMode::Hd)).abs() < 1e-6, "out of range");
+        assert!((both.scale - 1.0).abs() < 1e-6);
+        assert!((Settings::parse("hd-scale = 2.0\n").scale - window_scale::default_scale()).abs() < 1e-6, "out of range");
+        assert!((Settings::parse("scale-hd = 3.0\n").scale - window_scale::default_scale()).abs() < 1e-6, "old range");
     }
 
     #[test]
@@ -331,31 +298,33 @@ pub(crate) mod tests {
             Settings::default(),
             "not text"
         );
-        let garbage = "skin = purple\nbacklight\nbuffer = 12\ndaw-sync = maybe\n3d-background = yes\nscale-hd = 9\nscale-lcd = NaN\n= lcd\n";
+        let garbage = "buffer = 12\ndaw-sync = maybe\n3d-background = yes\nhd-scale = 9\nscale-hd = NaN\n= off\n";
         assert_eq!(Settings::parse(garbage), Settings::default());
         // A bad value only costs its own key.
-        let mixed = Settings::parse("skin = LCD # mine\nbacklight = blue\nscale-hd = 2\n");
-        assert_eq!(mixed.skin, SkinMode::Lcd);
-        assert_eq!(mixed.backlight, Backlight::default());
-        assert!((mixed.scale_hd - 1.0).abs() < 1e-6, "the old key, at half");
-        assert!((mixed.scale_lcd - Settings::default().scale_lcd).abs() < 1e-6);
+        let mixed = Settings::parse("buffer = blue\ndaw-sync = off\nscale-hd = 2\n");
+        assert_eq!(mixed.buffer, Buffer::DEFAULT);
+        assert!(!mixed.daw_sync);
+        assert!((mixed.scale - 1.0).abs() < 1e-6, "the old key, at half");
+        assert!(mixed.bg3d);
     }
 
+    /// A file from a build with the removed skins: its skin, backlight and LCD scale keys are ignored,
+    /// every other key is honoured, and a write keeps those lines as they are.
     #[test]
-    fn a_write_keeps_the_other_keys_and_leaves_config_txt_alone() {
+    fn the_removed_skin_keys_are_ignored_and_kept() {
         let dir = TempDir::new("keeps");
         let config = "package = /Users/me/VSYNTHXTv202.zip\n";
         fs::write(dir.0.join("config.txt"), config).expect("written");
-        fs::write(
-            dir.file(),
-            "# mine\nskin = lcd\nunknown = 7\npackage = /elsewhere.zip\n",
-        )
-        .expect("written");
-        save(&dir.0, Change::Backlight(Backlight::Green)).expect("written");
+        let old = "# mine\nskin = lcd\nbacklight = amber\nscale-lcd = 1.0\nunknown = 7\nbuffer = lowest\npackage = /elsewhere.zip\n";
+        fs::write(dir.file(), old).expect("written");
+        let parsed = Settings::load(Some(&dir.0));
+        assert_eq!(parsed.buffer, Buffer::Lowest);
+        assert!((parsed.scale - window_scale::default_scale()).abs() < 1e-6, "scale-lcd is not a scale");
+        save(&dir.0, Change::DawSync(false)).expect("written");
         let text = fs::read_to_string(dir.file()).expect("file");
         assert_eq!(
             text,
-            "# mine\nskin = lcd\nunknown = 7\npackage = /elsewhere.zip\nbacklight = green\n"
+            format!("{old}daw-sync = off\n")
         );
         assert_eq!(
             fs::read_to_string(dir.0.join("config.txt")).expect("config"),
@@ -368,8 +337,8 @@ pub(crate) mod tests {
         let dir = TempDir::new("nested");
         let nested = dir.0.join("a/b");
         let global = Global::load(Some(nested.clone()));
-        global.remember(Change::Skin(SkinMode::Lcd));
-        assert_eq!(Settings::load(Some(&nested)).skin, SkinMode::Lcd);
-        Global::load(None).remember(Change::Skin(SkinMode::Lcd));
+        global.remember(Change::DawSync(false));
+        assert!(!Settings::load(Some(&nested)).daw_sync);
+        Global::load(None).remember(Change::DawSync(false));
     }
 }

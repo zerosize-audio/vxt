@@ -4,7 +4,7 @@
 //! SH-4 P1 virtual `0x8800_0000..0x8C00_0000`) with zero firmware GUI hooks and zero JIT overhead.
 //! Parameter edits are sent back to the V-Synth XT OS as standard Roland SysEx `DT1` messages over
 //! MIDI serial RX (`SCIF ch 1`), ensuring Roland's OS updates both the Temporary Patch and live
-//! ESP DSP coefficients cleanly and stays 100% synchronized with the original `LCD` skin.
+//! ESP DSP coefficients cleanly and stays in step with what the synth's own LCD shows.
 
 #![allow(
     clippy::cast_possible_truncation,

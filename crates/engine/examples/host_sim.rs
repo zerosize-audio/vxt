@@ -329,8 +329,8 @@ fn main() {
 
     let t0 = Instant::now();
     let mut engine = Engine::start(config).expect("spawn engine");
-    if std::env::var_os("HOST_SIM_FB").is_some() {
-        engine.set_framebuffer_enabled(true);
+    if std::env::var_os("HOST_SIM_STATE").is_some() {
+        engine.set_state_publishing(true);
     }
     let status = engine.wait_ready(Duration::from_hours(1));
     match &status {
