@@ -151,7 +151,11 @@ jobs:
           app=$(find "$RUNNER_TEMP/image" -maxdepth 4 -name REAPER.app -print -quit)
           mv "$app" "$RUNNER_TEMP/REAPER.app"
           chmod +x "$RUNNER_TEMP/REAPER.app/Contents/MacOS/"*
-          codesign --verify --strict "$RUNNER_TEMP/REAPER.app" && echo "REAPER's signature is intact"
+          codesign --verify --strict "$RUNNER_TEMP/REAPER.app"
+          # On Intel, REAPER asks for an administrator's password to install its ReWire device. Without
+          # that part it does not ask, and nothing here uses it.
+          mkdir "$RUNNER_TEMP/unused"
+          mv "$RUNNER_TEMP/REAPER.app/Contents/Plugins/"*ReWire*.bundle "$RUNNER_TEMP/unused/"
           echo "REAPER_EXE=$RUNNER_TEMP/REAPER.app/Contents/MacOS/REAPER" >> "$GITHUB_ENV"
 
       - name: DAW session
