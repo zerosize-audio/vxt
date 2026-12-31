@@ -14,7 +14,10 @@
     reason = "kit geometry and normalized value math operate on small screen pixel coordinates"
 )]
 
-use nih_plug_egui::egui::{self, Align, Align2, Color32, CornerRadius, FontId, Layout, Painter, Pos2, Rect, Sense, UiBuilder, Vec2};
+use nih_plug_egui::egui::{
+    self, Align, Align2, Color32, CornerRadius, Event, FontId, Layout, MouseWheelUnit, Painter, Pos2, Rect, Sense,
+    TouchPhase, UiBuilder, Vec2,
+};
 use zerosize_ui::text::tracked_width;
 use zerosize_ui::{Button, Capsule, Icon, Knob, KnobSize, KnobStyle, Mark, NodeGraph, Segment, Spread, TabBar, Type};
 
@@ -180,17 +183,45 @@ pub fn spaced_label(painter: &Painter, pos: Pos2, align: Align2, text: &str, siz
     let mut x = pos.x - width * x_factor;
     let anchor = Align2([Align::Min, align.y()]);
     for c in text.chars() {
-        let glyph_w = painter.fonts(|f| f.glyph_width(&font, c));
+        let glyph_w = painter.fonts_mut(|f| f.glyph_width(&font, c));
         painter.text(Pos2::new(x, pos.y), anchor, c.to_string(), font.clone(), color);
         x += glyph_w + spacing;
     }
     width
 }
 
+/// How far the wheel turned this frame, in points (up is positive), kept from any parent that
+/// would scroll by it: a control steps once by its sign. egui only offers the wheel smoothed over
+/// several frames, which would count one notch many times, so this reads the events themselves, as
+/// the UI kit's own controls do.
+pub fn wheel(ui: &egui::Ui) -> f32 {
+    let options = ui.ctx().options(|o| o.input_options);
+    ui.input_mut(|i| {
+        i.smooth_scroll_delta.y = 0.0;
+        let page = i.viewport_rect().height();
+        i.events
+            .iter()
+            .filter_map(|event| match event {
+                // Shift turns the wheel sideways, as it does in egui.
+                Event::MouseWheel { unit, delta, phase: TouchPhase::Move, modifiers, .. }
+                    if !modifiers.matches_any(options.horizontal_scroll_modifier) =>
+                {
+                    Some(match unit {
+                        MouseWheelUnit::Point => delta.y,
+                        MouseWheelUnit::Line => delta.y * options.line_scroll_speed,
+                        MouseWheelUnit::Page => delta.y * page,
+                    })
+                }
+                _ => None,
+            })
+            .sum()
+    })
+}
+
 /// Width in points of `text` in `font` with no extra spacing.
 #[must_use]
 pub fn text_width(painter: &Painter, font: &FontId, text: &str) -> f32 {
-    painter.fonts(|f| text.chars().map(|c| f.glyph_width(font, c)).sum())
+    painter.fonts_mut(|f| text.chars().map(|c| f.glyph_width(font, c)).sum())
 }
 
 fn spaced_width(painter: &Painter, font: &FontId, text: &str, spacing: f32) -> f32 {
@@ -242,7 +273,7 @@ pub fn outline_button(ui: &mut egui::Ui, id_salt: &str, rect: Rect, label: &str,
 
 /// Adds what `add` draws in a child `Ui` over `rect` with its own id, so widgets placed at fixed
 /// points keep stable, distinct ids. Takes no space in `ui`'s layout.
-fn placed<R>(ui: &mut egui::Ui, salt: impl std::hash::Hash, rect: Rect, layout: Layout, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
+fn placed<R>(ui: &mut egui::Ui, salt: impl egui::AsIdSalt, rect: Rect, layout: Layout, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
     let mut child = ui.new_child(UiBuilder::new().id_salt(salt).max_rect(rect).layout(layout));
     add(&mut child)
 }
@@ -303,13 +334,7 @@ pub(crate) fn amount_slider(ui: &mut egui::Ui, id: egui::Id, rect: Rect, value: 
             *value = acc / 100.0;
         }
         if resp.hovered() {
-            let scroll = ui.input_mut(|i| {
-                let s = i.smooth_scroll_delta.y;
-                if s.abs() > 0.01 {
-                    i.smooth_scroll_delta.y = 0.0;
-                }
-                s
-            });
+            let scroll = wheel(ui);
             if scroll.abs() > 0.5 {
                 *value = step_percent(*value, if scroll > 0.0 { 1.0 } else { -1.0 });
             }
@@ -375,7 +400,7 @@ pub(crate) fn random_controls(
     let aw = tracked_width(ui.painter(), Type::CAPTION, "AMOUNT");
     zerosize_ui::paint_tracked(ui.painter(), Pos2::new(x, cy), Align2::LEFT_CENTER, "AMOUNT", Type::CAPTION, theme::INK_SEC);
     let slider_r = Rect::from_min_max(Pos2::new(x + aw + 16.0, cy - 16.0), Pos2::new(random_r.left() - 24.0, cy + 16.0));
-    let _ = amount_slider(ui, ui.id().with(format!("{id}_amount")), slider_r, amount, AMOUNT_DEFAULT);
+    let _ = amount_slider(ui, ui.scope_id().with(format!("{id}_amount")), slider_r, amount, AMOUNT_DEFAULT);
 
     if c.muted {
         // On the category line, above RANDOM: the slider keeps its width while the output is muted.
@@ -500,14 +525,14 @@ pub(crate) fn nav_labels_fit(labels: &[&str], width: f32) -> bool {
     let ctx = nih_plug_egui::egui::Context::default();
     ctx.set_fonts(crate::skin::fonts());
     let mut fits = false;
-    let _ = ctx.run(nih_plug_egui::egui::RawInput::default(), |ctx| {
-        nih_plug_egui::egui::CentralPanel::default().show(ctx, |ui| {
+    ctx.run_ui(nih_plug_egui::egui::RawInput::default(), |ui| {
+        nih_plug_egui::egui::CentralPanel::default().show(ui, |ui| {
             let painter = ui.painter();
             let total: f32 = labels.iter().map(|label| tracked_width(painter, Type::TAB, label)).sum();
             let gaps = MIN_GAP * labels.len().saturating_sub(1) as f32;
             fits = total + gaps <= width - 2.0 * zerosize_ui::metrics::SPACE_10;
         });
-    });
+    }).drop_without_applying_deltas();
     fits
 }
 
@@ -534,7 +559,7 @@ pub fn patch_list(ui: &mut egui::Ui, id_salt: &str, grid: Rect, entries: &[(Stri
     for (k, (number, name)) in entries.iter().enumerate() {
         let (row, col) = (k / PATCH_COLS, k % PATCH_COLS);
         let cell = Rect::from_min_size(Pos2::new(grid.left() + col as f32 * cell_w, grid.top() + row as f32 * cell_h), Vec2::new(cell_w, cell_h));
-        let resp = ui.interact(cell, ui.id().with((id_salt, k)), Sense::click());
+        let resp = ui.interact(cell, ui.scope_id().with((id_salt, k)), Sense::click());
         let is_loaded = loaded == Some(k);
         if resp.hovered() {
             hovered = Some(k);
@@ -603,7 +628,7 @@ pub fn fit_name(painter: &Painter, text: &str, max_w: f32, max: f32, min: f32) -
 #[cfg(test)]
 mod tests {
     use super::*;
-    use nih_plug_egui::egui::{CentralPanel, Event, Key, Modifiers, PointerButton, RawInput};
+    use nih_plug_egui::egui::{CentralPanel, Key, Modifiers, PointerButton, RawInput};
 
     fn env(a: u8, d: u8, s: u8, r: u8) -> EnvState {
         EnvState { attack: a, decay: d, sustain: s, release: r }
@@ -675,15 +700,14 @@ mod tests {
         fn run(&mut self, events: Vec<Event>, modifiers: Modifiers, mut draw: impl FnMut(&mut egui::Ui)) {
             let raw = RawInput {
                 time: Some(self.time),
-                modifiers,
-                events,
+                events: std::iter::once(Event::ModifiersChanged(modifiers)).chain(events).collect(),
                 screen_rect: Some(Rect::from_min_size(Pos2::ZERO, crate::native_ui::CANVAS)),
                 ..RawInput::default()
             };
             self.time += 0.05;
-            let _ = self.ctx.run(raw, |ctx| {
-                CentralPanel::default().show(ctx, |ui| draw(ui));
-            });
+            self.ctx.run_ui(raw, |ui| {
+                CentralPanel::default().show(ui, |ui| draw(ui));
+            }).drop_without_applying_deltas();
         }
 
         /// Two clicks on the ring, the second one a double-click; returns the value the second took.
@@ -755,7 +779,7 @@ mod tests {
     }
 
     fn amount_id() -> egui::Id {
-        egui::Id::new("amount")
+        egui::Id::unique("amount")
     }
 
     fn amount_frame(s: &mut Screen, events: Vec<Event>, modifiers: Modifiers, value: &mut f32) {
@@ -910,11 +934,11 @@ mod tests {
             screen_rect: Some(Rect::from_min_size(Pos2::ZERO, crate::native_ui::CANVAS)),
             ..Default::default()
         };
-        let _ = ctx.run(raw, |ctx| {
-            egui::CentralPanel::default().frame(egui::Frame::NONE).show(ctx, |ui| {
+        ctx.run_ui(raw, |ui| {
+            egui::CentralPanel::default().frame(egui::Frame::NONE).show(ui, |ui| {
                 let rect = Rect::from_min_size(Pos2::new(0.0, 440.0), Vec2::new(640.0, 40.0));
                 assert_eq!(nav_line(ui, "test_nav", rect, &["HOME", "PATCHES", "OSC"], 0), None);
             });
-        });
+        }).drop_without_applying_deltas();
     }
 }

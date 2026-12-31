@@ -373,12 +373,15 @@ impl<'a> Window<'a> {
         self.inner.close_requested.set(true);
     }
 
+    /// Whether this window has the input focus. Patched in by vxt-plugin.
     pub fn has_focus(&mut self) -> bool {
-        unimplemented!()
+        zerosize_x11::has_focus(self.inner.window_id)
     }
 
+    /// Take the input focus, so that keys reach this embedded window. Patched in by vxt-plugin.
     pub fn focus(&mut self) {
-        unimplemented!()
+        // A refusal (the window is not viewable) leaves the focus where it is.
+        let _ = zerosize_x11::focus(self.inner.window_id);
     }
 
     pub fn resize(&mut self, size: Size) {

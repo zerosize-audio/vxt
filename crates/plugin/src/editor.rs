@@ -231,7 +231,7 @@ impl State {
                 Color32::from_rgb(r, g, b)
             })
             .collect();
-        ColorImage { size: [LCD_WIDTH, LCD_HEIGHT], pixels }
+        ColorImage::new([LCD_WIDTH, LCD_HEIGHT], pixels)
     }
 }
 
@@ -280,13 +280,12 @@ pub fn build(ctx: &egui::Context, state: &mut State) {
     // The UI kit's skin sets the widgets' colours and egui's own visuals (text fields, selection);
     // the panels keep their own grounds.
     native_ui::theme::SKIN.install(ctx);
-    ctx.style_mut(|style| {
+    ctx.global_style_mut(|style| {
         style.visuals.panel_fill = BG;
         style.visuals.window_fill = PANEL;
     });
     ctx.set_fonts(skin::fonts());
-    crate::window_scale::configure(ctx);
-    let black = ColorImage::new([LCD_WIDTH, LCD_HEIGHT], Color32::BLACK);
+    let black = ColorImage::filled([LCD_WIDTH, LCD_HEIGHT], Color32::BLACK);
     state.lcd = Some(ctx.load_texture("vxt-lcd", black, TextureOptions::NEAREST));
     state.lcd_shown.clear();
     state.native_ui.reset();
@@ -300,15 +299,16 @@ pub fn build(ctx: &egui::Context, state: &mut State) {
     state.hub.set_hd_wanted(state.skin == SkinMode::Hd);
 }
 
-/// Per-frame update: the host's repaint loop calls this with the window's context.
-pub fn update(ctx: &egui::Context, setter: &ParamSetter, state: &mut State) {
-    draw(ctx, state);
+/// Per-frame update: the host's repaint loop calls this with the window's root `Ui`.
+pub fn update(ui: &mut egui::Ui, setter: &ParamSetter, state: &mut State) {
+    draw(ui, state);
     gain::apply(setter, &state.params, &mut state.gain_edits);
     controller::apply(setter, &state.params, &mut state.controller_edits);
 }
 
 /// Draw one frame. Public so a test can run it without a window.
-pub fn draw(ctx: &egui::Context, state: &mut State) {
+pub fn draw(ui: &mut egui::Ui, state: &mut State) {
+    let ctx = &ui.ctx().clone();
     keep_settled_scale(state);
     resend_panel_state(state);
     poll_choose_package(ctx, state);
@@ -318,7 +318,7 @@ pub fn draw(ctx: &egui::Context, state: &mut State) {
     let snap = state.hub.snapshot();
     crate::window_scale::apply_zoom(ctx, &state.params.editor_state, state.skin);
 
-    egui::CentralPanel::default().frame(egui::Frame::NONE.fill(BG)).show(ctx, |ui| {
+    egui::CentralPanel::default().frame(egui::Frame::NONE.fill(BG)).show(ui, |ui| {
         // The panel at its design size, centred: the whole window unless the host left the window
         // another shape (a refused resize), when the spare space stays background.
         let area = crate::window_scale::panel_rect(ui.max_rect(), crate::editor_size(state.skin));
@@ -527,8 +527,8 @@ pub(crate) fn area_rect(origin: Pos2, area: Area) -> Rect {
 }
 
 /// An interaction over `area` of the panel, with an id made from `salt`.
-pub(crate) fn hit(ui: &mut egui::Ui, origin: Pos2, area: Area, salt: impl std::hash::Hash) -> egui::Response {
-    let id = ui.id().with(salt);
+pub(crate) fn hit(ui: &mut egui::Ui, origin: Pos2, area: Area, salt: impl egui::AsIdSalt) -> egui::Response {
+    let id = ui.scope_id().with(salt);
     ui.interact(area_rect(origin, area), id, Sense::click_and_drag())
 }
 
@@ -571,7 +571,7 @@ pub(crate) fn screen_area(ui: &mut egui::Ui, state: &mut State, snap: &Snapshot,
     // firmware only while its LCD is visible.
     let setup_page_on_hd = state.skin == SkinMode::Hd && state.setup_open;
     if !use_native_hd && loading.is_none() && !setup_page_on_hd {
-        let lcd = ui.interact(rect, ui.id().with("lcd"), Sense::click_and_drag());
+        let lcd = ui.interact(rect, ui.scope_id().with("lcd"), Sense::click_and_drag());
         update_pen(ui, state, &lcd, rect);
     } else if state.pen_active {
         // The LCD is covered (SETUP, an editor or the loading view): lift a pen still held on it.
@@ -1047,7 +1047,7 @@ fn knob_after(value: u8, steps: i32) -> u8 {
 fn page_header(ui: &mut egui::Ui, title: &str) -> bool {
     let (row, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 44.0), Sense::hover());
     let hit = Rect::from_center_size(Pos2::new(row.right() - 16.0, row.center().y), Vec2::splat(40.0));
-    let response = ui.interact(hit, ui.id().with("page-close"), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
+    let response = ui.interact(hit, ui.scope_id().with("page-close"), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
     let painter = ui.painter();
     zerosize_ui::paint_tracked(painter, row.left_center(), Align2::LEFT_CENTER, title, Type::CAPTION.sized(14.0), theme::INK);
     let color = if response.hovered() { theme::INK } else { theme::INK_SEC };
@@ -1091,7 +1091,7 @@ fn setup_window(ctx: &egui::Context, state: &mut State, snap: &Snapshot) {
         set_setup_open(state, false);
         return;
     }
-    let screen = ctx.screen_rect();
+    let screen = ctx.content_rect();
     let at = Pos2::new(screen.center().x - SETUP_WIDTH / 2.0, screen.top() + SETUP_TOP);
     let body_max = (screen.height() - SETUP_TOP - SETUP_CHROME).max(120.0);
     let popover = zerosize_ui::Popover::new("SETUP").width(SETUP_WIDTH).id_salt("setup").show(ctx, at, |ui| {
@@ -1108,7 +1108,7 @@ fn setup_window(ctx: &egui::Context, state: &mut State, snap: &Snapshot) {
 /// the body could never grow back from a short first frame. It therefore asks for at least the
 /// content height it measured last frame (the whole `max` on the first frame).
 fn fit_scroll<R>(ui: &mut egui::Ui, id: &str, max: f32, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
-    let memory = egui::Id::new(("setup-body-height", id));
+    let memory = egui::Id::unique(("setup-body-height", id));
     let known = ui.ctx().data(|d| d.get_temp::<f32>(memory)).unwrap_or(max);
     let shown = egui::ScrollArea::vertical().id_salt(id).max_height(max).min_scrolled_height(known.min(max)).show(ui, add);
     ui.ctx().data_mut(|d| d.insert_temp(memory, shown.content_size.y.min(max)));
@@ -1351,7 +1351,7 @@ fn bank_window(ctx: &egui::Context, state: &mut State) {
     if !state.bank_open {
         return;
     }
-    let screen = ctx.screen_rect();
+    let screen = ctx.content_rect();
     let at = Pos2::new(screen.right() - 20.0 - BANK_WIDTH, screen.bottom() - 20.0 - BANK_HEIGHT);
     let popover = zerosize_ui::Popover::new("BANK").width(BANK_WIDTH).id_salt("bank").show(ctx, at, |ui| {
         ui.horizontal(|ui| {
@@ -1397,7 +1397,7 @@ const ADC_OPEN_ID: &str = "setup_adc_open";
 /// The analog channels, collapsed by default. A heading row opens and closes them; each slider sends
 /// its value to the panel model.
 fn adc_section(ui: &mut egui::Ui, state: &mut State) {
-    let open_id = egui::Id::new(ADC_OPEN_ID);
+    let open_id = egui::Id::unique(ADC_OPEN_ID);
     let was_open = ui.ctx().data(|d| d.get_temp::<bool>(open_id)).unwrap_or(false);
     let (rect, response) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 30.0), Sense::click());
     let open = was_open != response.clicked();
@@ -1729,7 +1729,7 @@ mod tests {
     fn drain_frame(st: &mut State) {
         let ctx = nih_plug_egui::egui::Context::default();
         let raw = nih_plug_egui::egui::RawInput { predicted_dt: 1.0 / 60.0, ..Default::default() };
-        let _ = ctx.run(raw, |ctx| drain_analyzer(ctx, st));
+        ctx.run_ui(raw, |_| drain_analyzer(&ctx, st)).drop_without_applying_deltas();
     }
 
     /// Going live restarts the analysis from the newest audio. The frames the copy held while the page
@@ -1872,10 +1872,10 @@ mod tests {
         let screen = Rect::from_min_size(Pos2::ZERO, crate::native_ui::CANVAS);
         let frame = |s: &mut State| {
             let raw = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
-            let _ = ctx.run(raw, |ctx| {
-                egui::CentralPanel::default().frame(egui::Frame::NONE).show(ctx, |ui| screen_area(ui, s, &snap, screen));
-                bank_window(ctx, s);
-            });
+            ctx.run_ui(raw, |ui| {
+                egui::CentralPanel::default().frame(egui::Frame::NONE).show(ui, |ui| screen_area(ui, s, &snap, screen));
+                bank_window(&ctx, s);
+            }).drop_without_applying_deltas();
         };
         toggle_setup(&mut s);
         s.bank_open = true;
@@ -2061,9 +2061,10 @@ mod tests {
         let snap = Snapshot { package: None, status: None, error: None, stats: None };
         let ctx = egui::Context::default();
         ctx.set_fonts(crate::skin::fonts());
-        let output = ctx.run(egui::RawInput::default(), |ctx| {
-            egui::CentralPanel::default().show(ctx, |ui| setup_sections(ui, s, &snap));
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            egui::CentralPanel::default().show(ui, |ui| setup_sections(ui, s, &snap));
         });
+        output.textures_delta.clear();
         let mut text = String::new();
         output.shapes.iter().for_each(|clipped| walk_text(&clipped.shape, &mut text));
         text
@@ -2071,7 +2072,7 @@ mod tests {
 
     /// The text of one headless frame over the 1280 × 960 canvas, drawn by `paint`. Two passes run, as
     /// the window does: a window is sized on its first pass and shows on the second.
-    fn frame_text(s: &mut State, mut paint: impl FnMut(&egui::Context, &mut State, &Snapshot)) -> String {
+    fn frame_text(s: &mut State, mut paint: impl FnMut(&mut egui::Ui, &mut State, &Snapshot)) -> String {
         let snap = s.hub.snapshot();
         let ctx = egui::Context::default();
         ctx.set_fonts(crate::skin::fonts());
@@ -2079,17 +2080,18 @@ mod tests {
             screen_rect: Some(Rect::from_min_size(Pos2::ZERO, crate::native_ui::CANVAS)),
             ..egui::RawInput::default()
         };
-        let mut frame = |ctx: &egui::Context| paint(ctx, s, &snap);
-        let _ = ctx.run(raw.clone(), &mut frame);
-        let output = ctx.run(raw, &mut frame);
+        let mut frame = |ui: &mut egui::Ui| paint(ui, s, &snap);
+        ctx.run_ui(raw.clone(), &mut frame).drop_without_applying_deltas();
+        let mut output = ctx.run_ui(raw, &mut frame);
+        output.textures_delta.clear();
         let mut text = String::new();
         output.shapes.iter().for_each(|clipped| walk_text(&clipped.shape, &mut text));
         text
     }
 
     /// The window as the editor draws it: the screen, and SETUP's window over it.
-    fn paint_screen(ctx: &egui::Context, s: &mut State, snap: &Snapshot) {
-        egui::CentralPanel::default().frame(egui::Frame::NONE).show(ctx, |ui| {
+    fn paint_screen(ui: &mut egui::Ui, s: &mut State, snap: &Snapshot) {
+        egui::CentralPanel::default().frame(egui::Frame::NONE).show(ui, |ui| {
             let screen = ui.max_rect();
             screen_area(ui, s, snap, screen);
         });
@@ -2119,14 +2121,14 @@ mod tests {
         s.setup_open = true;
         assert_eq!(s.skin, SkinMode::Hd);
         assert!(!setup_window_shown(&s));
-        let window = frame_text(&mut s, setup_overlay);
+        let window = frame_text(&mut s, |ui, s, snap| setup_overlay(ui.ctx(), s, snap));
         assert!(!window.contains("GENERAL"), "HD: no Setup window");
         let page = frame_text(&mut s, paint_screen);
         assert!(page.contains("GENERAL") && page.contains("ENGINE"), "HD: the sections are the page");
 
         s.skin = SkinMode::Lcd;
         assert!(setup_window_shown(&s));
-        let window = frame_text(&mut s, setup_overlay);
+        let window = frame_text(&mut s, |ui, s, snap| setup_overlay(ui.ctx(), s, snap));
         assert!(window.contains("GENERAL"), "LCD: the Setup window");
     }
 
@@ -2159,7 +2161,7 @@ mod tests {
         s.setup_open = true;
         set_skin_mode(&mut s, SkinMode::Lcd);
         assert!(s.setup_open);
-        let text = frame_text(&mut s, setup_overlay);
+        let text = frame_text(&mut s, |ui, s, snap| setup_overlay(ui.ctx(), s, snap));
         assert!(text.contains("GENERAL"), "the next frame draws the Setup window");
     }
 
@@ -2182,9 +2184,10 @@ mod tests {
     fn display_text(s: &mut State) -> String {
         let ctx = egui::Context::default();
         ctx.set_fonts(crate::skin::fonts());
-        let output = ctx.run(egui::RawInput::default(), |ctx| {
-            egui::CentralPanel::default().show(ctx, |ui| display_tab(ui, s));
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            egui::CentralPanel::default().show(ui, |ui| display_tab(ui, s));
         });
+        output.textures_delta.clear();
         output
             .shapes
             .iter()
@@ -2354,7 +2357,7 @@ mod tests {
         "lcd".clone_into(&mut s.params.skin.lock().expect("not poisoned"));
         "green".clone_into(&mut s.params.backlight.lock().expect("not poisoned"));
         let ctx = egui::Context::default();
-        let _ = ctx.run(egui::RawInput::default(), |ctx| build(ctx, &mut s));
+        ctx.run_ui(egui::RawInput::default(), |_| build(&ctx, &mut s)).drop_without_applying_deltas();
         assert_eq!(s.skin, SkinMode::Lcd);
         assert_eq!(s.backlight, Backlight::Green);
     }
@@ -2364,13 +2367,13 @@ mod tests {
         let ctx = egui::Context::default();
         let mut s = state();
         let mut built = false;
-        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+        ctx.run_ui(egui::RawInput::default(), |ui| {
             if !built {
-                build(ctx, &mut s);
+                build(&ctx, &mut s);
                 built = true;
             }
-            draw(ctx, &mut s);
-        });
+            draw(ui, &mut s);
+        }).drop_without_applying_deltas();
         // No engine runs in this test, so the LCD keeps the black texture that `build` made.
         let lcd = s.lcd.as_ref().expect("build creates the LCD texture");
         assert_eq!(lcd.size(), [LCD_WIDTH, LCD_HEIGHT]);
@@ -2455,7 +2458,7 @@ mod tests {
         for (name, adc_open, canvas) in [("setup.png", false, size), ("setup_adc.png", true, tall)] {
             let ctx = egui::Context::default();
             ctx.set_fonts(crate::skin::fonts());
-            ctx.data_mut(|d| d.insert_temp(egui::Id::new(ADC_OPEN_ID), adc_open));
+            ctx.data_mut(|d| d.insert_temp(egui::Id::unique(ADC_OPEN_ID), adc_open));
             let mut atlas = crate::native_ui::tests::Atlas::default();
             let (rgba, w, h) = crate::native_ui::tests::render_view(&ctx, &mut atlas, canvas, 1.0, &mut |ui, screen| {
                 ui.painter().rect_filled(screen, 0.0, theme::VOID);

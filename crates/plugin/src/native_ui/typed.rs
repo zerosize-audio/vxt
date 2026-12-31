@@ -74,16 +74,16 @@ pub(crate) mod harness {
         ) -> (T, egui::FullOutput) {
             let raw = RawInput {
                 time: Some(self.time),
-                modifiers,
-                events,
+                events: std::iter::once(Event::ModifiersChanged(modifiers)).chain(events).collect(),
                 screen_rect: Some(Rect::from_min_size(Pos2::ZERO, crate::native_ui::CANVAS)),
                 ..RawInput::default()
             };
             self.time += 0.05;
             let mut sent = T::default();
-            let out = self.ctx.run(raw, |ctx| {
-                CentralPanel::default().show(ctx, |ui| sent = draw(ui));
+            let mut out = self.ctx.run_ui(raw, |ui| {
+                CentralPanel::default().show(ui, |ui| sent = draw(ui));
             });
+            out.textures_delta.clear();
             (sent, out)
         }
     }
@@ -207,7 +207,7 @@ mod tests {
     }
 
     fn field_key() -> egui::Id {
-        egui::Id::new("test-field")
+        egui::Id::unique("test-field")
     }
 
     fn field_at() -> Rect {
@@ -239,15 +239,16 @@ mod tests {
         ) {
             let raw = RawInput {
                 time: Some(self.time),
-                modifiers,
-                events,
+                events: std::iter::once(Event::ModifiersChanged(modifiers)).chain(events).collect(),
                 screen_rect: Some(Rect::from_min_size(Pos2::ZERO, crate::native_ui::CANVAS)),
                 ..RawInput::default()
             };
             self.time += 0.05;
-            self.last = Some(self.ctx.run(raw, |ctx| {
-                CentralPanel::default().show(ctx, |ui| body(ui));
-            }));
+            let mut out = self.ctx.run_ui(raw, |ui| {
+                CentralPanel::default().show(ui, |ui| body(ui));
+            });
+            out.textures_delta.clear();
+            self.last = Some(out);
         }
 
         /// One frame with the field for `key`, opened with `open` if given; returns the value entered.
@@ -493,7 +494,7 @@ mod tests {
     #[test]
     fn opening_a_second_field_closes_the_first() {
         let mut s = Screen::new();
-        let (first, second) = (egui::Id::new("first"), egui::Id::new("second"));
+        let (first, second) = (egui::Id::unique("first"), egui::Id::unique("second"));
         s.frame(first, vec![], Modifiers::NONE, Some("1"), &plain_read);
         assert!(is_open(&s.ctx, first));
         s.frame(second, vec![], Modifiers::NONE, Some("2"), &plain_read);

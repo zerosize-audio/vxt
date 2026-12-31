@@ -219,7 +219,7 @@ pub fn draw(
     let next_r = Rect::from_min_size(Pos2::new(num_at.right() + SPACE_4, num_cy - CHEVRON_H / 2.0), Vec2::new(CHEVRON_W, CHEVRON_H));
 
     for (r, dir, delta, id) in [(prev_r, -1i8, -1i32, "home_prev"), (next_r, 1i8, 1i32, "home_next")] {
-        let resp = ui.interact(r, ui.id().with(id), Sense::click());
+        let resp = ui.interact(r, ui.scope_id().with(id), Sense::click());
         let col = if resp.hovered() { theme::INK } else { theme::INK_SEC };
         kit::draw_chevron(ui.painter(), r.center(), dir, col);
         if resp.clicked() {
@@ -227,7 +227,7 @@ pub fn draw(
         }
     }
 
-    let num_resp = ui.interact(num_at, ui.id().with("home_num"), Sense::click());
+    let num_resp = ui.interact(num_at, ui.scope_id().with("home_num"), Sense::click());
     let num_double = num_resp.double_clicked() && !ui.input(|i| i.modifiers.alt);
     let typed_patch = page_amp::numeral_entry(
         ui,
@@ -249,7 +249,7 @@ pub fn draw(
     // The name column sits right of the largest (3-digit) number and its chevrons.
     let name_x = left + NAME_X;
     let name_r = Rect::from_min_max(Pos2::new(name_x, top + 20.0), Pos2::new(right, top + 112.0));
-    let name_resp = ui.interact(name_r, ui.id().with("home_name"), Sense::click());
+    let name_resp = ui.interact(name_r, ui.scope_id().with("home_name"), Sense::click());
     let title = if state.local.patch_name.is_empty() { "Init Patch".to_owned() } else { state.local.patch_name.clone() };
     let painter = ui.painter().clone();
     // Long names shrink to 32 pt at the least, then end in an ellipsis: never clipped mid-glyph.
@@ -271,13 +271,7 @@ pub fn draw(
         state.picker = None;
     }
     if !patch_open && (num_resp.hovered() || name_resp.hovered()) {
-        let scroll = ui.input_mut(|i| {
-            let s = i.smooth_scroll_delta.y;
-            if s.abs() > 0.01 {
-                i.smooth_scroll_delta.y = 0.0;
-            }
-            s
-        });
+        let scroll = crate::native_ui::kit::wheel(ui);
         if scroll.abs() > 0.5 {
             step_patch(state, actions, catalog, if scroll > 0.0 { 1 } else { -1 });
         }
@@ -479,7 +473,7 @@ fn path_node(
     hit: Rect,
     busy: Option<Color32>,
 ) -> bool {
-    let resp = ui.interact(hit, ui.id().with(("home_path", id)), Sense::click());
+    let resp = ui.interact(hit, ui.scope_id().with(("home_path", id)), Sense::click());
     let hot = resp.hovered();
     let painter = ui.painter();
     painter.circle_filled(center, NODE_R, theme::VOID);
@@ -675,7 +669,7 @@ mod tests {
     ) -> (Vec<NativeAction>, egui::Id) {
         let (mut actions, mut root) = (Vec::new(), None);
         s.frame(events, modifiers, |ui| {
-            root = Some(ui.id());
+            root = Some(ui.scope_id());
             draw(ui, rect, st, None, &mut actions);
         });
         (actions, root.expect("the frame drew HOME"))

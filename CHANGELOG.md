@@ -15,11 +15,13 @@ Each release's notes. The section of a version also goes into its GitHub release
 ### Changed
 
 - Patch changes are smoother, most of all the first time a patch loads.
+- The editor uses the current Zerosize UI kit on egui 0.37, so its text is drawn differently and the resize grip takes the skin's colour.
 
 ### Fixed
 
 - An export faster than real time has no gaps.
 - An export started while a project loads waits for the synth.
+- Linux: the editor takes the keyboard when a text field opens.
 
 ## 0.3.1
 

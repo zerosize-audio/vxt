@@ -104,7 +104,7 @@ fn draw_status(ui: &mut egui::Ui, rect: Rect, st: &mut CardUiState, actions: &mu
     let val_x = x + cap + CAPTION_GAP;
     let val_w = zerosize_ui::tracked_width(&painter, Type::READOUT, &txt);
     let tempo_r = Rect::from_min_max(Pos2::new(x, rect.top()), Pos2::new(val_x + val_w + 4.0, rect.bottom()));
-    let resp = ui.interact(tempo_r, ui.id().with("vc2_status_tempo"), Sense::click_and_drag());
+    let resp = ui.interact(tempo_r, ui.scope_id().with("vc2_status_tempo"), Sense::click_and_drag());
     let key = status_typing_key(ui, "vc2_status_tempo");
     if typed::alt_clicked(ui, &resp) {
         params::set_tempo(st, actions, 1200);
@@ -157,11 +157,11 @@ fn stepper_item(ui: &mut egui::Ui, rect: Rect, x: f32, id: &str, caption: &str, 
     let dec_c = Pos2::new(x + cap_w + CAPTION_GAP + 8.0, cy);
     let val_x = dec_c.x + 16.0;
     let inc_c = Pos2::new(val_x + val_w + 16.0, cy);
-    let dec = ui.interact(Rect::from_center_size(dec_c, Vec2::new(24.0, rect.height())), ui.id().with((id, "dec")), Sense::click());
-    let inc = ui.interact(Rect::from_center_size(inc_c, Vec2::new(24.0, rect.height())), ui.id().with((id, "inc")), Sense::click());
+    let dec = ui.interact(Rect::from_center_size(dec_c, Vec2::new(24.0, rect.height())), ui.scope_id().with((id, "dec")), Sense::click());
+    let inc = ui.interact(Rect::from_center_size(inc_c, Vec2::new(24.0, rect.height())), ui.scope_id().with((id, "inc")), Sense::click());
     let value_r = Rect::from_min_size(Pos2::new(val_x, cy - 14.0), Vec2::new(val_w + 4.0, 28.0));
-    let area = ui.interact(Rect::from_min_max(Pos2::new(dec_c.x - 12.0, rect.top()), Pos2::new(inc_c.x + 12.0, rect.bottom())), ui.id().with((id, "area")), Sense::hover());
-    let value_resp = ui.interact(value_r, ui.id().with((id, "value")), Sense::click());
+    let area = ui.interact(Rect::from_min_max(Pos2::new(dec_c.x - 12.0, rect.top()), Pos2::new(inc_c.x + 12.0, rect.bottom())), ui.scope_id().with((id, "area")), Sense::hover());
+    let value_resp = ui.interact(value_r, ui.scope_id().with((id, "value")), Sense::click());
     let alt_clicked = typed::alt_clicked(ui, &value_resp);
     let double_clicked = value_resp.double_clicked() && !alt_clicked;
     let open = typed::is_open(ui.ctx(), status_typing_key(ui, id));
@@ -198,13 +198,7 @@ fn stepper_entry(ui: &mut egui::Ui, id: &str, s: &Stepper, shown: &str, range: (
 /// One step of the mouse wheel over the hovered control: `1`, `-1` or `0`. The wheel's delta is
 /// consumed so that only one control reacts to it.
 pub(super) fn scroll_step(ui: &egui::Ui) -> i32 {
-    let s = ui.input_mut(|i| {
-        let s = i.smooth_scroll_delta.y;
-        if s.abs() > 0.01 {
-            i.smooth_scroll_delta.y = 0.0;
-        }
-        s
-    });
+    let s = crate::native_ui::kit::wheel(ui);
     if s.abs() <= 0.5 {
         0
     } else if s > 0.0 {
@@ -231,7 +225,7 @@ pub(super) fn hero_word(ui: &mut egui::Ui, id: &str, pos: Pos2, size: f32, st: &
     let text = p.show.text(i32::from(st.value(p)));
     let w = kit::text_width(ui.painter(), &font, &text);
     let hit = Rect::from_min_max(Pos2::new(pos.x - 4.0, pos.y - size * 0.6), Pos2::new(pos.x + w + 4.0, pos.y + size * 0.6));
-    let resp = ui.interact(hit, ui.id().with(("vc2_hero", id)), Sense::click());
+    let resp = ui.interact(hit, ui.scope_id().with(("vc2_hero", id)), Sense::click());
     let hot = resp.hovered();
     if resp.clicked() {
         step_param(st, actions, p, 1);
@@ -319,11 +313,12 @@ mod tests {
             st.vc2.page = page;
             st.vc2.carrier = carrier;
             let raw = egui::RawInput { screen_rect: Some(screen()), ..Default::default() };
-            let out = ctx.run(raw, |ctx| {
-                egui::CentralPanel::default().frame(egui::Frame::NONE).show(ctx, |ui| {
+            let mut out = ctx.run_ui(raw, |ui| {
+                egui::CentralPanel::default().frame(egui::Frame::NONE).show(ui, |ui| {
                     let _ = draw(ui, screen(), &mut st, true, false);
                 });
             });
+            out.textures_delta.clear();
             assert!(!out.shapes.is_empty(), "page {page} carrier {carrier} produced no shapes");
         }
     }
@@ -418,7 +413,7 @@ mod tests {
         let rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(crate::native_ui::CANVAS.x, crate::native_ui::STATUS_H));
         let (mut actions, mut root) = (Vec::new(), None);
         s.frame(events, modifiers, |ui| {
-            root = Some(ui.id());
+            root = Some(ui.scope_id());
             draw_status(ui, rect, st, &mut actions);
         });
         (actions, root.expect("the frame drew the status line"))
@@ -426,7 +421,7 @@ mod tests {
 
     /// Opens the typed field over the status widget `id` (two clicks, the second a double-click) and
     /// types `typed` with Enter; the widget is laid out first.
-    fn type_over_status(s: &mut crate::native_ui::typed::harness::Screen, st: &mut CardUiState, widget: impl std::hash::Hash, typed: &str) {
+    fn type_over_status(s: &mut crate::native_ui::typed::harness::Screen, st: &mut CardUiState, widget: impl nih_plug_egui::egui::AsIdSalt, typed: &str) {
         use crate::native_ui::typed::harness::{click, enter, text};
         let root = status_frame(s, st, vec![], egui::Modifiers::NONE).1;
         let at = s.ctx.read_response(root.with(widget)).expect("laid out").rect.center();

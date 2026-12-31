@@ -47,10 +47,10 @@ zerosize-xmod-link = { git = "https://github.com/zerosize-audio/mod.git", branch
 zerosize-xmod-ui = { git = "https://github.com/zerosize-audio/mod.git", branch = "main" }
 rfd = "0.15"
 # rfd's file dialogs, without the ways they can take the host down on macOS.
-zerosize-dialog = { git = "https://github.com/zerosize-audio/ui", rev = "30f02211a15aecdfe0c393cf6c44730598fdbfe5" }
+zerosize-dialog = { git = "https://github.com/zerosize-audio/ui", branch = "main" }
 rubato = "5.1"
 audioadapter-buffers = "5.2"
-# The version epaint already uses; rasterises the chassis labels (src/skin/chassis.rs).
+# Rasterises the chassis labels (src/skin/chassis.rs).
 ab_glyph = "0.2.32"
 # The HD ANALYZER page spectrum (src/analyzer).
 rustfft = "6"

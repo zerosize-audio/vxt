@@ -72,12 +72,13 @@ mod tests {
         let ctx = egui::Context::default();
         ctx.set_fonts(crate::skin::fonts());
         let raw = egui::RawInput { screen_rect: Some(screen()), ..Default::default() };
-        let out = ctx.run(raw, |ctx| {
-            egui::CentralPanel::default().frame(egui::Frame::NONE).show(ctx, |ui| {
+        let mut out = ctx.run_ui(raw, |ui| {
+            egui::CentralPanel::default().frame(egui::Frame::NONE).show(ui, |ui| {
                 let content = Rect::from_min_max(Pos2::new(24.0, 40.0), Pos2::new(616.0, 440.0));
                 let _ = patches_page(ui, "test", content, st, label, program);
             });
         });
+        out.textures_delta.clear();
         out.shapes.len()
     }
 

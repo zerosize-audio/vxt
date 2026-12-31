@@ -751,17 +751,17 @@ fn draw_status_line(ui: &mut egui::Ui, rect: Rect, state: &mut NativeUiState, ac
     let val_x = x + cap_w + CAPTION_GAP;
     let val_w = status_readout_width(&painter, &tempo_txt);
     let tempo_r = Rect::from_min_max(Pos2::new(x, rect.top()), Pos2::new(val_x + val_w + 2.0, rect.bottom()));
-    let tempo_resp = ui.interact(tempo_r, ui.id().with("status_tempo"), Sense::click_and_drag());
+    let tempo_resp = ui.interact(tempo_r, ui.scope_id().with("status_tempo"), Sense::click_and_drag());
     let tempo_key = status_typing_key(ui, "status_tempo");
     if typed::alt_clicked(ui, &tempo_resp) {
         set_tempo(state, actions, 1200);
     } else if !typed::is_open(ui.ctx(), tempo_key) {
         if tempo_resp.drag_started() {
-            ui.ctx().data_mut(|m| m.insert_temp(ui.id().with("status_tempo_acc"), 0.0_f32));
+            ui.ctx().data_mut(|m| m.insert_temp(ui.scope_id().with("status_tempo_acc"), 0.0_f32));
         }
         if tempo_resp.dragged() {
             // Sub-step movement is kept in egui memory, so slow drags add up like `value_ring` does.
-            let acc_id = ui.id().with("status_tempo_acc");
+            let acc_id = ui.scope_id().with("status_tempo_acc");
             let d = tempo_resp.drag_delta();
             let acc = ui.ctx().data_mut(|m| m.get_temp::<f32>(acc_id).unwrap_or(0.0)) + (d.x - d.y) * 2.0;
             let step = acc.trunc() as i32;
@@ -770,13 +770,7 @@ fn draw_status_line(ui: &mut egui::Ui, rect: Rect, state: &mut NativeUiState, ac
                 set_tempo(state, actions, i32::from(state.local.tempo_x10) + step);
             }
         } else if tempo_resp.hovered() {
-            let scroll = ui.input_mut(|i| {
-                let s = i.smooth_scroll_delta.y;
-                if s.abs() > 0.01 {
-                    i.smooth_scroll_delta.y = 0.0;
-                }
-                s
-            });
+            let scroll = crate::native_ui::kit::wheel(ui);
             if scroll.abs() > 0.5 {
                 set_tempo(state, actions, i32::from(state.local.tempo_x10) + if scroll > 0.0 { 10 } else { -10 });
             }
@@ -846,9 +840,9 @@ pub(crate) fn system_keys(ui: &mut egui::Ui, rect: Rect, engine: &EngineInfo, ac
     }
     let [lcd, setup, panic] = cells;
     level_rings(ui, group.left() - STATUS_GAP, cy, &engine.levels, actions);
-    let lcd_resp = ui.interact(lcd, ui.id().with("key_lcd"), Sense::click());
-    let setup_resp = ui.interact(setup, ui.id().with("key_setup"), Sense::click());
-    let panic_resp = ui.interact(panic, ui.id().with("key_panic"), Sense::click());
+    let lcd_resp = ui.interact(lcd, ui.scope_id().with("key_lcd"), Sense::click());
+    let setup_resp = ui.interact(setup, ui.scope_id().with("key_setup"), Sense::click());
+    let panic_resp = ui.interact(panic, ui.scope_id().with("key_panic"), Sense::click());
 
     for (cell, resp) in [(lcd, &lcd_resp), (setup, &setup_resp), (panic, &panic_resp)] {
         if resp.hovered() {
@@ -922,14 +916,14 @@ fn compiling_pill(ui: &mut egui::Ui, keys: Rect, percent: f32) {
     let text = compiling_label(percent);
     let width = tracked_width(ui.painter(), Type::STATUS, &text) + 24.0;
     let rect = Rect::from_min_size(Pos2::new(keys.right() - width, keys.bottom() + 8.0), Vec2::new(width, 24.0));
-    let painter = ui.ctx().layer_painter(egui::LayerId::new(egui::Order::Foreground, ui.id().with("compiling_pill")));
+    let painter = ui.ctx().layer_painter(egui::LayerId::new(egui::Order::Foreground, ui.scope_id().with("compiling_pill")));
     painter.rect_filled(rect, CornerRadius::same(2), theme::with_alpha(theme::VOID, 230));
     painter.rect_stroke(rect, CornerRadius::same(2), Stroke::new(1.0_f32, theme::HAIRLINE_HI), StrokeKind::Inside);
     paint_tracked(&painter, rect.center(), Align2::CENTER_CENTER, &text, Type::STATUS, theme::ACCENT);
     let fill = (rect.width() - 2.0) * percent.clamp(0.0, 100.0) / 100.0;
     let bar = Rect::from_min_size(Pos2::new(rect.left() + 1.0, rect.bottom() - 3.0), Vec2::new(fill, 2.0));
     painter.rect_filled(bar, CornerRadius::ZERO, theme::ACCENT);
-    ui.interact(rect, ui.id().with("compiling_pill"), Sense::hover()).on_hover_text(crate::skin::COMPILING_TIP);
+    ui.interact(rect, ui.scope_id().with("compiling_pill"), Sense::hover()).on_hover_text(crate::skin::COMPILING_TIP);
 }
 
 /// A level in tenths of a dB as the typed field shows it: `-3.5`, `+1.5`, `0.0` for zero.
@@ -946,7 +940,7 @@ fn level_rings(ui: &mut egui::Ui, right: f32, cy: f32, levels: &[Level; 2], acti
     let mut x = right - LEVEL_CELL_W[0] - LEVEL_CELL_W[1] - LEVEL_CELL_GAP;
     for (((g, salt, label), level), w) in keys.into_iter().zip(levels).zip(LEVEL_CELL_W) {
         let cell = Rect::from_min_size(Pos2::new(x, cy - LEVEL_CELL_H / 2.0), Vec2::new(w, LEVEL_CELL_H));
-        let resp = ui.interact(cell, ui.id().with(salt), Sense::click_and_drag());
+        let resp = ui.interact(cell, ui.scope_id().with(salt), Sense::click_and_drag());
         let key = status_typing_key(ui, salt);
         let mut edits = Vec::new();
         if !typed::is_open(ui.ctx(), key) {
@@ -979,7 +973,7 @@ fn level_rings(ui: &mut egui::Ui, right: f32, cy: f32, levels: &[Level; 2], acti
 fn status_switch(ui: &mut egui::Ui, id: &str, x: f32, cy: f32, label: &str, on: bool) -> (bool, f32) {
     let w = kit::segment_width(ui.painter(), &[label], Type::SEGMENT);
     let hit = Rect::from_min_max(Pos2::new(x - SPACE_2, cy - BUTTON_H / 2.0), Pos2::new(x + w + SPACE_2, cy + BUTTON_H / 2.0));
-    let resp = ui.interact(hit, ui.id().with(id), Sense::click());
+    let resp = ui.interact(hit, ui.scope_id().with(id), Sense::click());
     let color = if on {
         theme::ACCENT
     } else if resp.hovered() {
@@ -1008,7 +1002,7 @@ pub(crate) struct Stepper {
 
 /// The key of the typed-value field of the status or stepper control `id`, the same for every frame of it.
 pub(crate) fn status_typing_key(ui: &egui::Ui, id: &str) -> egui::Id {
-    ui.id().with((id, "typed"))
+    ui.scope_id().with((id, "typed"))
 }
 
 /// A level in tenths of a BPM as the tempo shows it: `120.0`.
@@ -1037,10 +1031,10 @@ pub(crate) fn stepper_item(ui: &mut egui::Ui, rect: Rect, x: f32, id: &str, capt
     let val_x = dec_r.right() + SPACE_2;
     let inc_r = chevron(val_x + val_w + SPACE_2);
     let value_r = status_text_rect(val_x, cy, val_w);
-    let dec = ui.interact(dec_r, ui.id().with((id, "dec")), Sense::click());
-    let inc = ui.interact(inc_r, ui.id().with((id, "inc")), Sense::click());
-    let area = ui.interact(Rect::from_min_max(dec_r.min, inc_r.max), ui.id().with((id, "area")), Sense::hover());
-    let value_resp = ui.interact(value_r, ui.id().with((id, "value")), Sense::click());
+    let dec = ui.interact(dec_r, ui.scope_id().with((id, "dec")), Sense::click());
+    let inc = ui.interact(inc_r, ui.scope_id().with((id, "inc")), Sense::click());
+    let area = ui.interact(Rect::from_min_max(dec_r.min, inc_r.max), ui.scope_id().with((id, "area")), Sense::hover());
+    let value_resp = ui.interact(value_r, ui.scope_id().with((id, "value")), Sense::click());
     let alt_clicked = typed::alt_clicked(ui, &value_resp);
     let double_clicked = value_resp.double_clicked() && !alt_clicked;
     let open = typed::is_open(ui.ctx(), status_typing_key(ui, id));
@@ -1059,13 +1053,7 @@ pub(crate) fn stepper_item(ui: &mut egui::Ui, rect: Rect, x: f32, id: &str, capt
     } else if !open && inc.clicked() {
         step = 1;
     } else if !open && area.hovered() {
-        let scroll = ui.input_mut(|i| {
-            let s = i.smooth_scroll_delta.y;
-            if s.abs() > 0.01 {
-                i.smooth_scroll_delta.y = 0.0;
-            }
-            s
-        });
+        let scroll = crate::native_ui::kit::wheel(ui);
         if scroll.abs() > 0.5 {
             step = if scroll > 0.0 { 1 } else { -1 };
         }
@@ -1409,17 +1397,17 @@ pub(crate) mod tests {
         let at = Pos2::new(400.0, 600.0);
         let frame = |st: &mut NativeUiState, events: Vec<egui::Event>| {
             let raw = egui::RawInput { screen_rect: Some(screen), events, predicted_dt: 1.0 / 60.0, ..Default::default() };
-            let _ = ctx.run(raw, |ctx| {
-                egui::CentralPanel::default().frame(egui::Frame::NONE).show(ctx, |ui| {
+            ctx.run_ui(raw, |ui| {
+                egui::CentralPanel::default().frame(egui::Frame::NONE).show(ui, |ui| {
                     let _ = draw(ui, screen, st, Some(&catalog), true, false);
                 });
-            });
+            }).drop_without_applying_deltas();
         };
         for _ in 0..3 {
             frame(&mut st, vec![egui::Event::PointerMoved(at)]);
         }
         if lines != 0.0 {
-            let wheel = egui::Event::MouseWheel { unit: egui::MouseWheelUnit::Line, delta: Vec2::new(0.0, -lines), modifiers: egui::Modifiers::NONE };
+            let wheel = egui::Event::MouseWheel { unit: egui::MouseWheelUnit::Line, delta: Vec2::new(0.0, -lines), modifiers: egui::Modifiers::NONE, phase: nih_plug_egui::egui::TouchPhase::Move, source: nih_plug_egui::egui::MouseWheelSource::Unknown };
             frame(&mut st, vec![egui::Event::PointerMoved(at), wheel]);
             for _ in 0..60 {
                 frame(&mut st, vec![egui::Event::PointerMoved(at)]);
@@ -1440,11 +1428,11 @@ pub(crate) mod tests {
         let screen = Rect::from_min_size(Pos2::ZERO, crate::native_ui::CANVAS);
         let frame = |st: &mut NativeUiState, events: Vec<egui::Event>| {
             let raw = egui::RawInput { screen_rect: Some(screen), events, predicted_dt: 1.0 / 60.0, ..Default::default() };
-            let _ = ctx.run(raw, |ctx| {
-                egui::CentralPanel::default().frame(egui::Frame::NONE).show(ctx, |ui| {
+            ctx.run_ui(raw, |ui| {
+                egui::CentralPanel::default().frame(egui::Frame::NONE).show(ui, |ui| {
                     let _ = draw(ui, screen, st, Some(catalog), true, false);
                 });
-            });
+            }).drop_without_applying_deltas();
         };
         frame(st, vec![egui::Event::PointerMoved(at)]);
         let press = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
@@ -1515,11 +1503,12 @@ pub(crate) mod tests {
                 screen_rect: Some(Rect::from_min_size(Pos2::ZERO, crate::native_ui::CANVAS)),
                 ..Default::default()
             };
-            let out = ctx.run(raw, |ctx| {
-                egui::CentralPanel::default().frame(egui::Frame::NONE).show(ctx, |ui| {
+            let mut out = ctx.run_ui(raw, |ui| {
+                egui::CentralPanel::default().frame(egui::Frame::NONE).show(ui, |ui| {
                     let _ = draw(ui, Rect::from_min_size(Pos2::ZERO, crate::native_ui::CANVAS), &mut ui_state, Some(&catalog), true, false);
                 });
             });
+            out.textures_delta.clear();
             assert!(!out.shapes.is_empty(), "page {name} produced no shapes");
         }
     }
@@ -1529,8 +1518,6 @@ pub(crate) mod tests {
         px: Vec<u8>,
         w: usize,
         h: usize,
-        /// Glyph atlases are sampled nearest-neighbour so text stays crisp; other textures are bilinear.
-        font: bool,
     }
 
     /// Every texture egui has uploaded, kept across frames so the software rasterizer can sample them.
@@ -1541,23 +1528,22 @@ pub(crate) mod tests {
 
     impl Atlas {
         /// Applies one frame's texture uploads, then its frees, in the order egui expects.
-        fn apply(&mut self, delta: &egui::TexturesDelta) {
-            for (id, image) in &delta.set {
-                self.update(*id, image);
+        fn apply(&mut self, delta: &mut egui::TexturesDelta) {
+            for (id, images) in delta.set.drain() {
+                for image in images {
+                    self.update(id, &image);
+                }
             }
-            for id in &delta.free {
-                self.textures.remove(id);
+            for id in delta.free.drain() {
+                self.textures.remove(&id);
             }
         }
 
         /// A full upload replaces the texture; a partial one copies its rectangle into the existing texture.
         fn update(&mut self, id: egui::TextureId, delta: &egui::epaint::ImageDelta) {
             let [dw, dh] = delta.image.size();
-            let font = matches!(delta.image, egui::ImageData::Font(_));
-            let src: Vec<[u8; 4]> = match &delta.image {
-                egui::ImageData::Color(c) => c.pixels.iter().map(egui::Color32::to_array).collect(),
-                egui::ImageData::Font(f) => f.srgba_pixels(None).map(|p| p.to_array()).collect(),
-            };
+            let egui::ImageData::Color(image) = &delta.image;
+            let src: Vec<[u8; 4]> = image.pixels.iter().map(egui::Color32::to_array).collect();
             if let Some([px, py]) = delta.pos {
                 let Some(tex) = self.textures.get_mut(&id) else { return };
                 if px + dw > tex.w || py + dh > tex.h {
@@ -1571,7 +1557,7 @@ pub(crate) mod tests {
                 }
             } else {
                 let px = src.iter().flatten().copied().collect();
-                self.textures.insert(id, Tex { px, w: dw, h: dh, font });
+                self.textures.insert(id, Tex { px, w: dw, h: dh });
             }
         }
     }
@@ -1596,20 +1582,20 @@ pub(crate) mod tests {
         let w = (size.x * ppp).round() as usize;
         let h = (size.y * ppp).round() as usize;
         let screen = Rect::from_min_size(Pos2::ZERO, size);
-        let mut full_out = None;
-        for _ in 0..2 {
-            let mut raw = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
+        let mut shapes = Vec::new();
+        // A second apart, so that a window which fades in as it opens is drawn whole.
+        for time in [0.0, 1.0] {
+            let mut raw = egui::RawInput { screen_rect: Some(screen), time: Some(time), ..Default::default() };
             raw.viewports.entry(egui::ViewportId::ROOT).or_default().native_pixels_per_point = Some(ppp);
-            let out = ctx.run(raw, |ctx| {
-                egui::CentralPanel::default().frame(egui::Frame::NONE).show(ctx, |ui| {
+            let mut out = ctx.run_ui(raw, |ui| {
+                egui::CentralPanel::default().frame(egui::Frame::NONE).show(ui, |ui| {
                     paint(ui, screen);
                 });
             });
-            atlas.apply(&out.textures_delta);
-            full_out = Some(out);
+            atlas.apply(&mut out.textures_delta);
+            shapes = out.shapes;
         }
-        let out = full_out.expect("two passes ran");
-        let primitives = ctx.tessellate(out.shapes, ppp);
+        let primitives = ctx.tessellate(shapes, ppp);
         let mut rgba = vec![0u8; w * h * 4];
         rasterize_primitives(&mut rgba, w, h, ppp, &primitives, atlas);
         (rgba, w, h)
@@ -1819,11 +1805,6 @@ pub(crate) mod tests {
             [f32::from(tex.px[i]), f32::from(tex.px[i + 1]), f32::from(tex.px[i + 2]), f32::from(tex.px[i + 3])]
         };
         let lerp = |a: [f32; 4], b: [f32; 4], t: f32| std::array::from_fn(|i| a[i] + (b[i] - a[i]) * t);
-        if tex.font {
-            let tx = ((u * tex.w as f32).floor() as usize).min(tex.w - 1);
-            let ty = ((v * tex.h as f32).floor() as usize).min(tex.h - 1);
-            return texel(tx, ty);
-        }
         let fx = (u * tex.w as f32 - 0.5).max(0.0);
         let fy = (v * tex.h as f32 - 0.5).max(0.0);
         let x0 = (fx.floor() as usize).min(tex.w - 1);
@@ -1959,12 +1940,13 @@ pub(crate) mod tests {
         let mut st = NativeUiState::default();
         let mut body = Rect::NOTHING;
         let raw = egui::RawInput { screen_rect: Some(screen), ..egui::RawInput::default() };
-        let output = ctx.run(raw, |ctx| {
-            egui::CentralPanel::default().frame(egui::Frame::NONE).show(ctx, |ui| {
+        let mut output = ctx.run_ui(raw, |ui| {
+            egui::CentralPanel::default().frame(egui::Frame::NONE).show(ui, |ui| {
                 let (_, rect) = draw(ui, screen, &mut st, None, true, true);
                 body = rect;
             });
         });
+        output.textures_delta.clear();
         let mut text = String::new();
         for clipped in &output.shapes {
             if let egui::epaint::Shape::Text(t) = &clipped.shape {
@@ -1991,7 +1973,7 @@ pub(crate) mod tests {
         let rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(CANVAS.x, STATUS_H));
         let (mut actions, mut root) = (Vec::new(), None);
         s.frame(events, modifiers, |ui| {
-            root = Some(ui.id());
+            root = Some(ui.scope_id());
             draw_status_line(ui, rect, st, &mut actions);
         });
         (actions, root.expect("the frame drew the status line"))
@@ -2001,7 +1983,7 @@ pub(crate) mod tests {
     fn level_frame(s: &mut Screen, levels: &[Level; 2], events: Vec<Event>, modifiers: Modifiers) -> (Vec<NativeAction>, egui::Id) {
         let (mut actions, mut root) = (Vec::new(), None);
         s.frame(events, modifiers, |ui| {
-            root = Some(ui.id());
+            root = Some(ui.scope_id());
             level_rings(ui, 600.0, STATUS_H / 2.0, levels, &mut actions);
         });
         (actions, root.expect("the frame drew the rings"))
@@ -2134,7 +2116,7 @@ pub(crate) mod tests {
         let content = content_rect();
         let (mut actions, mut root) = (Vec::new(), None);
         s.frame(events, modifiers, |ui| {
-            root = Some(ui.id());
+            root = Some(ui.scope_id());
             page(ui, content, &mut *st, Some(catalog), &mut actions);
         });
         (actions, root.expect("the frame drew the page"))

@@ -49,7 +49,7 @@ pub fn draw(ui: &mut egui::Ui, rect: Rect, state: &mut NativeUiState, catalog: O
     let pages = item_count.div_ceil(PER_PAGE).max(1);
 
     // Page tabs, one per block of 64; the page follows the loaded patch when it changes
-    let page_id = ui.id().with("patch_page");
+    let page_id = ui.scope_id().with("patch_page");
     let stored: Option<(usize, u16)> = ui.data(|d| d.get_temp(page_id));
     let mut page = match stored {
         Some((p, last)) if last == state.local.patch_num || searching => p,
@@ -126,7 +126,7 @@ fn draw_search(ui: &mut egui::Ui, r: Rect, state: &mut NativeUiState) {
     let mut field = ui.new_child(egui::UiBuilder::new().max_rect(r.shrink2(Vec2::new(SPACE_4 * 0.75, SPACE_4 * 0.5))));
     field.add(
         egui::TextEdit::singleline(&mut state.patch_search)
-            .frame(false)
+            .frame(egui::Frame::NONE)
             .font(Type::VALUE_SM.font())
             .hint_text("SEARCH PATCHES")
             .text_color(theme::INK)
@@ -134,7 +134,7 @@ fn draw_search(ui: &mut egui::Ui, r: Rect, state: &mut NativeUiState) {
     );
     if !state.patch_search.is_empty() {
         let clear = Rect::from_min_max(Pos2::new(r.right() - BUTTON_H * 0.6, r.top()), r.max);
-        let resp = ui.interact(clear, ui.id().with("patch_clear"), Sense::click());
+        let resp = ui.interact(clear, ui.scope_id().with("patch_clear"), Sense::click());
         let color = if resp.hovered() { theme::INK } else { theme::INK_SEC };
         ui.painter().text(clear.center(), Align2::CENTER_CENTER, "×", font_ui_bold(ui.painter(), 18.0), color);
         if resp.clicked() {

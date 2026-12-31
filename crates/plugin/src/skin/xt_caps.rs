@@ -88,7 +88,7 @@ pub struct CapSprites {
 /// The sheet at `scale` (1 or 2), uploaded on first use and kept in egui's temporary memory.
 #[must_use]
 pub fn sprites(ctx: &egui::Context, scale: usize) -> CapSprites {
-    let id = Id::new(("vxt-xt-caps", scale));
+    let id = Id::unique(("vxt-xt-caps", scale));
     if let Some(cached) = ctx.data(|d| d.get_temp::<CapSprites>(id)) {
         return cached;
     }

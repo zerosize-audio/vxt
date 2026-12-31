@@ -1,4 +1,3 @@
-use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -13,9 +12,6 @@ use keyboard_types::Modifiers;
 use raw_window_handle::HasRawWindowHandle;
 
 use crate::{renderer::Renderer, GraphicsConfig};
-
-/// The most passes a frame runs when a pass asks to be discarded (see `on_frame`).
-const MAX_PASSES: usize = 3;
 
 /// Whether a frame that looks like the one on screen is left undrawn. vxt-plugin. Windows only, where
 /// `Window::is_visible` tells when the window's picture may be missing.
@@ -49,19 +45,11 @@ impl Drawn {
 }
 
 /// Add the texture changes of a newer frame to those `held` back from frames that were not drawn.
-/// A whole image replaces what was held for its texture, and a freed texture's images are dropped,
-/// so that a window hidden for hours holds at most one whole image per texture. vxt-plugin.
+/// A whole image replaces what was held for its texture, and a freed texture's images are dropped
+/// (`TexturesDelta::append` does both), so that a window hidden for hours holds at most one whole
+/// image per texture. vxt-plugin.
 fn hold_textures(held: &mut egui::TexturesDelta, newer: egui::TexturesDelta) {
-    for (id, image) in newer.set {
-        if image.is_whole() {
-            held.set.retain(|(held_id, _)| *held_id != id);
-        }
-        held.set.push((id, image));
-    }
-    for id in newer.free {
-        held.set.retain(|(held_id, _)| *held_id != id);
-        held.free.push(id);
-    }
+    held.append(newer);
 }
 
 /// Shared bridge allowing host plugin wrappers (e.g. VST3 `IPlugView::onKeyDown`) to query
@@ -211,7 +199,7 @@ impl OpenSettings {
 pub struct EguiWindow<State, U>
 where
     State: 'static + Send,
-    U: FnMut(&egui::Context, &mut Queue, &mut State),
+    U: FnMut(&mut egui::Ui, &mut Queue, &mut State),
     U: 'static + Send,
 {
     user_state: Option<State>,
@@ -221,14 +209,12 @@ where
     viewport_id: egui::ViewportId,
     start_time: Instant,
     egui_input: egui::RawInput,
-    /// The pointer in native points (the window's own coordinates, before any zoom), or `None`
-    /// outside the window. Kept unzoomed: egui holds the positions it was given, and those go stale
-    /// when the zoom changes, so they are handed over again in the zoom they are at (see `on_frame`).
+    /// The pointer in the window's logical points, before any zoom, so that it is handed to egui
+    /// in the zoom it is at when an event is made. Kept when the cursor leaves: a button released
+    /// outside the window is reported there.
     pointer_pos_logical: Option<Pos2>,
-    /// The zoom the pointer position last given to egui was expressed in.
-    pointer_zoom: f32,
-    /// Held buttons, so a drag keeps its pointer outside the window.
-    pointer_hold: PointerHold,
+    /// The modifier keys as last given to egui.
+    modifiers: egui::Modifiers,
     current_cursor_icon: baseview::MouseCursor,
 
     renderer: Renderer,
@@ -253,7 +239,7 @@ where
 impl<State, U> EguiWindow<State, U>
 where
     State: 'static + Send,
-    U: FnMut(&egui::Context, &mut Queue, &mut State),
+    U: FnMut(&mut egui::Ui, &mut Queue, &mut State),
     U: 'static + Send,
 {
     /// egui's zoom factor: the user code's scale of the whole UI over the display's own.
@@ -280,12 +266,6 @@ where
             panic!("gpu backend failed to initialize: \n {err}")
         });
         let egui_ctx = egui::Context::default();
-        // The pass limit of `on_frame`. egui's default (2) is below `MAX_PASSES`, and with it the
-        // last pass would see `will_discard()` and skip painting.
-        egui_ctx.options_mut(|options| {
-            options.max_passes = NonZeroUsize::new(MAX_PASSES).unwrap_or(NonZeroUsize::MIN);
-        });
-
         // Assume scale for now until there is an event with a new one.
         let pixels_per_point = match open_settings.scale_policy {
             WindowScalePolicy::ScaleFactor(scale) => scale,
@@ -347,8 +327,7 @@ where
             start_time,
             egui_input,
             pointer_pos_logical: None,
-            pointer_hold: PointerHold::default(),
-            pointer_zoom: 1.0,
+            modifiers: egui::Modifiers::default(),
             current_cursor_icon: baseview::MouseCursor::Default,
 
             renderer,
@@ -474,25 +453,31 @@ where
         )
     }
 
-    /// The pointer in egui points at the current zoom, or `None` outside the window. Records the
-    /// zoom, so the next pass knows whether egui must be given the position again.
-    fn pointer_in_points(&mut self) -> Option<Pos2> {
-        let native = self.pointer_pos_logical?;
-        let zoom = self.zoom();
-        self.pointer_zoom = zoom;
-        Some(points_for(native, zoom))
+    /// The pointer in egui points at the current zoom, or `None` before it has been in the window.
+    fn pointer_in_points(&self) -> Option<Pos2> {
+        Some(self.pointer_pos_logical? / self.zoom())
     }
 
     /// Update the pressed key modifiers when a mouse event has sent a new set of modifiers.
     fn update_modifiers(&mut self, modifiers: &Modifiers) {
-        self.egui_input.modifiers = crate::translate::egui_modifiers(*modifiers);
+        self.set_modifiers(crate::translate::egui_modifiers(*modifiers));
+    }
+
+    /// egui keeps the modifier state itself, and learns of a change from an event.
+    fn set_modifiers(&mut self, modifiers: egui::Modifiers) {
+        if self.modifiers != modifiers {
+            self.modifiers = modifiers;
+            self.egui_input
+                .events
+                .push(egui::Event::ModifiersChanged(modifiers));
+        }
     }
 }
 
 impl<State, U> WindowHandler for EguiWindow<State, U>
 where
     State: 'static + Send,
-    U: FnMut(&egui::Context, &mut Queue, &mut State),
+    U: FnMut(&mut egui::Ui, &mut Queue, &mut State),
     U: 'static + Send,
 {
     fn on_frame(&mut self, window: &mut Window) {
@@ -518,58 +503,23 @@ where
             }
         }
 
-        // Like `egui::Context::run`: a pass whose layout is discarded (`request_discard`, e.g. when
-        // the user code changes the zoom or resizes the window) is run again, up to `MAX_PASSES`,
-        // and the outputs are merged so that only the last pass's shapes are painted. Each pass
-        // takes its screen from the physical size and zoom as they are at its start, so a resize
-        // made in one pass is laid out in the next.
-        let mut full_output = FullOutput::default();
-        for pass in 1..=MAX_PASSES {
-            // As `egui::Context::run` does before each pass (egui 0.31.1, context.rs): the passes
-            // completed so far are written to the viewport, so that `will_discard()` is false on the
-            // last pass allowed, and the requests of the previous pass are cleared.
-            let completed = pass - 1;
-            self.egui_ctx.output_mut(|output| {
-                output.num_completed_passes = completed;
-                output.request_discard_reasons.clear();
-            });
-
-            // The screen in points follows egui's zoom factor, as egui-winit's does: the user code
-            // zooms the whole UI with `Context::set_zoom_factor`.
-            // `egui_ctx` alone: `state` borrows `user_state` from `self`.
-            let zoom = self.egui_ctx.zoom_factor();
-            self.egui_input.screen_rect = Some(calculate_screen_rect(
-                self.physical_size,
-                self.points_per_pixel / zoom,
-            ));
-
-            // egui keeps the last pointer position it was given, in the zoom it was given in. If the
-            // zoom has changed since, it is given again here, in this pass's points: otherwise a
-            // pointer held still is read at the old zoom and the grip's scale grows every pass.
-            if let Some(native) = self.pointer_pos_logical {
-                if pointer_needs_restating(self.pointer_zoom, zoom) {
-                    self.pointer_zoom = zoom;
-                    self.egui_input.events.push(egui::Event::PointerMoved(points_for(native, zoom)));
-                }
-            }
-
-            self.egui_ctx.begin_pass(self.egui_input.take());
-
-            let mut queue = Queue::new(
-                &mut self.bg_color,
-                &mut self.close_requested,
-                &mut self.physical_size,
-            );
-
-            (self.user_update)(&self.egui_ctx, &mut queue, state);
-
-            let pass_output = self.egui_ctx.end_pass();
-            let discard = pass_output.platform_output.requested_discard() && pass < MAX_PASSES;
-            full_output.append(pass_output);
-            if !discard {
-                break;
-            }
-        }
+        // The screen in points follows egui's zoom factor, as egui-winit's does: the user code
+        // zooms the whole UI with it. egui runs a discarded pass again itself; the kit's
+        // `window::apply_zoom` gives the repeat the window as it is then.
+        self.egui_input.screen_rect = Some(calculate_screen_rect(
+            self.physical_size,
+            self.points_per_pixel / self.egui_ctx.zoom_factor(),
+        ));
+        // `egui_ctx` and the fields the pass changes alone: `state` borrows `user_state`.
+        let user_update = &mut self.user_update;
+        let mut queue = Queue::new(
+            &mut self.bg_color,
+            &mut self.close_requested,
+            &mut self.physical_size,
+        );
+        let mut full_output = self.egui_ctx.run_ui(self.egui_input.take(), |ui| {
+            user_update(ui, &mut queue, state);
+        });
 
         if self.close_requested {
             window.close();
@@ -577,29 +527,37 @@ where
 
         let Some(viewport_output) = full_output.viewport_output.get(&self.viewport_id) else {
             // The main window was closed by egui.
+            full_output.textures_delta.clear();
             window.close();
             return;
         };
 
+        let mut inner_size = None;
         for command in viewport_output.commands.iter() {
             match command {
                 ViewportCommand::Close => {
                     window.close();
                 }
-                ViewportCommand::InnerSize(size) => window.resize(baseview::Size {
-                    width: size.x.max(1.0) as f64,
-                    height: size.y.max(1.0) as f64,
-                }),
+                ViewportCommand::InnerSize(size) => inner_size = Some(*size),
                 _ => {}
             }
         }
+        // As egui counts them, the size is in zoomed points, and the window takes logical ones.
+        // Only the last request of the frame counts: an earlier pass may have asked at the old zoom.
+        if let Some(size) = inner_size {
+            window.resize(window_size_for(size, self.egui_ctx.zoom_factor()));
+        }
 
         let now = Instant::now();
-        let do_repaint_now = if let Some(t) = self.repaint_after {
+        let due = if let Some(t) = self.repaint_after {
             now >= t || viewport_output.repaint_delay.is_zero()
         } else {
             viewport_output.repaint_delay.is_zero()
         };
+        // Texture changes are handed out once. A frame that has some is painted even if nothing
+        // asked for a repaint, or they would be lost (and egui panics on that in debug builds). A
+        // window that cannot be seen holds them instead, below.
+        let do_repaint_now = due || !full_output.textures_delta.is_empty();
 
         if do_repaint_now && !window.is_visible() {
             // vxt-plugin: nobody can see the frame, so it is not drawn. Presenting it costs CPU
@@ -657,6 +615,8 @@ where
                 egui::OutputCommand::CopyImage(_) => {
                     log::warn!("Copying images is not supported in egui_baseview.");
                 }
+                // Only for platforms with a primary selection to fill.
+                egui::OutputCommand::TextSelectionSettled(_) => {}
                 egui::OutputCommand::OpenUrl(open_url) => {
                     if let Err(err) = open::that_detached(&open_url.url) {
                         log::error!("Open error: {}", err);
@@ -676,7 +636,7 @@ where
         }
 
         let wants_kb =
-            self.egui_ctx.wants_keyboard_input() || full_output.platform_output.ime.is_some();
+            self.egui_ctx.egui_wants_keyboard_input() || full_output.platform_output.ime.is_some();
         if let Some(bridge) = &self.keyboard_bridge {
             bridge.set_wants_keyboard(wants_kb);
             if !wants_kb {
@@ -687,10 +647,11 @@ where
         // On macOS, baseview's mouseDown does not call makeFirstResponder, so clicking back into
         // an embedded plugin view inside a DAW (e.g. REAPER's FX chain) leaves the host view as
         // firstResponder and drops all keystrokes. Claim firstResponder whenever a text field
-        // becomes active, and keep Windows' existing focus workaround as well.
+        // becomes active, and keep Windows' existing focus workaround as well. On Linux an
+        // embedded window gets no keys until it takes the input focus, so it does the same.
         let newly_wanted = wants_kb && !self.had_keyboard_input;
         self.had_keyboard_input = wants_kb;
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
         {
             if newly_wanted {
                 window.focus();
@@ -699,7 +660,7 @@ where
                 }
             }
         }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
         let _ = newly_wanted;
         // A temporary workaround for keyboard input not working sometimes in Windows.
         // See https://github.com/BillyDM/egui-baseview/issues/20
@@ -727,7 +688,6 @@ where
                 }
                 baseview::MouseEvent::ButtonPressed { button, modifiers } => {
                     self.update_modifiers(modifiers);
-                    self.pointer_hold.pressed();
 
                     // Ensure our embedded NSView reclaims firstResponder on click in macOS DAWs
                     // (e.g. REAPER FX chain), so text fields receive keyDown and show their caret.
@@ -748,7 +708,7 @@ where
                                 pos,
                                 button,
                                 pressed: true,
-                                modifiers: self.egui_input.modifiers,
+                                modifiers: self.modifiers,
                             });
                         }
                     }
@@ -762,13 +722,9 @@ where
                                 pos,
                                 button,
                                 pressed: false,
-                                modifiers: self.egui_input.modifiers,
+                                modifiers: self.modifiers,
                             });
                         }
-                    }
-                    if self.pointer_hold.released() {
-                        self.pointer_pos_logical = None;
-                        self.egui_input.events.push(egui::Event::PointerGone);
                     }
                 }
                 baseview::MouseEvent::WheelScrolled {
@@ -800,15 +756,14 @@ where
                     self.egui_input.events.push(egui::Event::MouseWheel {
                         unit,
                         delta,
-                        modifiers: self.egui_input.modifiers,
+                        modifiers: self.modifiers,
+                        phase: egui::TouchPhase::Move,
+                        source: egui::MouseWheelSource::Unknown,
                     });
                 }
-                baseview::MouseEvent::CursorEntered => self.pointer_hold.entered(),
+                // Always reported: the kit's `window::apply_zoom` holds it back during a drag.
                 baseview::MouseEvent::CursorLeft => {
-                    if self.pointer_hold.cursor_left() {
-                        self.pointer_pos_logical = None;
-                        self.egui_input.events.push(egui::Event::PointerGone);
-                    }
+                    self.egui_input.events.push(egui::Event::PointerGone);
                 }
                 _ => {}
             },
@@ -817,29 +772,31 @@ where
 
                 let pressed = event.state == keyboard_types::KeyState::Down;
 
+                let mut m = self.modifiers;
                 match event.code {
-                    Code::ShiftLeft | Code::ShiftRight => self.egui_input.modifiers.shift = pressed,
+                    Code::ShiftLeft | Code::ShiftRight => m.shift = pressed,
                     Code::ControlLeft | Code::ControlRight => {
-                        self.egui_input.modifiers.ctrl = pressed;
+                        m.ctrl = pressed;
 
                         #[cfg(not(target_os = "macos"))]
                         {
-                            self.egui_input.modifiers.command = pressed;
+                            m.command = pressed;
                         }
                     }
-                    Code::AltLeft | Code::AltRight => self.egui_input.modifiers.alt = pressed,
+                    Code::AltLeft | Code::AltRight => m.alt = pressed,
                     Code::MetaLeft | Code::MetaRight => {
                         #[cfg(target_os = "macos")]
                         {
-                            self.egui_input.modifiers.mac_cmd = pressed;
-                            self.egui_input.modifiers.command = pressed;
+                            m.mac_cmd = pressed;
+                            m.command = pressed;
                         }
                         // prevent `rustfmt` from breaking this
                     }
                     _ => (),
                 }
+                self.set_modifiers(m);
 
-                let wants = self.egui_ctx.wants_keyboard_input();
+                let wants = self.egui_ctx.egui_wants_keyboard_input();
                 // A bridged copy of this key already reached the host and egui within the same event
                 // tick. The window's own events for it are dropped, and the event is captured so the
                 // host does not act on the key a second time.
@@ -862,7 +819,7 @@ where
                         physical_key: None,
                         pressed,
                         repeat: event.repeat,
-                        modifiers: self.egui_input.modifiers,
+                        modifiers: self.modifiers,
                     });
                 }
 
@@ -871,11 +828,11 @@ where
                     // so we detect these things manually:
                     //
                     // TODO: See if this is an issue in baseview as well.
-                    if is_cut_command(self.egui_input.modifiers, event.code) {
+                    if is_cut_command(self.modifiers, event.code) {
                         self.egui_input.events.push(egui::Event::Cut);
-                    } else if is_copy_command(self.egui_input.modifiers, event.code) {
+                    } else if is_copy_command(self.modifiers, event.code) {
                         self.egui_input.events.push(egui::Event::Copy);
-                    } else if is_paste_command(self.egui_input.modifiers, event.code) {
+                    } else if is_paste_command(self.modifiers, event.code) {
                         if wants {
                             if let Some(clipboard_ctx) = &mut self.clipboard_ctx {
                                 match clipboard_ctx.get_contents() {
@@ -889,7 +846,7 @@ where
                             }
                         }
                     } else if let keyboard_types::Key::Character(written) = &event.key {
-                        let modifiers = self.egui_input.modifiers;
+                        let modifiers = self.modifiers;
                         if pushes_text(wants, modifiers.ctrl, modifiers.command) {
                             self.egui_input
                                 .events
@@ -942,6 +899,9 @@ where
                         .focused = Some(true);
                 }
                 baseview::WindowEvent::Unfocused => {
+                    // egui drops its modifiers when focus is lost; so does this copy, so that a
+                    // key still held on the way back is reported again.
+                    self.modifiers = egui::Modifiers::default();
                     self.egui_input
                         .events
                         .push(egui::Event::WindowFocused(false));
@@ -959,6 +919,19 @@ where
         }
 
         EventStatus::Captured
+    }
+}
+
+impl<State, U> Drop for EguiWindow<State, U>
+where
+    State: 'static + Send,
+    U: FnMut(&mut egui::Ui, &mut Queue, &mut State),
+    U: 'static + Send,
+{
+    fn drop(&mut self) {
+        // Texture changes of frames never drawn die with the window; egui asserts that they are
+        // dropped on purpose.
+        self.held_textures.clear();
     }
 }
 
@@ -1032,6 +1005,15 @@ fn is_paste_command(modifiers: egui::Modifiers, keycode: keyboard_types::Code) -
             && keycode == keyboard_types::Code::Insert)
 }
 
+/// The window size, in logical points, for an `InnerSize` command's `size` at `zoom`.
+fn window_size_for(size: egui::Vec2, zoom: f32) -> baseview::Size {
+    let size = size * zoom;
+    baseview::Size {
+        width: size.x.round().max(1.0) as f64,
+        height: size.y.round().max(1.0) as f64,
+    }
+}
+
 /// Calculate screen rectangle in logical size.
 fn calculate_screen_rect(physical_size: PhySize, points_per_pixel: f32) -> Rect {
     let logical_size = (
@@ -1041,62 +1023,12 @@ fn calculate_screen_rect(physical_size: PhySize, points_per_pixel: f32) -> Rect 
     Rect::from_min_size(Pos2::new(0f32, 0f32), vec2(logical_size.0, logical_size.1))
 }
 
-/// The pointer's position in egui points at `zoom`, from its position in native points.
-fn points_for(native: Pos2, zoom: f32) -> Pos2 {
-    native / zoom
-}
-
-/// Patched in by vxt-plugin: keeps the pointer while a drag leaves the window. macOS reports the
-/// cursor leaving even while a button is held (the tracking area is enabled during drags), and egui
-/// takes `PointerGone` as the end of the pointer, so a resize grip pulled outward stopped at once
-/// and a button released outside the window stayed down in egui. While buttons are held the pointer
-/// is kept (the drag still gets moves from outside); it goes when the last button is released
-/// outside the window.
-#[derive(Debug, Default)]
-struct PointerHold {
-    /// Mouse buttons down now.
-    buttons: u8,
-    /// The cursor left the window during the current hold and has not come back.
-    left: bool,
-}
-
-impl PointerHold {
-    fn pressed(&mut self) {
-        self.buttons = self.buttons.saturating_add(1);
-    }
-
-    /// A button was released; `true` when the pointer is gone now (the last button came up outside).
-    fn released(&mut self) -> bool {
-        self.buttons = self.buttons.saturating_sub(1);
-        let gone = self.buttons == 0 && self.left;
-        if self.buttons == 0 {
-            self.left = false;
-        }
-        gone
-    }
-
-    /// The cursor left the window; `true` when the pointer is gone now (no button held).
-    fn cursor_left(&mut self) -> bool {
-        self.left = self.buttons > 0;
-        !self.left
-    }
-
-    fn entered(&mut self) {
-        self.left = false;
-    }
-}
-
-/// Whether a pointer position last given to egui at `reported_zoom` must be given again at `zoom`.
-fn pointer_needs_restating(reported_zoom: f32, zoom: f32) -> bool {
-    (reported_zoom - zoom).abs() > 1e-6
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn image(side: usize) -> egui::ImageData {
-        egui::ColorImage::new([side, side], egui::Color32::BLACK).into()
+        egui::ColorImage::filled([side, side], egui::Color32::BLACK).into()
     }
 
     fn whole(id: u64, side: usize) -> (egui::TextureId, egui::epaint::ImageDelta) {
@@ -1112,7 +1044,7 @@ mod tests {
     #[test]
     fn only_a_frame_that_looks_the_same_is_covered() {
         let rect = Rect::from_min_size(pos2(1.0, 2.0), vec2(3.0, 4.0));
-        let clipped = |shape| egui::epaint::ClippedShape { clip_rect: rect, shape };
+        let clipped = |shape: egui::Shape| egui::epaint::ClippedShape::new(rect, shape);
         let filled = |color| clipped(egui::Shape::rect_filled(rect, 0.0, color));
         let callback = || {
             clipped(egui::Shape::Callback(egui::PaintCallback { rect, callback: Arc::new(0u8) }))
@@ -1142,98 +1074,53 @@ mod tests {
         let zoomed = FullOutput { pixels_per_point: 2.0, ..frame(&shapes) };
         assert!(!drawn.covers(&zoomed, size, bg, at), "another scale");
         let mut textured = frame(&shapes);
-        textured.textures_delta.set.push(whole(1, 1));
+        let (id, delta) = whole(1, 1);
+        textured.textures_delta.push(id, delta);
         assert!(!drawn.covers(&textured, size, bg, at), "a new texture image");
+        textured.textures_delta.clear();
+    }
+
+    fn delta_of(
+        set: impl IntoIterator<Item = (egui::TextureId, egui::epaint::ImageDelta)>,
+    ) -> egui::TexturesDelta {
+        let mut delta = egui::TexturesDelta::default();
+        for (id, image) in set {
+            delta.push(id, image);
+        }
+        delta
     }
 
     #[test]
     fn held_textures_keep_the_newest_image_and_the_patches_after_it() {
         let mut held = egui::TexturesDelta::default();
         for side in 1..=100 {
-            let set = vec![whole(1, side), patch(1), patch(2)];
-            hold_textures(&mut held, egui::TexturesDelta { set, free: vec![] });
+            hold_textures(&mut held, delta_of([whole(1, side), patch(1), patch(2)]));
         }
-        let of = |id| held.set.iter().filter(move |(held, _)| *held == egui::TextureId::Managed(id));
-        let sizes: Vec<_> = of(1).map(|(_, delta)| delta.image.size()).collect();
+        let of = |id| &held.set[&egui::TextureId::Managed(id)];
+        let sizes: Vec<_> = of(1).iter().map(|delta| delta.image.size()).collect();
         assert_eq!(sizes, [[100, 100], [1, 1]], "the last whole image, then its patch");
-        assert_eq!(of(2).count(), 100, "patches of an image already uploaded all count");
+        assert_eq!(of(2).len(), 100, "patches of an image already uploaded all count");
+        held.clear();
     }
 
     #[test]
     fn a_texture_freed_while_held_is_not_uploaded() {
-        let mut held = egui::TexturesDelta { set: vec![whole(1, 4), whole(2, 4)], free: vec![] };
+        let mut held = delta_of([whole(1, 4), whole(2, 4)]);
         let freed = egui::TextureId::Managed(1);
-        hold_textures(&mut held, egui::TexturesDelta { set: vec![], free: vec![freed] });
-        assert!(held.set == [whole(2, 4)], "only the live texture's image is left");
-        assert_eq!(held.free, [freed]);
+        let mut newer = egui::TexturesDelta::default();
+        newer.free(freed);
+        hold_textures(&mut held, newer);
+        let ids: Vec<_> = held.set.keys().copied().collect();
+        assert_eq!(ids, [egui::TextureId::Managed(2)], "only the live texture's image is left");
+        assert!(held.free.iter().eq([&freed]));
+        held.clear();
     }
 
     #[test]
-    fn a_pointer_is_in_the_points_of_the_zoom_it_is_at() {
-        let native = pos2(800.0, 600.0);
-        assert_eq!(points_for(native, 1.0), native);
-        let at_125 = points_for(native, 1.25);
-        assert!((at_125.x - 640.0).abs() < 1e-4 && (at_125.y - 480.0).abs() < 1e-4);
-    }
-
-    #[test]
-    fn a_pointer_that_leaves_during_a_drag_is_kept_until_the_buttons_are_released() {
-        let mut hold = PointerHold::default();
-        // No button held: leaving the window means the pointer is gone.
-        assert!(hold.cursor_left());
-
-        // A drag that leaves the window (a resize grip pulled outward) keeps the pointer, and the
-        // pointer goes only when the last button is released outside.
-        hold.pressed();
-        hold.pressed();
-        assert!(!hold.cursor_left(), "the drag keeps its pointer outside the window");
-        assert!(!hold.released(), "a button is still held");
-        assert!(hold.released(), "released outside: the pointer is gone now");
-        assert!(!hold.released(), "a stray release changes nothing");
-
-        // A drag that leaves and comes back in ends with the pointer still in the window.
-        hold.pressed();
-        assert!(!hold.cursor_left());
-        hold.entered();
-        assert!(!hold.released(), "released inside: the pointer stays");
-        assert!(hold.cursor_left(), "after the drag, leaving is leaving again");
-    }
-
-    #[test]
-    fn a_pointer_is_given_again_only_when_the_zoom_changed() {
-        assert!(!pointer_needs_restating(1.25, 1.25));
-        assert!(pointer_needs_restating(1.0, 1.25));
-        assert!(pointer_needs_restating(1.25, 1.0));
-    }
-
-    /// The grip's scale for a pointer at `position` (egui points) in a pass at `zoom`: the pointer's
-    /// native position over a design of 640 x 480 (as `window_scale` takes it).
-    fn grip_scale(position: Pos2, zoom: f32) -> f32 {
-        let native = position * zoom;
-        f32::midpoint(native.x / 640.0, native.y / 480.0)
-    }
-
-    #[test]
-    fn a_held_pointer_keeps_the_grip_scale_when_the_zoom_changes() {
-        // The pointer rests at native (800, 600): a 1.25 scale at zoom 1.0.
-        let native = pos2(800.0, 600.0);
-        let stale = points_for(native, 1.0);
-        assert!((grip_scale(stale, 1.0) - 1.25).abs() < 1e-5);
-        // Zoom 1.0 -> 1.25 with the pointer given again: the scale stays 1.25 pass after pass.
-        let mut zoom = 1.0_f32;
-        let mut reported = 1.0_f32;
-        let mut position = stale;
-        for next in [1.25_f32, 1.25, 1.25] {
-            if pointer_needs_restating(reported, next) {
-                position = points_for(native, next);
-                reported = next;
-            }
-            zoom = next;
-            assert!((grip_scale(position, zoom) - 1.25).abs() < 1e-5);
-        }
-        assert!((zoom - 1.25).abs() < 1e-6);
-        // Without the restatement the same held pointer would be read at the old zoom: 1.25 * 1.25.
-        assert!((grip_scale(stale, 1.25) - 1.5625).abs() < 1e-5);
+    fn an_inner_size_in_zoomed_points_is_the_window_in_logical_points() {
+        // An 800 x 600 window showing 1280 x 960 points.
+        let size = window_size_for(vec2(1280.0, 960.0), 0.625);
+        assert_eq!((size.width, size.height), (800.0, 600.0));
     }
 
     #[test]

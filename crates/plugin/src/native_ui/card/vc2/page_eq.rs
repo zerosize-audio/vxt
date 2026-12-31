@@ -134,7 +134,7 @@ pub(super) fn draw(ui: &mut egui::Ui, rect: Rect, st: &mut CardUiState, actions:
     for (k, n) in nodes.iter().enumerate() {
         let c = Pos2::new(well.left() + n.x * well.width(), well.bottom() - n.y * well.height());
         let hit = Rect::from_center_size(c, Vec2::splat(32.0));
-        let resp = ui.interact(hit, ui.id().with(("vc2_eq_q", k)), Sense::hover());
+        let resp = ui.interact(hit, ui.scope_id().with(("vc2_eq_q", k)), Sense::hover());
         if resp.hovered() {
             let s = super::scroll_step(ui);
             if s != 0 {

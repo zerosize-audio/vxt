@@ -27,9 +27,9 @@ rayon = ["egui/rayon"]
 windows_keyboard_workaround = []
 
 [dependencies]
-egui = { version = "0.31", default-features = false, features = ["bytemuck"] }
-egui_glow = { version = "0.31", features = ["x11"], optional = true }
-egui-wgpu = { version = "0.31", features = ["x11"], optional = true }
+egui = { version = "0.37", default-features = false, features = ["bytemuck"] }
+egui_glow = { version = "0.37", features = ["x11"], optional = true }
+egui-wgpu = { version = "0.37", features = ["x11"], optional = true }
 wgpu = { version = "24.0.0", optional = true }
 keyboard-types = { version = "0.6", default-features = false }
 baseview = { git = "https://github.com/RustAudio/baseview.git", rev = "9a0b42c09d712777b2edb4c5e0cb6baf21e988f0" }

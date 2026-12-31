@@ -125,7 +125,8 @@ fn sounds_text(s: &mut State) -> String {
     let mut text = String::new();
     for _ in 0..2 {
         text.clear();
-        let out = ctx.run(input.clone(), |ctx| crate::editor::draw(ctx, s));
+        let mut out = ctx.run_ui(input.clone(), |ui| crate::editor::draw(ui, s));
+        out.textures_delta.clear();
         for clipped in &out.shapes {
             walk(&clipped.shape, &mut text);
         }
@@ -190,7 +191,7 @@ fn closing_setup_closes_the_sounds_menus() {
     let ctx = egui::Context::default();
     ctx.set_fonts(crate::skin::fonts());
     let snap = s.hub.snapshot();
-    let _ = ctx.run(egui::RawInput::default(), |ctx| crate::editor::setup_window(ctx, &mut s, &snap));
+    ctx.run_ui(egui::RawInput::default(), |_| crate::editor::setup_window(&ctx, &mut s, &snap)).drop_without_applying_deltas();
     assert_eq!(s.sounds.load_menu, None, "the LOAD PRESET\u{2026} menu closed with SETUP");
 }
 
@@ -521,7 +522,7 @@ fn the_sounds_tab_draws_with_notes_and_confirms() {
     s.sounds.confirm = Some(Confirm::Reset);
     s.sounds.new_card = Some(DEFAULT_CARD_SIZE);
     for _ in 0..2 {
-        let _ = ctx.run(egui::RawInput::default(), |ctx| crate::editor::draw(ctx, &mut s));
+        ctx.run_ui(egui::RawInput::default(), |ui| crate::editor::draw(ui, &mut s)).drop_without_applying_deltas();
     }
     assert!(s.sounds.running.is_none());
 }
@@ -1417,14 +1418,14 @@ fn the_disk_info_is_wanted_only_while_the_rows_show() {
     let draw = |s: &mut State, visible: bool| {
         let ctx = egui::Context::default();
         ctx.set_fonts(crate::skin::fonts());
-        let _ = ctx.run(egui::RawInput::default(), |ctx| {
-            egui::CentralPanel::default().show(ctx, |ui| {
+        ctx.run_ui(egui::RawInput::default(), |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
                 if !visible {
                     ui.set_clip_rect(egui::Rect::NOTHING);
                 }
                 rows(ui, s, &snap);
             });
-        });
+        }).drop_without_applying_deltas();
     };
     s.sounds.info = Some(DiskInfo { free_bytes: 1, cluster_bytes: 2048, user_waves: Vec::new(), links: Vec::new(), current: None, sample_free: None });
     s.sounds.info_generation = s.hub.generation().wrapping_add(1);
