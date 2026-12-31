@@ -3,7 +3,7 @@
 use egui_baseview::egui::emath::GuiRounding;
 use egui_baseview::egui::{InnerResponse, UiBuilder};
 
-use crate::egui::{pos2, CentralPanel, Context, Id, Rect, Response, Sense, Ui, Vec2};
+use crate::egui::{pos2, CentralPanel, Id, Rect, Response, Sense, Ui, Vec2};
 use crate::EguiState;
 
 /// Adds a corner to the plugin window that can be dragged in order to resize it.
@@ -14,9 +14,9 @@ pub struct ResizableWindow {
 }
 
 impl ResizableWindow {
-    pub fn new(id_source: impl std::hash::Hash) -> Self {
+    pub fn new(id_source: impl crate::egui::AsIdSalt) -> Self {
         Self {
-            id: Id::new(id_source),
+            id: Id::unique(file!()).with(id_source),
             min_size: Vec2::splat(16.0),
         }
     }
@@ -30,11 +30,11 @@ impl ResizableWindow {
 
     pub fn show<R>(
         self,
-        context: &Context,
+        ui: &mut Ui,
         egui_state: &EguiState,
         add_contents: impl FnOnce(&mut Ui) -> R,
     ) -> InnerResponse<R> {
-        CentralPanel::default().show(context, move |ui| {
+        CentralPanel::default().show(ui, move |ui| {
             let ui_rect = ui.clip_rect();
             let mut content_ui =
                 ui.new_child(UiBuilder::new().max_rect(ui_rect).layout(*ui.layout()));

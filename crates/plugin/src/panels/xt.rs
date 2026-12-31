@@ -255,12 +255,12 @@ fn extras(ui: &mut egui::Ui, state: &mut State, snap: &Snapshot, origin: Pos2) {
     }
     if let Some(note) = readouts.latency_note {
         let area = Area::new(EXTRA_X, 214.0 + 52.0 - 6.0, EXTRA_W, 12.0);
-        let _ = ui.interact(editor::area_rect(origin, area), ui.id().with("xt-latency"), egui::Sense::hover()).on_hover_text(note);
+        let _ = ui.interact(editor::area_rect(origin, area), ui.scope_id().with("xt-latency"), egui::Sense::hover()).on_hover_text(note);
     }
     if state.compiling.is_some() {
         // The state word is COMPILING while a JIT backlog is shown: its reason is on hover.
         let area = Area::new(EXTRA_X, 214.0, EXTRA_W, 12.0);
-        let _ = ui.interact(editor::area_rect(origin, area), ui.id().with("xt-compiling"), egui::Sense::hover()).on_hover_text(skin::COMPILING_TIP);
+        let _ = ui.interact(editor::area_rect(origin, area), ui.scope_id().with("xt-compiling"), egui::Sense::hover()).on_hover_text(skin::COMPILING_TIP);
     }
 }
 
@@ -330,15 +330,15 @@ mod tests {
         assert_eq!(s.skin, skin::layout::SkinMode::Lcd);
         let mut built = false;
         for _ in 0..2 {
-            let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            ctx.run_ui(egui::RawInput::default(), |ui| {
                 if !built {
-                    editor::build(ctx, &mut s);
+                    editor::build(&ctx, &mut s);
                     built = true;
                 }
-                editor::draw(ctx, &mut s);
-            });
+                editor::draw(ui, &mut s);
+            }).drop_without_applying_deltas();
         }
-        let cached = ctx.data(|d| d.get_temp::<geo::Textures>(egui::Id::new(("vxt-xt-chassis", 1))));
+        let cached = ctx.data(|d| d.get_temp::<geo::Textures>(egui::Id::unique(("vxt-xt-chassis", 1))));
         assert!(cached.is_some(), "the chassis textures are cached in egui's memory");
     }
 }

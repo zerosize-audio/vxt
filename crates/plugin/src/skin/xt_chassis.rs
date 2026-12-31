@@ -289,7 +289,7 @@ pub struct Textures {
 /// The chassis textures for `scale`: uploaded on first use and kept in egui's temporary memory.
 #[must_use]
 pub fn textures(ctx: &egui::Context, scale: usize) -> Textures {
-    let id = Id::new(("vxt-xt-chassis", scale));
+    let id = Id::unique(("vxt-xt-chassis", scale));
     if let Some(cached) = ctx.data(|d| d.get_temp::<Textures>(id)) {
         return cached;
     }

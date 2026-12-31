@@ -38,7 +38,7 @@ fn node(
     setting: (&str, Pos2, Align2),
     hit: Rect,
 ) -> bool {
-    let resp = ui.interact(hit, ui.id().with(("vc2_home_node", id)), Sense::click());
+    let resp = ui.interact(hit, ui.scope_id().with(("vc2_home_node", id)), Sense::click());
     let hot = resp.hovered();
     let painter = ui.painter().clone();
     let line = if on { theme::INK } else { theme::HAIRLINE_HI };
@@ -90,7 +90,7 @@ pub(super) fn draw(ui: &mut egui::Ui, rect: Rect, st: &mut CardUiState, actions:
     let next_c = Pos2::new(num_x + num_w + 40.0, num_cy);
     for (c, dir, delta, id) in [(prev_c, -1_i8, -1_i32, "home_prev"), (next_c, 1_i8, 1_i32, "home_next")] {
         let hit = Rect::from_center_size(c, Vec2::new(48.0, 80.0));
-        let resp = ui.interact(hit, ui.id().with(id), Sense::click());
+        let resp = ui.interact(hit, ui.scope_id().with(id), Sense::click());
         let col = if resp.hovered() { theme::INK } else { theme::INK_SEC };
         kit::draw_chevron(&painter, c, dir, col);
         if resp.clicked() {
@@ -98,7 +98,7 @@ pub(super) fn draw(ui: &mut egui::Ui, rect: Rect, st: &mut CardUiState, actions:
         }
     }
     // The number types in by double-click, as drawn (`001` to `064`); Enter sends that program.
-    let num_resp = ui.interact(num_hit, ui.id().with("home_num"), Sense::click());
+    let num_resp = ui.interact(num_hit, ui.scope_id().with("home_num"), Sense::click());
     let read = |t: &str| typed::read(t, 1, 64, &|v: i32| format!("{v:03}"));
     let entry = typed::name_entry(ui, &num_resp, num_at, &num_text, &read, false);
     if let Some(v) = entry.value {
@@ -277,7 +277,7 @@ mod tests {
         let rect = Rect::from_min_size(Pos2::new(40.0, 100.0), Vec2::new(1200.0, 780.0));
         let mut root = None;
         s.frame(events, Modifiers::NONE, |ui| {
-            root = Some(ui.id());
+            root = Some(ui.scope_id());
             draw(ui, rect, st, actions);
         });
         root.expect("HOME was drawn")
@@ -305,7 +305,7 @@ mod tests {
     fn wheel_up_at(at: Pos2) -> Vec<nih_plug_egui::egui::Event> {
         vec![
             nih_plug_egui::egui::Event::PointerMoved(at),
-            nih_plug_egui::egui::Event::MouseWheel { unit: nih_plug_egui::egui::MouseWheelUnit::Line, delta: Vec2::new(0.0, 1.0), modifiers: Modifiers::NONE },
+            nih_plug_egui::egui::Event::MouseWheel { unit: nih_plug_egui::egui::MouseWheelUnit::Line, delta: Vec2::new(0.0, 1.0), modifiers: Modifiers::NONE, phase: nih_plug_egui::egui::TouchPhase::Move, source: nih_plug_egui::egui::MouseWheelSource::Unknown },
         ]
     }
 

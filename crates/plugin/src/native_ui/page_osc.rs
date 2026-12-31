@@ -613,9 +613,9 @@ fn draw_osc(ui: &mut egui::Ui, rect: Rect, state: &mut NativeUiState, catalog: O
     // The name is measured in the kit's title type it is drawn in; the caption's number is measured with its
     // letter spacing, and the caption's field centres on that number alone, not on the hint after it.
     let name_at = text_box(&painter, Pos2::new(left + NAME_X, top + NAME_Y), Align2::LEFT_CENTER, &shown, style);
-    let name_resp = ui.interact(name_at, ui.id().with(("osc_name", osc2)), Sense::click());
+    let name_resp = ui.interact(name_at, ui.scope_id().with(("osc_name", osc2)), Sense::click());
     let number_at = text_box(&painter, Pos2::new(left + NAME_X, top + CAPTION_Y), Align2::LEFT_CENTER, &number, zerosize_ui::Type::CAPTION);
-    let caption_resp = ui.interact(number_at, ui.id().with(("osc_caption", osc2)), Sense::click());
+    let caption_resp = ui.interact(number_at, ui.scope_id().with(("osc_caption", osc2)), Sense::click());
 
     // Typed values: the analog wave by name (`SAW`) or number (`WAVE 05`), the PCM wave by name or
     // number (`WAVE 005`). Both take the value read back, and the name's list opens when due.
@@ -637,13 +637,7 @@ fn draw_osc(ui: &mut egui::Ui, rect: Rect, state: &mut NativeUiState, catalog: O
         }
     }
     if o.osc_type != 2 && name_resp.hovered() && !name_editing {
-        let scroll = ui.input_mut(|i| {
-            let s = i.smooth_scroll_delta.y;
-            if s.abs() > 0.01 {
-                i.smooth_scroll_delta.y = 0.0;
-            }
-            s
-        });
+        let scroll = crate::native_ui::kit::wheel(ui);
         if scroll.abs() > 0.5 {
             step = if scroll > 0.0 { 1 } else { -1 };
         }
@@ -775,7 +769,7 @@ fn lfo_cluster(ui: &mut egui::Ui, slot: Rect, state: &mut NativeUiState, actions
     let label = text_box(&painter, mid.center(), Align2::CENTER_CENTER, &label_text, zerosize_ui::Type::CAPTION);
     let name_x = label.left() + text_box(&painter, label.left_center(), Align2::LEFT_CENTER, "LFO ", zerosize_ui::Type::CAPTION).width();
     let name_at = text_box(&painter, Pos2::new(name_x, mid.center().y), Align2::LEFT_CENTER, wave_name, zerosize_ui::Type::CAPTION);
-    let name_resp = ui.interact(name_at, ui.id().with(("osc_lfo_name", osc2)), Sense::click());
+    let name_resp = ui.interact(name_at, ui.scope_id().with(("osc_lfo_name", osc2)), Sense::click());
     let read = |t: &str| typed::read(t, 0, LFO_WAVES.len() as i32 - 1, &|v: i32| LFO_WAVES[v as usize].to_owned());
     let entry = typed::name_entry(ui, &name_resp, name_at, wave_name, &read, false);
     let stored_zone = &state.stored().zones[usize::from(state.active_zone)];
@@ -1022,7 +1016,7 @@ fn hash01(mut x: u32) -> f32 {
 
 
 fn chevron_button(ui: &mut egui::Ui, id: &str, rect: Rect, dir: i8) -> bool {
-    let resp = ui.interact(rect, ui.id().with(("osc_chev", id)), Sense::click());
+    let resp = ui.interact(rect, ui.scope_id().with(("osc_chev", id)), Sense::click());
     let color = if resp.hovered() { theme::INK } else { theme::INK_SEC };
     kit::draw_chevron(ui.painter(), rect.center(), dir, color);
     resp.clicked()

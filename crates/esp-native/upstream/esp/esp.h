@@ -106,6 +106,24 @@ namespace esp
 		uint8_t readPRAM(size_t byteOffset) const { return m_interpreter.readPRAM(byteOffset); }
 		uint8_t config(unsigned index) const { return m_interpreter.config(index); }
 
+		// Whether the program is still changing: such frames run in lockstep. A known structure is settled at once.
+		bool settling(uint32_t clocks)
+		{
+			m_counted = true;
+			const auto generation = m_interpreter.structureGeneration();
+			if (generation != m_seenStructure)
+			{
+				m_seenStructure = generation;
+				m_quietFrames = 0;
+				m_interpreter.structureContent(m_content);
+				if (recall(compileKey(clocks))) m_quietFrames = kSettleFrames;
+			}
+			else if (m_quietFrames < kSettleFrames)
+				++m_quietFrames;
+			return m_quietFrames < kSettleFrames;
+		}
+		const std::vector<uint32_t>& content() const { return m_content; }
+
 		void runProgram(uint32_t clocks = FRAME_CLOCKS)
 		{
 			m_ranFrame = true;
@@ -201,6 +219,7 @@ namespace esp
 		{
 			CompileKey key;
 			KernelFn kernel = nullptr;
+			std::vector<uint32_t> content;
 			~Compiled();
 		};
 		using CompiledPtr = std::unique_ptr<Compiled>;
@@ -213,6 +232,9 @@ namespace esp
 		Engine m_engine;
 		Statistics m_stats;
 		CompiledPtr m_compiled;
+		std::vector<CompiledPtr> m_known;	// the kernels used before, oldest first
+		std::vector<uint32_t> m_content;
+		bool m_counted = false;
 		CompileKey m_requestedKey;
 		uint64_t m_seenStructure = ~0ull;
 		unsigned m_quietFrames = 0;
@@ -246,14 +268,8 @@ namespace esp
 		{
 			if constexpr (CompileMode != chips::JitCompile::None)
 			{
-				const auto generation = m_interpreter.structureGeneration();
-				if (generation != m_seenStructure)
-				{
-					m_seenStructure = generation;
-					m_quietFrames = 0;
-				}
-				else if (m_quietFrames < kSettleFrames)
-					++m_quietFrames;
+				if (!m_counted) settling(clocks);
+				m_counted = false;
 				const auto& eram = m_runtime->eram;
 				if (m_quietFrames >= kSettleFrames && clocks <= FRAME_CLOCKS && !eram.active() && !eram.deferredCommand &&
 					eram.nextCommandCycle <= eram.cycle && m_interpreter.batchedFrameReady())
@@ -268,7 +284,7 @@ namespace esp
 					}
 #endif
 					const auto key = compileKey(clocks);
-					if (!m_compiled || !(m_compiled->key == key))
+					if ((!m_compiled || !(m_compiled->key == key)) && !recall(key))
 						requestCompile(key, clocks);
 					if (m_compiled && m_compiled->key == key && m_compiled->kernel)
 					{
@@ -289,6 +305,34 @@ namespace esp
 			++m_stats.interpreted;
 		}
 
+		static constexpr size_t kKnown = 48;
+		void setAside()
+		{
+			if (!m_compiled) return;
+			m_known.push_back(std::move(m_compiled));
+			if (m_known.size() > kKnown)
+			{
+				m_compiler.retire(std::move(m_known.front()));
+				m_known.erase(m_known.begin());
+			}
+		}
+		// Make the kernel compiled earlier for the current content the current one.
+		bool recall(const CompileKey& key)
+		{
+			const auto fits = [&](const CompiledPtr& k) { return k && k->kernel && k->key.clocks == key.clocks && k->key.configuration == key.configuration && k->content == m_content; };
+			if (fits(m_compiled)) { m_compiled->key = key; return true; }
+			for (size_t i = m_known.size(); i-- > 0;)
+				if (fits(m_known[i]))
+				{
+					CompiledPtr k = std::move(m_known[i]);
+					m_known.erase(m_known.begin() + long(i));
+					setAside();
+					m_compiled = std::move(k);
+					m_compiled->key = key;
+					return true;
+				}
+			return false;
+		}
 		void requestCompile(const CompileKey& key, uint32_t clocks)
 		{
 			if (m_compiler.inFlight() && m_requestedKey == key)
@@ -321,8 +365,9 @@ namespace esp
 				++m_stats.adopted;
 			else
 				++m_stats.failed;
-			if (m_compiled)
-				m_compiler.retire(std::move(m_compiled));
+			// Only when m_content is this program's; without content the kernel is never recalled.
+			if (m_seenStructure == result->key.structure) result->content = m_content;
+			setAside();
 			m_compiled = std::move(result);
 		}
 	};

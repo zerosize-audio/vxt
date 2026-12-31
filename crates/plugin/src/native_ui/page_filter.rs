@@ -221,7 +221,7 @@ fn response_curve(
     cosm: &CosmState,
     map: &FilterMap,
 ) -> Option<(i32, i32)> {
-    let resp = ui.interact(hero, ui.id().with("filter_curve"), Sense::click_and_drag());
+    let resp = ui.interact(hero, ui.scope_id().with("filter_curve"), Sense::click_and_drag());
     let mut changed = None;
     if resp.dragged()
         && let Some(p) = ui.input(|i| i.pointer.interact_pos())
@@ -299,7 +299,7 @@ pub fn draw(ui: &mut egui::Ui, rect: Rect, state: &mut NativeUiState, _catalog: 
     let (shown, style) = page_amp::name_fit(&painter, cname, right - left - 200.0);
     let name_at = page_amp::text_box(&painter, Pos2::new(left, name_y), Align2::LEFT_CENTER, &shown, style);
     // The type name types in by double-click, like the chorus and reverb names; Enter sets the type.
-    let name_resp = ui.interact(name_at, ui.id().with(("filter_name", cosm2)), Sense::click());
+    let name_resp = ui.interact(name_at, ui.scope_id().with(("filter_name", cosm2)), Sense::click());
     let type_label = |v: i32| COSM_TYPES.get(v as usize).copied().unwrap_or("").to_owned();
     let read_type = |t: &str| typed::read(t, 0, count as i32 - 1, &type_label);
     let type_entry = typed::name_entry(ui, &name_resp, name_at, cname, &read_type, false);
@@ -315,7 +315,7 @@ pub fn draw(ui: &mut egui::Ui, rect: Rect, state: &mut NativeUiState, _catalog: 
         ("filter_next", 1i8, right - 24.0, (type_idx + 1) % count),
     ] {
         let hit = Rect::from_center_size(Pos2::new(c_x, name_y), Vec2::new(28.0, 40.0));
-        let resp = ui.interact(hit, ui.id().with(id), Sense::click());
+        let resp = ui.interact(hit, ui.scope_id().with(id), Sense::click());
         let col = if resp.hovered() { theme::INK } else { theme::INK_SEC };
         kit::draw_chevron(ui.painter(), hit.center(), dir, col);
         if resp.clicked() {
@@ -361,7 +361,7 @@ pub fn draw(ui: &mut egui::Ui, rect: Rect, state: &mut NativeUiState, _catalog: 
             let at = page_amp::text_box(&painter, Pos2::new(x, line_y), Align2::LEFT_CENTER, &shown, zerosize_ui::Type::READOUT);
             let spec_default = specs.iter().find(|spec| spec.0 == pidx).map_or(0, |spec| spec.4);
             let default = cosm_default(&loaded, &cosm, pidx, spec_default);
-            let num_resp = ui.interact(at, ui.id().with(("filter_num", cosm2, pidx)), Sense::click());
+            let num_resp = ui.interact(at, ui.scope_id().with(("filter_num", cosm2, pidx)), Sense::click());
             let read = |t: &str| typed::read(t, 0, 127, &|v: i32| v.to_string());
             let entry = typed::name_entry(ui, &num_resp, at, &shown, &read, false);
             let next = if let Some(v) = entry.value {

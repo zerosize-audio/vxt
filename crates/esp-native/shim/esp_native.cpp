@@ -733,7 +733,32 @@ namespace
 
 		// Decides how the next frame of 'clocks' clocks runs. Probed: the frame has already run (the probe
 		// is a lockstep frame) and the caller must not run it again.
-		Step before(esp::Interpreter<N>& ip, uint32_t clocks)
+		Step before(esp::Interpreter<N>& ip, uint32_t clocks, const std::vector<uint32_t>& content)
+		{
+			const auto fresh = [&] { return m_valid && ip.structureGeneration() == m_structure && clocks == m_clocks && ip.conditionalBranchesEnabled() == m_conditional && (!m_pramDirty || sub6Unchanged(ip)); };
+			if (fresh()) return decide(ip, clocks);
+			// A verdict reached before for the same program, clocks and register indexes still stands.
+			collectSub6(ip);
+			for (const auto& v : m_verdicts)
+				if (v.clocks == clocks && v.conditional == ip.conditionalBranchesEnabled() && v.index == m_sub6Index && v.content == content)
+				{
+					m_structure = ip.structureGeneration(); m_clocks = clocks; m_conditional = v.conditional;
+					m_pramDirty = false; m_valid = true; m_open = v.open; m_report = v.report;
+					return m_open ? Step::Kernels : Step::Lockstep;
+				}
+			const Step step = decide(ip, clocks);
+			if (m_valid)
+			{
+				if (m_verdicts.size() >= 64) m_verdicts.erase(m_verdicts.begin());
+				m_verdicts.push_back({content, m_sub6Index, clocks, m_conditional, m_open, m_report});
+			}
+			return step;
+		}
+
+	private:
+		struct Known { std::vector<uint32_t> content; std::vector<uint8_t> index; uint32_t clocks; bool conditional, open; std::string report; };
+		std::vector<Known> m_verdicts;
+		Step decide(esp::Interpreter<N>& ip, uint32_t clocks)
 		{
 			const uint64_t structure = ip.structureGeneration();
 			const bool conditional = ip.conditionalBranchesEnabled();
@@ -774,6 +799,7 @@ namespace
 			return Step::Probed;
 		}
 
+	public:
 		const std::string& report() const { return m_report; }
 
 	private:
@@ -894,7 +920,9 @@ namespace
 			else if (m_jit && m_gateLockstep) d.setEngine(esp::Engine::Interpreter);
 			else if (m_jit)
 			{
-				switch (m_gate.before(d.interpreter(), clocks))
+				// A program that is still changing runs in lockstep whatever the gate says.
+				if (d.settling(clocks)) { d.setEngine(esp::Engine::Jit); d.runProgram(clocks); return; }
+				switch (m_gate.before(d.interpreter(), clocks, d.content()))
 				{
 				case KernelGate<N>::Step::Probed: return;	// the probe ran this frame in lockstep
 				case KernelGate<N>::Step::Kernels: d.setEngine(esp::Engine::Jit); break;

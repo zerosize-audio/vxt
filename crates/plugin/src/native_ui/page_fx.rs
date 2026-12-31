@@ -261,7 +261,7 @@ fn draw_column(ui: &mut egui::Ui, x: f32, w: f32, top: f32, fx: Fx, state: &mut 
         ("next", 1i8, x + w - CHEVRON_HIT.x * 0.5, (idx + 1) % count),
     ] {
         let hit = Rect::from_center_size(Pos2::new(cx, name_y), CHEVRON_HIT);
-        let resp = ui.interact(hit, ui.id().with(("fx_type", tag, id)), Sense::click());
+        let resp = ui.interact(hit, ui.scope_id().with(("fx_type", tag, id)), Sense::click());
         let col_c = if resp.hovered() { theme::INK } else { theme::INK_SEC };
         kit::draw_chevron(&painter, hit.center(), dir, col_c);
         if resp.clicked() {
@@ -270,7 +270,7 @@ fn draw_column(ui: &mut egui::Ui, x: f32, w: f32, top: f32, fx: Fx, state: &mut 
     }
     // The name takes a typed type name for all three effects; the MFX name's list opens too.
     let name_rect = Rect::from_min_max(Pos2::new(x + CHEVRON_HIT.x, name_y - NAME_H * 0.5), Pos2::new(x + w - CHEVRON_HIT.x, name_y + NAME_H * 0.5));
-    let name_resp = ui.interact(name_rect, ui.id().with(("fx_name", tag)), Sense::click());
+    let name_resp = ui.interact(name_rect, ui.scope_id().with(("fx_name", tag)), Sense::click());
     let name = col.names.get(idx).copied().unwrap_or("Off");
     let (shown, style) = zerosize_ui::text::fit(&painter, Type::TITLE, name, name_rect.width(), NAME_MIN);
     let text_w = zerosize_ui::tracked_width(&painter, style, &shown);

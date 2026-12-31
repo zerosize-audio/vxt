@@ -1087,8 +1087,8 @@ mod tests {
 
         let mut state = editor::State::new(Arc::clone(&plugin.hub), Arc::clone(&plugin.params));
         let ctx = nih_plug_egui::egui::Context::default();
-        let _ = ctx.run(nih_plug_egui::egui::RawInput::default(), |ctx| editor::build(ctx, &mut state));
-        let _ = ctx.run(nih_plug_egui::egui::RawInput::default(), |ctx| editor::draw(ctx, &mut state));
+        ctx.run_ui(nih_plug_egui::egui::RawInput::default(), |_| editor::build(&ctx, &mut state)).drop_without_applying_deltas();
+        ctx.run_ui(nih_plug_egui::egui::RawInput::default(), |ui| editor::draw(ui, &mut state)).drop_without_applying_deltas();
         assert_eq!(std::fs::read(dir.file()).expect("file"), before, "the globals are unchanged");
         assert_eq!(std::fs::read_dir(&dir.0).expect("folder").count(), 1, "nothing else was written");
     }

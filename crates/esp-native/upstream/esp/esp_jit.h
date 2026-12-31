@@ -33,6 +33,7 @@ namespace esp
 	{
 		JitFrame image;
 		uint8_t requests[FRAME_CLOCKS];	// core 1's GRAM requests, cleared by kernels that arbitrate
+		uint32_t eramBase;				// ring position plus the high offset, for the address of a transaction
 	};
 	using KernelFn = void (*)(KernelFrame*);
 
