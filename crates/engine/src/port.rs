@@ -1,9 +1,12 @@
 //! The audio side of the engine: pops stereo frames from the ring and pushes timed MIDI.
 //!
-//! Everything here is wait-free and allocation-free, so it can run on a real-time audio thread.
+//! Everything here is wait-free and allocation-free, so it can run on a real-time audio thread. The
+//! one exception is offline rendering (see [`AudioPort::set_offline`]): the host does not run in real
+//! time there, so `pop_frames` waits for the worker instead of leaving gaps.
 
 use std::f32::consts::FRAC_PI_2;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use crate::shared::Shared;
 
@@ -33,6 +36,13 @@ fn crossfade_weights(pos: usize, len: usize) -> (f32, f32) {
 
 /// Length of the fade at the start and at the end of a gap in the frames, in engine frames (5 ms).
 const FADE_FRAMES: f32 = 220.5;
+
+/// Longest wait for the next frame in offline rendering, before the render goes on with a gap. It
+/// bounds the wait, so a stopped engine cannot hang the host.
+const OFFLINE_STALL: Duration = Duration::from_secs(10);
+
+/// How long offline rendering sleeps between checks of the ring while it waits for the worker.
+const OFFLINE_POLL: Duration = Duration::from_micros(200);
 
 /// Gain envelope on what the port hands out. Frames from the ring pass at the gain, which rises to
 /// one. While the ring is empty, the last frame is held and faded to zero, so a gap is a short dip
@@ -91,6 +101,10 @@ pub struct AudioPort {
     xfade_pos: usize,
     /// Engine frames skipped in all (see `skip_boost`).
     skipped: u64,
+    /// Offline rendering: `pop_frames` waits for the worker instead of leaving gaps.
+    offline: bool,
+    /// Offline only: the last wait ran out, so later calls return the gap at once until frames come.
+    stalled: bool,
 }
 
 impl AudioPort {
@@ -111,6 +125,18 @@ impl AudioPort {
             xfade_len: 0,
             xfade_pos: 0,
             skipped: 0,
+            offline: false,
+            stalled: false,
+        }
+    }
+
+    /// Render offline (`true`) or in real time (`false`). Offline, `pop_frames` waits for the worker
+    /// for the frames it is asked for, so an export that runs faster than real time keeps every frame.
+    /// Changing it clears any stall. Lock-free.
+    pub fn set_offline(&mut self, offline: bool) {
+        if self.offline != offline {
+            self.offline = offline;
+            self.stalled = false;
         }
     }
 
@@ -299,7 +325,66 @@ impl AudioPort {
     /// While a skip's crossfade runs, each frame from the ring is mixed with the outgoing frame it
     /// replaces (see `skip_boost`). If the ring runs empty first, the crossfade ends there and the
     /// gap is as usual.
+    ///
+    /// Offline (see [`set_offline`](Self::set_offline)) it waits for the worker first: up to
+    /// [`OFFLINE_STALL`] for each next frame, after which it gives up the wait until frames come
+    /// again. A producer that has gone ends the wait at once. Then the gap is as above.
     pub fn pop_frames(&mut self, out: &mut [[f32; 2]]) -> usize {
+        if self.offline { self.pop_waiting(out, OFFLINE_STALL) } else { self.pop_queued(out) }
+    }
+
+    /// Fill `out` from the ring, waiting for the producer while it fills it. Each wait for the next
+    /// frame is at most `stall`. A wait that runs out, or a producer that has gone, ends the call: the
+    /// rest of `out` is a gap, and `stalled` is set, so later calls do not wait again until frames
+    /// arrive. Returns the real frames.
+    fn pop_waiting(&mut self, out: &mut [[f32; 2]], stall: Duration) -> usize {
+        let (mut at, mut real) = (0, 0);
+        let mut waiting_since = Instant::now();
+        while at < out.len() {
+            // Read the producer's state before the slots: a frame pushed just before it went is then
+            // still taken on this pass, not lost to the gap.
+            let abandoned = self.frames.is_abandoned();
+            let slots = self.frames.slots();
+            if slots > 0 {
+                let take = slots.min(out.len() - at);
+                real += self.pop_queued(&mut out[at..at + take]);
+                at += take;
+                self.stalled = false;
+                waiting_since = Instant::now();
+            } else if abandoned || self.stalled || waiting_since.elapsed() >= stall {
+                self.stalled = true;
+                real += self.pop_queued(&mut out[at..]);
+                break;
+            } else {
+                std::thread::sleep(OFFLINE_POLL);
+            }
+        }
+        real
+    }
+
+    /// Drop every frame queued in the ring, for an offline render that waits for a load: the audio
+    /// before it still plays out, so the ring has to keep draining. The frames count as skipped (see
+    /// `skip_boost`), so MIDI stamping leaves them out, and a crossfade still running ends. Before the
+    /// engine is ready nothing is dropped: it becomes ready only once its ring has filled. Returns the
+    /// frames dropped.
+    pub fn discard_queued(&mut self) -> usize {
+        if !self.is_ready() {
+            return 0;
+        }
+        let n = self.frames.slots();
+        for _ in 0..n {
+            let _ = self.frames.pop();
+        }
+        self.xfade_pos = self.xfade_len;
+        self.consumed += n as u64;
+        self.skipped += n as u64;
+        Shared::add(&self.shared.skipped_frames, n as u64);
+        n
+    }
+
+    /// The real-time read: fills `out` from what the ring holds and fades any gap. See
+    /// [`pop_frames`](Self::pop_frames).
+    fn pop_queued(&mut self, out: &mut [[f32; 2]]) -> usize {
         let n = out.len().min(self.frames.slots());
         for slot in &mut out[..n] {
             let frame = self.frames.pop().unwrap_or([0.0; 2]);
@@ -672,5 +757,121 @@ mod tests {
         let (mut port, _tap) = AudioPort::with_midi_tap(4);
         assert!(!port.send_midi(0, &[]));
         assert!(!port.send_midi(0, &[1, 2, 3, 4]));
+    }
+
+    /// A producer thread that pushes `count` frames, each with its index as the left channel, a
+    /// little apart. It gives up once the port is dropped.
+    fn slow_producer(mut tx: rtrb::Producer<[f32; 2]>, count: usize) -> std::thread::JoinHandle<()> {
+        std::thread::spawn(move || {
+            for i in 0..count {
+                #[allow(clippy::cast_precision_loss, reason = "test frames are a few hundred")]
+                let frame = [i as f32, 0.0];
+                while tx.push(frame).is_err() {
+                    if tx.is_abandoned() {
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_micros(100));
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        })
+    }
+
+    #[test]
+    fn offline_a_block_larger_than_the_ring_waits_and_keeps_every_frame() {
+        let (mut port, tx) = AudioPort::detached(16);
+        port.set_offline(true);
+        let producer = slow_producer(tx, 50);
+        let mut out = [[0.0f32; 2]; 50];
+        assert_eq!(port.pop_frames(&mut out), 50, "every frame arrived");
+        producer.join().expect("producer");
+        for (i, frame) in out.iter().enumerate() {
+            #[allow(clippy::cast_precision_loss, reason = "test frames are a few hundred")]
+            let index = i as f32;
+            assert!(close(*frame, [index, 0.0]), "frame {i} is {frame:?}");
+        }
+        assert_eq!(port.shared.underrun_calls.load(std::sync::atomic::Ordering::Relaxed), 0, "no underrun");
+        assert_eq!(port.consumed(), 50);
+    }
+
+    #[test]
+    fn real_time_a_short_ring_returns_short_at_once_with_a_gap() {
+        let (mut port, mut tx) = AudioPort::detached(16);
+        push_indexed(&mut tx, 0, 16);
+        let started = Instant::now();
+        let mut out = [[0.0f32; 2]; 50];
+        assert_eq!(port.pop_frames(&mut out), 16, "only the queued frames");
+        assert!(started.elapsed() < Duration::from_millis(500), "it did not wait");
+        assert_eq!(port.shared.underrun_calls.load(std::sync::atomic::Ordering::Relaxed), 1, "the gap is an underrun");
+        assert_eq!(port.shared.underrun_frames.load(std::sync::atomic::Ordering::Relaxed), 34);
+    }
+
+    #[test]
+    fn offline_a_producer_that_has_gone_ends_the_wait_with_the_frames_it_pushed() {
+        let (mut port, mut tx) = AudioPort::detached(64);
+        port.set_offline(true);
+        push_indexed(&mut tx, 0, 10);
+        drop(tx);
+        let started = Instant::now();
+        let mut out = [[0.0f32; 2]; 50];
+        assert_eq!(port.pop_frames(&mut out), 10, "the frames it pushed are returned");
+        assert!(started.elapsed() < Duration::from_secs(1), "it did not wait for the stall");
+        assert!(close(out[9], [9.0, 0.0]), "the last pushed frame is in place");
+    }
+
+    #[test]
+    fn offline_a_silent_producer_stalls_once_then_returns_at_once_until_frames_come() {
+        let (mut port, mut tx) = AudioPort::detached(64);
+        port.set_offline(true);
+        let stall = Duration::from_millis(200);
+        let mut out = [[0.0f32; 2]; 8];
+
+        let started = Instant::now();
+        assert_eq!(port.pop_waiting(&mut out, stall), 0, "the producer is silent");
+        assert!(started.elapsed() >= stall, "it waited for the stall");
+        assert!(started.elapsed() < Duration::from_secs(2), "and no longer");
+
+        let started = Instant::now();
+        assert_eq!(port.pop_waiting(&mut out, stall), 0);
+        assert!(started.elapsed() < stall, "a second call does not wait again");
+
+        push_indexed(&mut tx, 1, 9);
+        assert_eq!(port.pop_waiting(&mut out, stall), 8, "the new frames are delivered");
+        // The gap frames of the two calls before pulled the fade gain down, so the frames are still
+        // rising back to full level.
+        assert!((out[7][0] - 8.0).abs() < 0.5, "the last frame is the eighth pushed: {:?}", out[7]);
+
+        let started = Instant::now();
+        assert_eq!(port.pop_waiting(&mut out, stall), 0);
+        assert!(started.elapsed() >= stall, "after frames came, it waits again");
+    }
+
+    #[test]
+    fn discard_queued_empties_the_ring_and_counts_the_frames_as_skipped() {
+        let (mut port, mut tx) = AudioPort::detached(2048);
+        push_indexed(&mut tx, 0, 600);
+        let mut out = [[0.0f32; 2]; 100];
+        assert_eq!(port.pop_frames(&mut out), 100);
+        let handed_out = port.consumed() - port.skipped();
+
+        assert_eq!(port.discard_queued(), 500);
+        assert_eq!(port.available(), 0, "the ring is empty");
+        assert_eq!(port.consumed() - port.skipped(), handed_out, "the frames handed out are unchanged");
+        assert_eq!(port.consumed(), 600);
+        assert_eq!(port.skipped(), 500);
+        assert_eq!(port.shared.skipped_frames.load(std::sync::atomic::Ordering::Relaxed), 500);
+    }
+
+    /// A starting engine reports ready once its ring is full: draining the ring before that would keep
+    /// it from ever getting there.
+    #[test]
+    fn discard_queued_leaves_the_ring_of_an_engine_that_is_not_ready() {
+        let (mut port, mut tx) = AudioPort::detached(64);
+        port.shared.ready.store(false, std::sync::atomic::Ordering::Release);
+        push_indexed(&mut tx, 0, 20);
+        assert_eq!(port.discard_queued(), 0);
+        assert_eq!(port.available(), 20, "the preroll stays queued");
+        port.shared.ready.store(true, std::sync::atomic::Ordering::Release);
+        assert_eq!(port.discard_queued(), 20);
     }
 }

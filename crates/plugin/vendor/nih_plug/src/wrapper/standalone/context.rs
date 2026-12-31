@@ -4,7 +4,7 @@ use super::backend::Backend;
 use super::wrapper::{Task, Wrapper};
 use crate::prelude::{
     GuiContext, InitContext, ParamPtr, Plugin, PluginApi, PluginNoteEvent, ProcessContext,
-    Transport,
+    ProcessMode, Transport,
 };
 
 /// An [`InitContext`] implementation for the standalone wrapper.
@@ -57,6 +57,11 @@ impl<P: Plugin, B: Backend<P>> InitContext<P> for WrapperInitContext<'_, P, B> {
 impl<P: Plugin, B: Backend<P>> ProcessContext<P> for WrapperProcessContext<'_, P, B> {
     fn plugin_api(&self) -> PluginApi {
         PluginApi::Standalone
+    }
+
+    fn process_mode(&self) -> ProcessMode {
+        // The standalone app plays live audio, so it is never offline.
+        ProcessMode::Realtime
     }
 
     fn execute_background(&self, task: P::BackgroundTask) {

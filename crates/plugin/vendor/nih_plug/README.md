@@ -9,3 +9,5 @@ and crash in `process`. The `[workspace]` and `[profile]` sections are removed a
 its upstream warnings stay capped as they were when the crate came from git. Everything else is unchanged.
 
 Also vendored: the `Editor` trait gets optional `on_key_down` and `on_key_up` hooks, and the VST3 view passes `IPlugView::onKeyDown` and `onKeyUp` to them instead of returning "not implemented". Some hosts, REAPER among them, send keys this way rather than to the editor's native view, so without it a plug-in's text fields never see typed keys. An editor that does not use the hooks answers "not consumed", as before.
+
+Also vendored: `ProcessContext::process_mode()` returns the mode the host renders in now (realtime, buffered or offline). The CLAP wrapper reads it from the render extension, which a host can set at any time, not only at `initialize`, so a plug-in must check it per block. The VST3 wrapper takes it from `setup_processing`, and the `BufferConfig` it stores there now carries that mode too (it used to carry the previous one). The standalone wrapper always answers realtime.
