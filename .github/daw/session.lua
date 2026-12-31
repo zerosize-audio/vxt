@@ -165,7 +165,9 @@ local function session()
   local track = new_track()
   add_score(track)
   local saved = out .. "session.rpp"
-  r.Main_SaveProjectEx(0, saved, 0) -- the recordings go next to it
+  -- Saving a copy does not give the open project a folder, and REAPER would record to the user's own.
+  r.GetSetProjectInfo_String(0, "RECORD_PATH", out .. "Media", true)
+  r.Main_SaveProjectEx(0, saved, 0)
   wait(3)
   local _, block = r.GetAudioDeviceInfo("BSIZE")
   local _, rate = r.GetAudioDeviceInfo("SRATE")
@@ -190,8 +192,10 @@ local function session()
   log("step", "play")
   record("play", 0, score_end)
   if job.speed_only then
-    log("done")
     r.Main_SaveProjectEx(0, job.out .. "/speed.rpp", 0)
+    open(job.out .. "/speed.rpp") -- as at the end: REAPER then quits without asking to save
+    wait(1)
+    log("done")
     r.Main_OnCommand(40004, 0)
     return
   end
