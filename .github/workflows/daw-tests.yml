@@ -1,0 +1,182 @@
+name: daw-tests
+
+# The plugin inside a real DAW (REAPER) on every platform, this branch next to a released version:
+# output checks (every patch sounds, no gaps, timing, saved projects, exports, the same sound as the
+# release) and speed (CPU, loading, export). See .github/daw/daw_test.py.
+# REAPER's evaluation version comes from reaper.fm. The OS package is downloaded from Roland at run time
+# and checked by SHA-256. Neither they nor the boot snapshots, projects and recordings are cached or
+# uploaded; only numbers are printed.
+on:
+  workflow_dispatch:
+  push:
+    branches: [daw-tests, daw-tests-export]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  BASE_TAG: v0.3.1
+  REAPER: "786"
+  OS_URL: https://static.roland.com/assets/media/zip/VSYNTHXTv202.zip
+  OS_SHA256: e994487fb12c5f96bce1eede9a545c9ff1702727d7eb70c0db94aa845baba32c
+
+jobs:
+  build:
+    name: Build (${{ matrix.label }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: windows-latest, label: Windows, bundle: bundle }
+          - { os: ubuntu-22.04, label: Linux, bundle: bundle }
+          - { os: macos-latest, label: macOS, bundle: bundle-universal, targets: x86_64-apple-darwin }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      # The plugin is built once per state of the source, so a change to the test alone starts at once.
+      - uses: actions/cache@v4
+        id: built
+        with:
+          path: plugin.tgz
+          key: daw-plugin-${{ matrix.label }}-${{ hashFiles('crates/**', 'Cargo.*') }}
+      - name: Linux packages
+        if: runner.os == 'Linux' && steps.built.outputs.cache-hit != 'true'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libasound2-dev libgl-dev libjack-dev \
+            libx11-xcb-dev libxcb1-dev libxcb-dri2-0-dev libxcb-icccm4-dev libxcursor-dev \
+            libxkbcommon-dev libxcb-shape0-dev libxcb-xfixes0-dev libwayland-dev
+      - uses: dtolnay/rust-toolchain@stable
+        if: steps.built.outputs.cache-hit != 'true'
+        with:
+          targets: ${{ matrix.targets }}
+      - name: Bundle
+        if: steps.built.outputs.cache-hit != 'true'
+        working-directory: crates/plugin
+        run: |
+          cargo xtask ${{ matrix.bundle }} vxt-plugin --release
+          tar -czf ../../plugin.tgz -C target/bundled .
+      - uses: actions/upload-artifact@v4
+        with:
+          name: plugin-${{ matrix.label }}
+          path: plugin.tgz
+          retention-days: 3
+
+  daw:
+    name: ${{ matrix.format }} ${{ matrix.block }} (${{ matrix.os }})
+    needs: build
+    if: ${{ !cancelled() }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-22.04, macos-latest, macos-15-intel]
+        format: [VST3, CLAP]
+        include:
+          - { format: VST3, block: 128, rate: 48000 }
+          - { format: CLAP, block: 512, rate: 44100 }
+          - { os: macos-latest, format: AU, block: 256, rate: 48000 }
+          - { os: macos-15-intel, format: AU, block: 256, rate: 48000 }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    env:
+      LABEL: ${{ startsWith(matrix.os, 'windows') && 'Windows' || startsWith(matrix.os, 'ubuntu') && 'Linux' || 'macOS' }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - run: python -m pip install --quiet numpy psutil
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: plugin-${{ env.LABEL }}
+          path: built
+      - name: Both plugin versions
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mkdir new base released
+          tar -xzf built/plugin.tgz -C new
+          gh release download "$BASE_TAG" -R "$GITHUB_REPOSITORY" -p "*$LABEL.zip" -D released
+          python -m zipfile -e released/*.zip released/files
+          find released/files -maxdepth 2 -name 'VXT Emulator.*' -exec cp -R {} base/ \;
+          # Python's zipfile drops the execute bits.
+          find base -type f -path '*/MacOS/*' -exec chmod +x {} +
+          ls new base
+
+      - name: Download the V-Synth XT OS package
+        run: |
+          set -euo pipefail
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/VSYNTHXTv202.zip" "$OS_URL"
+          python - <<'PY'
+          import hashlib, os, pathlib, sys
+          data = pathlib.Path(os.environ["RUNNER_TEMP"], "VSYNTHXTv202.zip").read_bytes()
+          sys.exit(hashlib.sha256(data).hexdigest() != os.environ["OS_SHA256"])
+          PY
+
+      - name: REAPER (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          curl.exe -fsSL --retry 3 -o "$env:RUNNER_TEMP\reaper.exe" "https://www.reaper.fm/files/7.x/reaper${env:REAPER}_x64-install.exe"
+          Start-Process -Wait "$env:RUNNER_TEMP\reaper.exe" -ArgumentList '/S'
+          "REAPER_EXE=C:/Program Files/REAPER (x64)/reaper.exe" >> $env:GITHUB_ENV
+      - name: REAPER (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends xvfb libgtk-3-0 libgl1 libgl1-mesa-dri libasound2 libxcursor1 libxkbcommon0 libx11-xcb1 libxcb-icccm4 libxcb-dri2-0
+          curl -fsSL --retry 3 "https://www.reaper.fm/files/7.x/reaper${REAPER}_linux_x86_64.tar.xz" | tar -xJ -C "$RUNNER_TEMP"
+          echo "REAPER_EXE=$RUNNER_TEMP/reaper_linux_x86_64/REAPER/reaper" >> "$GITHUB_ENV"
+      - name: REAPER (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          set -euo pipefail
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/reaper.dmg" "https://www.reaper.fm/files/7.x/reaper${REAPER}_universal.dmg"
+          # Unpacked without mounting it: the Intel runners hang on a mounted image.
+          hdiutil convert "$RUNNER_TEMP/reaper.dmg" -format UDTO -o "$RUNNER_TEMP/reaper"
+          7z x -y -o"$RUNNER_TEMP/image" "$RUNNER_TEMP/reaper.cdr" > "$RUNNER_TEMP/7z.log" || tail -5 "$RUNNER_TEMP/7z.log"
+          app=$(find "$RUNNER_TEMP/image" -maxdepth 4 -name REAPER.app -print -quit)
+          mv "$app" "$RUNNER_TEMP/REAPER.app"
+          chmod +x "$RUNNER_TEMP/REAPER.app/Contents/MacOS/"*
+          codesign --verify --strict "$RUNNER_TEMP/REAPER.app"
+          # On Intel, REAPER asks for an administrator's password to install its ReWire device. Without
+          # that part it does not ask, and nothing here uses it.
+          mkdir "$RUNNER_TEMP/unused"
+          mv "$RUNNER_TEMP/REAPER.app/Contents/Plugins/"*ReWire*.bundle "$RUNNER_TEMP/unused/"
+          echo "REAPER_EXE=$RUNNER_TEMP/REAPER.app/Contents/MacOS/REAPER" >> "$GITHUB_ENV"
+
+      - name: DAW session
+        env:
+          PYTHONUTF8: "1"
+        run: |
+          set -euo pipefail
+          run=()
+          [ "$RUNNER_OS" != Linux ] || run=(xvfb-run -a -s "-screen 0 1920x1200x24")
+          ${run[@]+"${run[@]}"} python .github/daw/daw_test.py --reaper "$REAPER_EXE" --package "$RUNNER_TEMP/VSYNTHXTv202.zip" \
+            --work "$RUNNER_TEMP/daw" --format ${{ matrix.format }} --block ${{ matrix.block }} --rate ${{ matrix.rate }} \
+            base=base new=new
+
+      - name: Speed, the versions taking turns
+        if: ${{ !cancelled() }}
+        env:
+          PYTHONUTF8: "1"
+        run: |
+          set -euo pipefail
+          run=()
+          [ "$RUNNER_OS" != Linux ] || run=(xvfb-run -a -s "-screen 0 1920x1200x24")
+          ${run[@]+"${run[@]}"} python .github/daw/daw_test.py --reaper "$REAPER_EXE" --package "$RUNNER_TEMP/VSYNTHXTv202.zip" \
+            --work "$RUNNER_TEMP/speed" --pairs 4 --format ${{ matrix.format }} --block ${{ matrix.block }} --rate ${{ matrix.rate }} \
+            base=base new=new
