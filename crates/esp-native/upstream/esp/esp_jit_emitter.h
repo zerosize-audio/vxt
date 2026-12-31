@@ -8,6 +8,7 @@
 #include <bitset>
 #include <cstdio>
 #include <cstdlib>
+#include <set>
 #include <vector>
 
 #if CHIPS_JIT_ASMJIT
@@ -241,8 +242,8 @@ namespace esp
 			return mem(22, offsetof(R, gram) - (offsetof(R, core) + c * sizeof(CoreRuntime) + offsetof(CoreRuntime, iram)) + slot * 4);
 		}
 
-		JitEmitter(typename Isa::Assembler& _a, const ProgramSnapshot& _program, unsigned _clocks)
-			: Isa(_a), program(_program), clocks(_clocks)
+		JitEmitter(typename Isa::Assembler& _a, const ProgramSnapshot& _program, unsigned _clocks, std::set<uint64_t>& _dead)
+			: Isa(_a), program(_program), clocks(_clocks), deadWrites(_dead)
 		{
 		}
 
@@ -566,7 +567,10 @@ namespace esp
 				case 14:
 				case 15:
 					if (c == 1)
+					{
+						use(fLatch);
 						load(w(0), mem(20, L::readLatch));
+					}
 					else
 						a.mov(w(0), 0);
 					store(w(0), mem(22, (in.mem | 0xf0) * 4));
@@ -1035,6 +1039,481 @@ namespace esp
 			}
 		}
 
+		// Delay memory within a straight-line block. The controller's schedule is known at compile
+		// time and nobody can look at its registers before the block ends, so a register write that
+		// the block overwrites unread is left out with everything computed only for it, and the two
+		// byte phases of a transfer become one halfword access when nothing can come between them.
+		// Which writes those are is found by emitting the block's accesses and scanning them
+		// backwards, repeated until no more turn up (compile()).
+		enum Field : uint8_t { fMode, fModeCurrent, fStart, fStartCurrent, fCommit, fCommand, fImm, fVar, fDeferred,
+			fAddr, fLowAddr, fWriteNext, fWritePacked, fReadPackedNext, fReadPacked, fLatch, fFields };
+		struct Access { uint8_t field; bool store; uint64_t key; };
+		std::set<uint64_t>& deadWrites;
+		std::vector<Access> accesses;
+		const CoreProgram::Block* eramBlock = nullptr;
+		size_t eramIndex = 0;
+		bool fused = false, baseValid = false, varZero = false;
+		int startAt = -1;
+		uint64_t writeKey(unsigned site) const { return uint64_t(eramBlock->ops[eramIndex].node) * 64 + site; }
+		bool wanted(unsigned site) const { return !deadWrites.count(writeKey(site)); }
+		void put(unsigned site, Field f) { accesses.push_back({f, true, writeKey(site)}); }
+		void use(Field f) { accesses.push_back({f, false, 0}); }
+		bool delayFast() const { return (program.compress || program.rawSplit()) && !program.extended(); }
+		void beginDelayBlock(const CoreProgram::Block& block) { eramBlock = &block; accesses.clear(); fused = baseValid = varZero = false; startAt = -1; }
+		void endDelayBlock()
+		{
+			bool live[fFields];
+			std::fill(live, live + fFields, true);
+			for (size_t i = accesses.size(); i-- > 0;)
+			{
+				const auto& x = accesses[i];
+				if (x.store && !live[x.field]) deadWrites.insert(x.key);
+				live[x.field] = !x.store;
+			}
+		}
+		// The address step at the current operation is followed by its low and commit steps in this
+		// block, and for a write the sample stays the same until then.
+		bool canFuse(unsigned c, bool write) const
+		{
+			if (eramIndex + 2 >= eramBlock->ops.size()) return false;
+			const auto& nodes = graphs[c].nodes;
+			const auto &now = nodes[eramBlock->ops[eramIndex].node], &low = nodes[eramBlock->ops[eramIndex + 1].node], &commit = nodes[eramBlock->ops[eramIndex + 2].node];
+			if (!now.eram.transfer || now.eram.before.shortNext || !low.eram.low || low.eram.address || !commit.eram.commit || !commit.eram.transfer || commit.eram.address) return false;
+			if (write)
+				for (const auto* n : {&now, &low})
+				{
+					const auto& in = program.instruction(c, n->pc);
+					if (in.control && in.sub == 11) return false;
+				}
+			return true;
+		}
+		void loadWriteCode()	// w7 = the write latch, packed
+		{
+			if (!(cacheWritePacked && writePackedValid)) load(w(6), mem(25, offsetof(E, writeLatch)));
+			packWriteLatchNative();
+		}
+		void address(unsigned reg) { if (E::mask != ERAM_MASK_FULL) bitAnd(w(reg), w(reg), E::mask); }
+		void captureVariable(unsigned site, unsigned mask)
+		{
+			if (!mask) return;
+			if (wanted(site))
+			{
+				load(w(3), mem(25, offsetof(E, varOffset)));
+				shr(w(3), w(3), 12);
+				bitAnd(w(3), w(3), mask);
+				if (!varZero)
+				{
+					use(fVar);
+					load(w(4), mem(25, offsetof(E, varOffsetNext)));
+					bitOr(w(3), w(3), w(4));
+				}
+				store(w(3), mem(25, offsetof(E, varOffsetNext)));
+			}
+			put(site, fVar);
+			varZero = false;
+		}
+		void readPackedIs(unsigned site, bool latch)	// w7 -> readPacked and, when published, readLatch
+		{
+			if (wanted(site)) storeHalf(w(7), mem(25, offsetof(E, readPacked)));
+			put(site, fReadPacked);
+			if (!latch) return;
+			unpackEramNative();
+			store(w(6), mem(25, offsetof(E, readLatch)));
+		}
+		void mergeWriteCode(unsigned site)
+		{
+			if (wanted(site)) { use(fWritePacked); mergeWritePackedNext(); }
+			put(site, fWritePacked);
+		}
+		void latchIs(unsigned site)	// w6, 24 bits of it -> readLatch
+		{
+			if (wanted(site)) { signedBits(w(6), w(6), 0, 24); store(w(6), mem(25, offsetof(E, readLatch))); }
+			put(site, fLatch);
+		}
+		// readLatch keeps its bits of `kept` and takes the rest from w6
+		void latchMerge(unsigned site, unsigned kept)
+		{
+			if (wanted(site))
+			{
+				use(fLatch);
+				load(w(7), mem(25, offsetof(E, readLatch)));
+				bitAnd(w(7), w(7), kept);
+				bitAnd(w(6), w(6), kept ^ 0xffffff);
+				bitOr(w(6), w(6), w(7));
+				signedBits(w(6), w(6), 0, 24);
+				store(w(6), mem(25, offsetof(E, readLatch)));
+			}
+			put(site, fLatch);
+		}
+		void rawLow(const F& step, bool writing)
+		{
+			if (writing)
+			{
+				if (!fused && step.transfer && !step.before.shortCurrent)
+				{
+					use(fLowAddr); use(fWriteNext);
+					load(w(5), mem(25, offsetof(E, lowEffectiveAddr)));
+					load(w(6), mem(25, offsetof(E, writeLatchNext)));
+					writePhaseNative(false);
+				}
+				if (wanted(8)) load(w(6), mem(25, offsetof(E, writeLatch)));
+				latchIs(8);
+				return;
+			}
+			if (wanted(8))
+			{
+				use(fReadPackedNext);
+				load(w(6), mem(25, offsetof(E, readRawNext)));
+				bitAnd(w(6), w(6), 0xfff);
+				orShifted(w(6), w(6), w(6), 12);
+			}
+			latchIs(8);
+		}
+		void rawCommit(bool writing)
+		{
+			if (writing)
+			{
+				use(fAddr);
+				load(w(5), mem(25, offsetof(E, effectiveAddr)));
+				load(w(6), mem(25, offsetof(E, writeLatch)));
+				if (!fused)
+				{
+					writePhaseNative(true, true);
+					if (wanted(9)) load(w(6), mem(25, offsetof(E, writeLatch)));
+					latchMerge(9, 0xfff);
+					return;
+				}
+				// Both halves of the word come from this sample.
+				address(5);
+				signedBits(w(6), w(6), 0, 24);
+				store(w(6), indexed(Isa::eramMemory(), x(5), 2));
+				if (wanted(9)) store(w(6), mem(25, offsetof(E, readLatch)));
+				put(9, fLatch);
+				return;
+			}
+			if (wanted(9))
+			{
+				use(fAddr);
+				load(w(5), mem(25, offsetof(E, effectiveAddr)));
+				rawRead();
+				if (!fused)
+				{
+					use(fReadPackedNext);
+					load(w(7), mem(25, offsetof(E, readRawNext)));
+					bitAnd(w(6), w(6), 0xfff000);
+					bitAnd(w(7), w(7), 0xfff);
+					bitOr(w(6), w(6), w(7));
+				}
+			}
+			latchIs(9);
+		}
+		void rawAddress(const F& step, bool write)	// w5 the low address
+		{
+			if (wanted(29) || wanted(27))
+			{
+				if (write) load(w(6), mem(25, offsetof(E, writeLatch)));
+				else rawRead();
+				if (wanted(29)) store(w(6), mem(25, offsetof(E, readRawNext)));
+			}
+			put(29, fReadPackedNext);
+			latchMerge(27, 0xfff000);
+			if (step.saveWritePacked)
+			{
+				if (wanted(28)) { loadWriteCode(); storeHalf(w(7), mem(25, offsetof(E, writePackedNext))); }
+				put(28, fWritePacked);
+			}
+		}
+		void emitDelay(unsigned c, const F& step, unsigned pc, unsigned elapsed)
+		{
+			publishEramFlags(step);
+			const auto field = [&] { if (pc < PRAM_SIZE) { liveWord(pc, 0); bits(w(0), w(0), 23, 5); } else a.mov(w(0), 0); };
+			// The clock `at` operations into the block, plus `more`, in x3.
+			const auto when = [&](int at, unsigned more) { load(x(3), mem(25, offsetof(E, cycle))); if (at + int(more)) add(x(3), x(3), unsigned(at) + more); };
+			if (step.start)
+			{
+				if (wanted(0)) { field(); storeByte(w(0), mem(25, offsetof(E, modeNext))); } put(0, fMode);
+				if (wanted(1)) { when(int(elapsed), 0); store(x(3), mem(25, offsetof(E, cycleStartNext))); } put(1, fStart);
+				if (wanted(2)) { when(int(elapsed), program.spacing); store(x(3), mem(25, offsetof(E, nextCommandCycle))); } put(2, fCommand);
+				if (wanted(3)) storeZero(mem(25, offsetof(E, immOffsetAccNext)), 4); put(3, fImm);
+				if (wanted(4)) storeZero(mem(25, offsetof(E, varOffsetNext)), 4); put(4, fVar);
+				varZero = true;
+				startAt = int(elapsed);
+			}
+			captureVariable(5, step.capture);
+			if (step.defer) { if (wanted(6)) { field(); storeByte(w(0), mem(25, offsetof(E, deferredCommand))); } put(6, fDeferred); }
+			const bool writing = step.before.currentMode == 0x10;
+			if (step.low)
+			{
+				const bool latch = step.readLatchStages & F::Low;
+				if (!program.compress) rawLow(step, writing);
+				else if (fused && writing) { if (latch) { loadWriteCode(); unpackEramNative(); store(w(6), mem(25, offsetof(E, readLatch))); } }
+				else if (writing)
+				{
+					if (step.transfer && !step.before.shortCurrent)
+					{
+						use(fLowAddr); use(fWriteNext);
+						load(w(5), mem(25, offsetof(E, lowEffectiveAddr)));
+						load(w(6), mem(25, offsetof(E, writeLatchNext)));
+						writePhaseNative(false);
+					}
+					load(w(6), mem(25, offsetof(E, writeLatch)));
+					packWriteLatchNative();
+					mergeWriteCode(7);
+					readPackedIs(8, latch);
+				}
+				else
+				{
+					if (wanted(8) || latch)
+					{
+						use(fReadPackedNext);
+						loadByte(w(7), mem(25, offsetof(E, readPackedNext)));
+						orShifted(w(7), w(7), w(7), 8);
+					}
+					readPackedIs(8, latch);
+				}
+			}
+			if (step.commit && step.transfer)
+			{
+				const bool latch = step.readLatchStages & F::Commit;
+				if (program.compress) use(fAddr);
+				if (!program.compress) rawCommit(writing);
+				else if (writing)
+				{
+					load(w(5), mem(25, offsetof(E, effectiveAddr)));
+					if (fused)
+					{
+						loadWriteCode();
+						address(5);
+						storeHalf(w(7), indexed(x(30), x(5), 1));
+						unpackEramNative();
+						store(w(6), indexed(Isa::eramMemory(), x(5), 2));
+						if (wanted(9)) storeHalf(w(7), mem(25, offsetof(E, readPacked))); put(9, fReadPacked);
+						if (latch) store(w(6), mem(25, offsetof(E, readLatch)));
+					}
+					else
+					{
+						load(w(6), mem(25, offsetof(E, writeLatch)));
+						writePhaseNative(true, true);
+						load(w(6), mem(25, offsetof(E, writeLatch)));
+						packWriteLatchNative();
+						mergeWriteCode(10);
+						if (wanted(9) || latch)
+						{
+							use(fReadPacked);
+							loadHalf(w(8), mem(25, offsetof(E, readPacked)));
+							Isa::insertByte(w(7), w(8), false, w(9));
+						}
+						readPackedIs(9, latch);
+					}
+				}
+				else
+				{
+					if (wanted(9) || latch)
+					{
+						load(w(5), mem(25, offsetof(E, effectiveAddr)));
+						address(5);
+						loadHalf(w(7), indexed(x(30), x(5), 1));
+						if (!fused)
+						{
+							use(fReadPackedNext);
+							loadByte(w(8), mem(25, offsetof(E, readPackedNext)));
+							Isa::insertByte(w(7), w(8), false, w(9));
+						}
+					}
+					readPackedIs(9, latch);
+				}
+				fused = false;
+			}
+			if (step.address) { emitDelayAddress(c, step, elapsed, field, when); }
+			captureVariable(11, step.captureAfter);
+		}
+		template <class Fld, class When>
+		void emitDelayAddress(unsigned c, const F& step, unsigned elapsed, const Fld& field, const When& when)
+		{
+			const bool write = step.before.nextMode == 0x10;
+			// The offset the command's fields spell, in w4.
+			if (step.before.immediateKnown)
+			{
+				if (step.before.immediateTable >= 0)
+				{
+					load(x(10), mem(19, offsetof(JitFrame, eramImm)));
+					load(w(4), mem(10, unsigned(step.before.immediateTable) * 4));
+					if (step.before.immediateMask != 0xfffff) bitAnd(w(4), w(4), step.before.immediateMask);
+				}
+				else
+				{
+					a.mov(w(4), 0);
+					for (unsigned i = 0; i < 4; ++i)
+					{
+						if (step.before.immediatePc[i] < 0) continue;
+						liveWord(unsigned(step.before.immediatePc[i]), 3);
+						bits(w(3), w(3), 23, 5);
+						addShifted(w(4), w(4), w(3), i * 5);
+					}
+				}
+				if (wanted(20)) store(w(4), mem(25, offsetof(E, immOffsetAccNext))); put(20, fImm);
+			}
+			else { use(fImm); load(w(4), mem(25, offsetof(E, immOffsetAccNext))); }
+			// Only a block's first transaction depends on the timing of the one before.
+			const bool held = program.compress && step.earlyHold < 0 && !step.before.shortNext && !write;
+			if (held || wanted(21) || wanted(22))
+			{
+				if (startAt >= 0) when(startAt, 0);
+				else { use(fStart); load(x(3), mem(25, offsetof(E, cycleStartNext))); }
+			}
+			if (held) { use(fStartCurrent); load(x(1), mem(25, offsetof(E, cycleStartCurrent))); sub(x(1), x(3), x(1)); }
+			if (wanted(23)) { use(fMode); loadByte(w(5), mem(25, offsetof(E, modeNext))); storeByte(w(5), mem(25, offsetof(E, modeCurrent))); } put(23, fModeCurrent);
+			if (wanted(21)) store(x(3), mem(25, offsetof(E, cycleStartCurrent))); put(21, fStartCurrent);
+			if (wanted(22)) { add(x(3), x(3), ERAM_COMMIT_STAGE); store(x(3), mem(25, offsetof(E, cycleCommit))); } put(22, fCommit);
+			fused = canFuse(c, write);
+			if (step.saveWriteSample)
+			{
+				if (wanted(24)) { load(w(6), mem(25, offsetof(E, writeLatch))); store(w(6), mem(25, offsetof(E, writeLatchNext))); }
+				put(24, fWriteNext);
+			}
+			// The low phase of a transaction that transfers nothing keeps the page it was in.
+			if (!step.transfer && wanted(25)) { use(fAddr); load(w(11), mem(25, offsetof(E, effectiveAddr))); }
+			if (step.before.nextMode == 0x18)
+			{
+				bitAnd(w(5), w(4), 0x3ffff);
+				load(w(6), mem(25, offsetof(E, pos)));
+				a.mov(w(7), 0);
+				for (unsigned bit = 0; bit < 20; bit += 5)
+				{
+					bits(w(8), w(4), bit, 1);
+					negate(w(8), w(8));
+					bitAnd(w(8), w(8), 31u << bit);
+					bitOr(w(7), w(7), w(8));
+				}
+				bitClear(w(5), w(6), w(7));
+				use(fVar);
+				load(w(6), mem(25, offsetof(E, varOffsetNext)));
+				add(w(5), w(5), w(6));
+				bits(w(6), w(4), 1, 1);
+				add(w(5), w(5), w(6));
+				bitAnd(w(6), w(4), 0x100);
+				store(w(6), mem(25, offsetof(E, highOffset)));
+				a.cmp(w(6), 0);
+				a.mov(w(6), 0x40000);
+				selectZero(w(6), w(6), Cond::Ne);
+				add(w(5), w(5), w(6));
+				baseValid = false;
+			}
+			else
+			{
+				if (!baseValid)
+				{
+					load(w(6), mem(25, offsetof(E, highOffset)));
+					a.cmp(w(6), 0);
+					a.mov(w(6), 0x40000);
+					selectZero(w(6), w(6), Cond::Ne);
+					load(w(5), mem(25, offsetof(E, pos)));
+					add(w(6), w(6), w(5));
+					store(w(6), mem(19, offsetof(KernelFrame, eramBase)));
+					baseValid = true;
+				}
+				else load(w(6), mem(19, offsetof(KernelFrame, eramBase)));
+				bitAnd(w(5), w(4), 0x3ffff);
+				add(w(5), w(5), w(6));
+			}
+			bitAnd(w(5), w(5), ERAM_MASK_FULL);
+			if (wanted(26)) store(w(5), mem(25, offsetof(E, effectiveAddr))); put(26, fAddr);
+			if (step.transfer) { if (wanted(25)) store(w(5), mem(25, offsetof(E, lowEffectiveAddr))); }
+			else
+			{
+				if (wanted(25))
+				{
+					bitAnd(w(11), w(11), ~0x1ffu);
+					bitAnd(w(5), w(5), 0x1ff);
+					bitOr(w(5), w(5), w(11));
+					store(w(5), mem(25, offsetof(E, lowEffectiveAddr)));
+				}
+			}
+			put(25, fLowAddr);
+			if (!step.transfer && !write) use(fLowAddr);	// read just below
+			const bool merges = program.compress && (write || step.before.shortNext || step.earlyHold != 1), latch = step.readLatchStages & F::Address;
+			const bool merged = merges && (wanted(27) || latch);
+			if (!program.compress) rawAddress(step, write);
+			else if (write)
+			{
+				if (step.saveWritePacked)
+				{
+					if (merged || wanted(28)) loadWriteCode();
+					if (wanted(28)) storeHalf(w(7), mem(25, offsetof(E, writePackedNext)));
+					put(28, fWritePacked);
+				}
+				else if (merged) { use(fWritePacked); loadHalf(w(7), mem(25, offsetof(E, writePackedNext))); }
+			}
+			else
+			{
+				if (merged || wanted(29))
+				{
+					address(5);
+					loadHalf(w(7), indexed(x(30), x(5), 1));
+					if (step.before.shortNext)
+					{
+						shr(w(7), w(7), 8);
+						orShifted(w(7), w(7), w(7), 8);
+					}
+				}
+				if (wanted(29)) storeHalf(w(7), mem(25, offsetof(E, readPackedNext)));
+				put(29, fReadPackedNext);
+				// A read captures the write latch too when a later step looks at it.
+				if (step.saveWritePacked) { a.mov(w(5), w(7)); loadWriteCode(); storeHalf(w(7), mem(25, offsetof(E, writePackedNext))); put(28, fWritePacked); a.mov(w(7), w(5)); }
+			}
+			if (merges)
+			{
+				if (merged)
+				{
+					use(fReadPacked);
+					loadHalf(w(8), mem(25, offsetof(E, readPacked)));
+					Isa::insertByte(w(7), w(8), true, w(9));
+				}
+				if (held)
+				{
+					// The incoming frame's timing selects a value, never a code path.
+					a.cmp(x(1), ERAM_EARLY_READ_HOLD_GAP);
+					if (merged) select(w(7), w(8), w(7), Cond::Ls);
+					if (wanted(27)) storeHalf(w(7), mem(25, offsetof(E, readPacked))); put(27, fReadPacked);
+					if (latch)
+					{
+						load(w(9), mem(25, offsetof(E, readLatch)));
+						unpackEramNative();
+						a.cmp(x(1), ERAM_EARLY_READ_HOLD_GAP);
+						select(w(6), w(9), w(6), Cond::Ls);
+						store(w(6), mem(25, offsetof(E, readLatch)));
+					}
+				}
+				else readPackedIs(27, latch);
+			}
+			if (step.restart)
+			{
+				const unsigned back = step.restartDeferred ? 1 : 0;
+				if (wanted(30))
+				{
+					if (step.restartDeferred) { use(fDeferred); loadByte(w(3), mem(25, offsetof(E, deferredCommand))); storeByte(w(3), mem(25, offsetof(E, modeNext))); }
+					else { field(); storeByte(w(0), mem(25, offsetof(E, modeNext))); }
+				}
+				put(30, fMode);
+				load(x(3), mem(25, offsetof(E, cycle)));
+				if (elapsed) add(x(3), x(3), elapsed);
+				if (back) sub(x(3), x(3), back);
+				if (wanted(31)) store(x(3), mem(25, offsetof(E, cycleStartNext))); put(31, fStart);
+				if (wanted(32)) { add(x(3), x(3), program.spacing); store(x(3), mem(25, offsetof(E, nextCommandCycle))); } put(32, fCommand);
+				if (wanted(33))
+				{
+					if (step.restartDeferred) { field(); store(w(0), mem(25, offsetof(E, immOffsetAccNext))); }
+					else storeZero(mem(25, offsetof(E, immOffsetAccNext)), 4);
+				}
+				put(33, fImm);
+				if (wanted(34)) storeZero(mem(25, offsetof(E, varOffsetNext)), 4); put(34, fVar);
+				if (wanted(35)) storeZero(mem(25, offsetof(E, deferredCommand)), 1); put(35, fDeferred);
+				varZero = true;
+				startAt = int(elapsed) - int(back);
+				if (startAt < 0) startAt = -1;
+			}
+		}
+
 		// Slots 756..767: raw IRAM at 00/FF, then the retained source times the host-tail words.
 		void emitTail(unsigned c, const CoreProgram::Node& node)
 		{
@@ -1245,6 +1724,7 @@ namespace esp
 					continue;
 				}
 				unsigned elapsed = 0, idleEram = 0;
+				beginDelayBlock(block);
 				auto flushClock = [&]
 				{
 					if (elapsed && needsClock)
@@ -1263,8 +1743,14 @@ namespace esp
 					publishCoefficient(c, in);
 					if (N != 0 && c == 1)
 					{
+						eramIndex = idleEram;
 						if (!node.eram.empty())
-							emitEram(node.eram, node.state.pc, idleEram, false);
+						{
+							if (delayFast())
+								emitDelay(c, node.eram, node.state.pc, idleEram);
+							else
+								emitEram(node.eram, node.state.pc, idleEram, false);
+						}
 						++idleEram;
 					}
 					if (arbitration && in.requestsGram)
@@ -1286,6 +1772,7 @@ namespace esp
 					++elapsed;
 				}
 				flushClock();
+				endDelayBlock();
 				if (idleEram)
 				{
 					load(x(0), mem(20, L::cycle));
@@ -1392,6 +1879,18 @@ namespace esp
 			if (clocks > FRAME_CLOCKS)
 				return nullptr;
 			program.decode();
+			std::set<uint64_t> dead;
+			// One draft finds the delay-memory writes nothing reads. More drafts find a few more, but
+			// a longer compile means more interpreted frames after a patch change.
+			{
+				asmjit::CodeHolder draft;
+				draft.init(runtime.environment());
+				EmitErrors draftErrors;
+				draft.setErrorHandler(&draftErrors);
+				typename Isa::Assembler draftAssembler(&draft);
+				JitEmitter draftEmitter(draftAssembler, program, clocks, dead);
+				draftEmitter.emit();
+			}
 			asmjit::CodeHolder code;
 			code.init(runtime.environment());
 			EmitErrors errors;
@@ -1415,7 +1914,7 @@ namespace esp
 			}
 #endif
 			typename Isa::Assembler assembler(&code);
-			JitEmitter emitter(assembler, program, clocks);
+			JitEmitter emitter(assembler, program, clocks, dead);
 			emitter.emit();
 			auto fn = Isa::finish(runtime, code, assembler, errors.failed);
 #ifndef ASMJIT_NO_LOGGING

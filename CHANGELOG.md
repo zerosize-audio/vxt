@@ -12,6 +12,10 @@ Each release's notes. The section of a version also goes into its GitHub release
 - EXT IN takes another synth's audio for an oscillator that is set to ExtIn.
 - XMOD routes are saved with the DAW project and never change the patch. Modulation of the voices needs OS 2.02.
 
+### Changed
+
+- Patch changes are smoother, most of all the first time a patch loads.
+
 ### Fixed
 
 - An export faster than real time has no gaps.

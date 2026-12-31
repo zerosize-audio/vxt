@@ -3716,6 +3716,195 @@ fn hand_stop_bit_leaves_the_chain() {
     }
 }
 
+/// A block with a loop of its own: `add #1,r0`, then the loop head at `base + 2` (`add #1,r1`) and
+/// `bra` back to it with a nop in its delay slot.
+fn loop_block(base: u32) -> (u32, Vec<u16>) {
+    (base, vec![0x7001, 0x7101, 0xAFFD, NOP])
+}
+
+/// The stop state of a `Jit` that `suppress_loop_stop` and `rebuild_stops` change, copied. The heads
+/// are compared sorted: the order of the heads behind one bit is not part of the state.
+struct StopState {
+    base_stops: Box<[u8]>,
+    stops: Box<[u8]>,
+    jumps: Vec<crate::runtime::Link>,
+    stop_heads: std::collections::HashMap<usize, Vec<u32>>,
+}
+
+impl StopState {
+    fn of(jit: &Jit) -> Self {
+        Self {
+            base_stops: jit.base_stops.clone(),
+            stops: jit.stops.clone(),
+            jumps: jit.jumps.clone(),
+            stop_heads: jit.stop_heads.clone(),
+        }
+    }
+
+    fn sorted_heads(&self) -> Vec<(usize, Vec<u32>)> {
+        let mut heads: Vec<_> = self
+            .stop_heads
+            .iter()
+            .map(|(&bit, pcs)| {
+                let mut pcs = pcs.clone();
+                pcs.sort_unstable();
+                (bit, pcs)
+            })
+            .collect();
+        heads.sort();
+        heads
+    }
+
+    fn put(self, jit: &mut Jit) {
+        jit.base_stops = self.base_stops;
+        jit.stops = self.stops;
+        jit.jumps = self.jumps;
+        jit.stop_heads = self.stop_heads;
+    }
+}
+
+/// Whether the stop bit of `pc` is set in `bits`.
+fn stop_bit_set(bits: &[u8], pc: u32) -> bool {
+    let bit = crate::stop_bit(pc);
+    bits[bit >> 3] >> (bit & 7) & 1 == 1
+}
+
+/// The state `jit` has now must be what `rebuild_stops` gives from its blocks. The state is put
+/// back after the comparison, so the next suppression starts from the incremental state.
+fn assert_rebuild_agrees(jit: &mut Jit, what: &str) {
+    let kept = StopState::of(jit);
+    jit.rebuild_stops();
+    let rebuilt = StopState::of(jit);
+    assert!(kept.base_stops == rebuilt.base_stops, "{what}: base_stops differ from a rebuild");
+    assert!(kept.stops == rebuilt.stops, "{what}: stops differ from a rebuild");
+    assert_eq!(format!("{:?}", kept.jumps), format!("{:?}", rebuilt.jumps), "{what}: jumps differ from a rebuild");
+    assert_eq!(kept.sorted_heads(), rebuilt.sorted_heads(), "{what}: loop heads differ from a rebuild");
+    kept.put(jit);
+}
+
+/// Suppressing loop heads one at a time, with loop stops on, leaves the stops that a full rebuild
+/// gives after each one. Heads 0x10002 and 0x210002 differ by `STOP_BITS * 2` bytes, so they share
+/// one stop bit: it stays set until both are suppressed.
+#[test]
+fn suppressed_loop_heads_match_a_full_rebuild_one_at_a_time() {
+    let bases = [0x1_0000, 0x2_0000, 0x21_0000, 0x3_0000];
+    let program: Vec<_> = bases.iter().map(|&base| loop_block(base)).collect();
+    let heads = [0x1_0002, 0x21_0002, 0x2_0002, 0x3_0002];
+    assert_eq!(crate::stop_bit(heads[0]), crate::stop_bit(heads[1]), "the two heads share a stop bit");
+    for backend in [Backend::Hand, Backend::Cranelift] {
+        let (mut cpu, mut bus) = start_state(&program, &|_, _| {});
+        let mut jit = Jit::with_backend(backend).expect("JIT");
+        jit.set_loop_stops(true);
+        for &base in &bases {
+            cpu.pc = base;
+            assert!(jit.lookup(&mut bus, base, Key::of_cpu(&cpu)).is_some(), "{backend:?}: block at {base:#x}");
+        }
+        for &pc in &heads {
+            assert!(stop_bit_set(&jit.stops, pc), "{backend:?}: head {pc:#x} is not a stop before suppression");
+        }
+        for (i, &pc) in heads.iter().enumerate() {
+            jit.suppress_loop_stop(pc);
+            // The bit stays while a later head that shares it is still a head.
+            let shared_left = heads[i + 1..].iter().any(|&h| crate::stop_bit(h) == crate::stop_bit(pc));
+            let what = format!("{backend:?}, after suppressing {pc:#x}");
+            assert_eq!(stop_bit_set(&jit.base_stops, pc), shared_left, "{what}: base_stops bit");
+            assert_eq!(stop_bit_set(&jit.stops, pc), shared_left, "{what}: stops bit");
+            assert_rebuild_agrees(&mut jit, &what);
+        }
+    }
+}
+
+/// A head that is also an extra stop, or a proven idle head, keeps its stop bit when it is
+/// suppressed; a plain head loses its bit. Each state equals a full rebuild's.
+#[test]
+fn a_head_held_by_extra_or_proven_idle_stops_keeps_its_bit() {
+    let (extra, idle, plain) = (0x1_0002, 0x2_0002, 0x3_0002);
+    let program = [loop_block(0x1_0000), loop_block(0x2_0000), loop_block(0x3_0000)];
+    for backend in [Backend::Hand, Backend::Cranelift] {
+        let (mut cpu, mut bus) = start_state(&program, &|_, _| {});
+        let mut jit = Jit::with_backend(backend).expect("JIT");
+        jit.set_loop_stops(true);
+        jit.set_extra_stops(&[extra]);
+        jit.add_idle_stop(idle);
+        for base in [0x1_0000, 0x2_0000, 0x3_0000] {
+            cpu.pc = base;
+            assert!(jit.lookup(&mut bus, base, Key::of_cpu(&cpu)).is_some(), "{backend:?}: block at {base:#x}");
+        }
+        for pc in [extra, idle, plain] {
+            assert!(stop_bit_set(&jit.base_stops, pc), "{backend:?}: head {pc:#x} is not a stop");
+        }
+        for (pc, kept) in [(extra, true), (idle, true), (plain, false)] {
+            jit.suppress_loop_stop(pc);
+            let what = format!("{backend:?}, after suppressing {pc:#x}");
+            assert_eq!(stop_bit_set(&jit.base_stops, pc), kept, "{what}: base_stops bit");
+            assert_eq!(stop_bit_set(&jit.stops, pc), kept, "{what}: stops bit");
+            assert_rebuild_agrees(&mut jit, &what);
+        }
+    }
+}
+
+/// The loop heads of code that is gone leave the stops with the next suppression, as a full rebuild
+/// drops them: of a removed block, but not while another block has the head, and of a cleared cache.
+#[test]
+fn heads_of_removed_blocks_leave_with_the_next_suppression() {
+    let bases = [0x1_0000, 0x2_0000, 0x3_0000, 0x4_0000];
+    let program: Vec<_> = bases.iter().map(|&base| loop_block(base)).collect();
+    for backend in [Backend::Hand, Backend::Cranelift] {
+        let (mut cpu, mut bus) = start_state(&program, &|_, _| {});
+        let mut jit = Jit::with_backend(backend).expect("JIT");
+        jit.set_loop_stops(true);
+        // The last entry is the head of the first block, so two blocks have the head 0x10002.
+        let mut ids = Vec::new();
+        for pc in bases.into_iter().chain([0x1_0002]) {
+            cpu.pc = pc;
+            ids.push(jit.lookup(&mut bus, pc, Key::of_cpu(&cpu)).expect("block").0);
+        }
+        jit.remove(ids[0]);
+        jit.remove(ids[1]);
+        jit.suppress_loop_stop(0x3_0002);
+        assert!(stop_bit_set(&jit.stops, 0x1_0002), "{backend:?}: another block has this head");
+        assert!(!stop_bit_set(&jit.stops, 0x2_0002), "{backend:?}: the block of this head is gone");
+        assert_rebuild_agrees(&mut jit, &format!("{backend:?}, after removing blocks"));
+
+        // A head whose block came back before the suppression stays.
+        jit.remove(ids[3]);
+        cpu.pc = bases[3];
+        assert!(jit.lookup(&mut bus, bases[3], Key::of_cpu(&cpu)).is_some());
+        jit.suppress_loop_stop(0x5_0002);
+        assert!(stop_bit_set(&jit.stops, 0x4_0002), "{backend:?}: this block came back");
+        assert_rebuild_agrees(&mut jit, &format!("{backend:?}, after a block came back"));
+
+        jit.clear();
+        jit.suppress_loop_stop(0x6_0002);
+        assert!(!stop_bit_set(&jit.stops, 0x4_0002), "{backend:?}: the cache is empty");
+        assert_rebuild_agrees(&mut jit, &format!("{backend:?}, after a clear"));
+    }
+}
+
+/// Two links can share a slot of the jump table, which then holds the last one armed. A suppression
+/// fills the table in the order of the links, as a full rebuild does, whichever was armed last.
+#[test]
+fn a_suppression_settles_shared_jump_slots() {
+    let (first, second) = (0x1_0000, 0x21_0000);
+    assert_eq!(crate::runtime::jump_slot(first), crate::runtime::jump_slot(second), "the two share a slot");
+    let program = [loop_block(first), loop_block(second), loop_block(0x3_0000)];
+    for backend in [Backend::Hand, Backend::Cranelift] {
+        for order in [[first, second], [second, first]] {
+            let (mut cpu, mut bus) = start_state(&program, &|_, _| {});
+            let mut jit = Jit::with_backend(backend).expect("JIT");
+            jit.set_region_hot(0);
+            jit.set_loop_stops(true);
+            for pc in order.into_iter().chain([0x3_0000]) {
+                cpu.pc = pc;
+                assert!(jit.lookup(&mut bus, pc, Key::of_cpu(&cpu)).is_some(), "{backend:?}: block at {pc:#x}");
+            }
+            assert_ne!(jit.jumps[crate::runtime::jump_slot(first)].func, 0, "{backend:?}: the slot is in use");
+            jit.suppress_loop_stop(0x3_0002);
+            assert_rebuild_agrees(&mut jit, &format!("{backend:?}, compiled in the order {order:x?}"));
+        }
+    }
+}
+
 /// The structured random programs with exact timing on both backends, under no cap, under moving
 /// event caps and under step limits from 1 up: side exits, native loops, region edges, chains,
 /// calls and returns. Every run's outcome and the CPU after it are the same on both backends, and
