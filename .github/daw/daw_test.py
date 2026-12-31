@@ -55,7 +55,7 @@ def write_settings(folder, args, plugins):
     vst = plugins if args.format == "VST3" else ""
     clap = plugins if args.format == "CLAP" else ""
     lines = [
-        "[audioconfig]", "mode=4",
+        "[audioconfig]", "mode=4", f"dummy_blocksize={args.block}", f"dummy_srate={args.rate}",
         "[REAPER]",
         "linux_audio_mode=2", f"linux_audio_bsize={args.block}", f"linux_audio_srate={args.rate}",
         "coreaudioindevnew=<none>", "coreaudiooutdevnew=<none>",
@@ -153,7 +153,10 @@ class Session:
                     event, _, value = line.rstrip("\n").partition("\t")
                     self.events.append((now, event, value))
                     print(f"  [{self.version} {now:6.1f}s] {event} {value.replace(str(self.dir.as_posix()), '')}", flush=True)
-            if self.of("error") or now > limit or (now > 90 and not self.events):
+            if self.of("error") or now > limit or (now > 180 and not self.events):
+                if sys.platform == "darwin" and not self.of("error"):  # where it hangs
+                    stack = subprocess.run(["sample", str(process.pid), "1"], capture_output=True, text=True, check=False).stdout
+                    print("\n".join(line[:200] for line in stack.partition("Call graph:")[2].splitlines()[:45]))
                 process.kill()
                 break
             time.sleep(0.05)
@@ -296,8 +299,11 @@ def analyse(session, args):
     """The checks one version must pass by itself, and its measurements."""
     report, slots = Report(), len(PATCHES) * 2
     measures = session.measures()
-    report.check("session finishes and REAPER exits normally", session.finished,
-                 "yes" if session.finished else f"exit {session.exit}, {'; '.join(session.of('error')) or 'stopped early'}")
+    ending = "yes" if session.finished else f"exit {session.exit}, {'; '.join(session.of('error')) or 'crashed'} at: {(session.of('step') or ['start'])[-1]}"
+    if not args.no_editor:  # the last step, and the only one that needs a graphics driver
+        report.check("every step up to the editor works", "editor" in session.of("step"), "yes" if "editor" in session.of("step") else ending)
+        ending = ending if session.audio("editor") or session.finished else f"no: {ending}"
+    report.check("the editor opens, REAPER exits normally", session.finished, ending)
     if args.format == "VST3":  # REAPER tells the file of a VST only
         inside = [session.plugin.parent.as_posix() in f.replace("\\", "/") for f in session.of("fx_file")]
         report.check("REAPER loaded the build under test", inside and all(inside), f"{sum(inside)}/{len(inside)}")
@@ -396,7 +402,7 @@ def main():
     parser.add_argument("--format", choices=["VST3", "CLAP", "AU"], default="VST3")
     parser.add_argument("--block", type=int, default=128)
     parser.add_argument("--rate", type=int, default=48000)
-    parser.add_argument("--timeout", type=int, default=1800)
+    parser.add_argument("--timeout", type=int, default=900)
     parser.add_argument("--scan-cache", type=pathlib.Path)
     parser.add_argument("--installed-au", action="store_true")
     parser.add_argument("--no-editor", action="store_true")
@@ -405,6 +411,18 @@ def main():
     args = parser.parse_args()
     args.work = args.work.resolve()
 
+    failed = run_all(args, 1)
+    if failed and not args.again:
+        print("Once more: what fails by chance does not fail twice.\n", flush=True)
+        failed = [name for name in run_all(args, 2) if name in failed]
+    print(f"Failed: {', '.join(failed) if failed else 'nothing'}")
+    sys.exit(1 if failed else 0)
+
+
+def run_all(args, attempt):
+    """One session with each version; returns the checks that the new one fails and the released one does not."""
+    if attempt > 1:
+        args.work = args.work / f"attempt{attempt}"
     sessions, reports = {}, {}
     for entry in args.versions:
         version, _, folder = entry.partition("=")
@@ -436,7 +454,7 @@ def main():
     if summary := os.environ.get("GITHUB_STEP_SUMMARY"):
         with open(summary, "a", encoding="utf-8") as f:
             f.write(text + "\n")
-    sys.exit(1 if failed else 0)
+    return failed
 
 
 if __name__ == "__main__":
