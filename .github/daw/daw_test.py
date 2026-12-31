@@ -153,7 +153,11 @@ class Session:
                     event, _, value = line.rstrip("\n").partition("\t")
                     self.events.append((now, event, value))
                     print(f"  [{self.version} {now:6.1f}s] {event} {value.replace(str(self.dir.as_posix()), '')}", flush=True)
-            if self.of("error") or now > limit or (now > 180 and not self.events):
+            # Only the first start of the synth is long; after any other event the next one comes soon.
+            patience = limit if self.events and self.events[-1][2].startswith("insert_seconds") else 150
+            silent = now - (self.events[-1][0] if self.events else 0)
+            if self.of("error") or now > limit or silent > patience:
+                self.hung = not self.of("error")
                 if sys.platform == "darwin" and not self.of("error"):  # where it hangs
                     stack = subprocess.run(["sample", str(process.pid), "1"], capture_output=True, text=True, check=False).stdout
                     print("\n".join(line[:200] for line in stack.partition("Call graph:")[2].splitlines()[:45]))
@@ -284,6 +288,10 @@ def total_gaps(session, name, slots):
     return count, ms
 
 
+def hung(session):
+    return getattr(session, "hung", False)
+
+
 class Report:
     def __init__(self):
         self.rows, self.checks = [], []
@@ -299,7 +307,7 @@ def analyse(session, args):
     """The checks one version must pass by itself, and its measurements."""
     report, slots = Report(), len(PATCHES) * 2
     measures = session.measures()
-    ending = "yes" if session.finished else f"exit {session.exit}, {'; '.join(session.of('error')) or 'crashed'} at: {(session.of('step') or ['start'])[-1]}"
+    ending = "yes" if session.finished else f"exit {session.exit}, {'; '.join(session.of('error')) or ('hangs' if hung(session) else 'crashed')} at: {(session.of('step') or ['start'])[-1]}"
     if not args.no_editor:  # the last step, and the only one that needs a graphics driver
         report.check("every step up to the editor works", "editor" in session.of("step"), "yes" if "editor" in session.of("step") else ending)
         ending = ending if session.audio("editor") or session.finished else f"no: {ending}"
