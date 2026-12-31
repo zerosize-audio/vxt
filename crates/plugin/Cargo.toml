@@ -38,9 +38,16 @@ log = "0.4"
 nih_plug = { git = "https://github.com/robbert-vdh/nih-plug", rev = "de421011f41a6d10fc8c7a6084e4f4dee0143683", default-features = false, features = ["vst3", "standalone", "assert_process_allocs"] }
 vxt-engine = { path = "../engine" }
 nih_plug_egui = { git = "https://github.com/robbert-vdh/nih-plug", rev = "de421011f41a6d10fc8c7a6084e4f4dee0143683" }
-# The Zerosize Audio UI kit: every control the editors draw. Pinned to a commit of its main.
-zerosize-ui = { git = "https://github.com/zerosize-audio/ui", rev = "c996312e777ed5dc7e2ca0263ea841b3bcb38e4a" }
+# The Zerosize Audio UI kit: every control the editors draw. Cargo.lock has the commit. The XMOD page draws with the same
+# copy, so both must name the branch.
+zerosize-ui = { git = "https://github.com/zerosize-audio/ui", branch = "main" }
+# XMOD: modulation between all synths that run on this computer. Needs libclang to build.
+zerosize-xmod = { git = "https://github.com/zerosize-audio/mod.git", branch = "main" }
+zerosize-xmod-link = { git = "https://github.com/zerosize-audio/mod.git", branch = "main" }
+zerosize-xmod-ui = { git = "https://github.com/zerosize-audio/mod.git", branch = "main" }
 rfd = "0.15"
+# rfd's file dialogs, without the ways they can take the host down on macOS.
+zerosize-dialog = { git = "https://github.com/zerosize-audio/ui", rev = "30f02211a15aecdfe0c393cf6c44730598fdbfe5" }
 rubato = "5.1"
 audioadapter-buffers = "5.2"
 # The version epaint already uses; rasterises the chassis labels (src/skin/chassis.rs).
@@ -65,6 +72,8 @@ clap-wrapper = { version = "0.18.0", default-features = false, features = ["auv2
 windows-sys = { version = "0.61", optional = true, features = ["Win32_Foundation", "Win32_System_Threading", "Win32_System_Diagnostics_ToolHelp"] }
 
 [dev-dependencies]
+# The emulated machine by itself, for the XMOD conformance test.
+machine = { path = "../machine" }
 # The fork nih-plug uses, so the guard nih-plug installs as the global allocator is the one these tests check.
 assert_no_alloc = { git = "https://github.com/robbert-vdh/rust-assert-no-alloc.git", branch = "feature/nested-permit-forbid" }
 # Writes the PNG previews of the unit tests and the ignored visual-check tests.

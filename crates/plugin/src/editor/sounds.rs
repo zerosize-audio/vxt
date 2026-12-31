@@ -1195,7 +1195,7 @@ fn samples_row(ui: &mut egui::Ui, state: &mut State, busy: bool, vsynth: bool, c
             if button(ui, "LOAD SAMPLES\u{2026}", !busy && vsynth) {
                 state.sounds.open(Dialog::LoadSamples, || {
                     Box::pin(
-                        rfd::AsyncFileDialog::new()
+                        zerosize_dialog::AsyncFileDialog::new()
                             .set_title("Load samples (WAV or AIFF; select several to load them all)")
                             .add_filter("Audio (.wav, .aif, .aiff)", &["wav", "WAV", "aif", "AIF", "aiff", "AIFF"])
                             .pick_files(),
@@ -1333,7 +1333,7 @@ fn preset_row(ui: &mut egui::Ui, state: &mut State, busy: bool, vsynth: bool) {
                 match choice {
                     SaveChoice::Folder => state.sounds.open(Dialog::SavePreset, move || {
                         Box::pin(async move {
-                            rfd::AsyncFileDialog::new()
+                            zerosize_dialog::AsyncFileDialog::new()
                                 .set_title("Save the preset as a folder (the patch and its samples)")
                                 .set_file_name(format!("{name}.prj"))
                                 .save_file()
@@ -1343,7 +1343,7 @@ fn preset_row(ui: &mut egui::Ui, state: &mut State, busy: bool, vsynth: bool) {
                     }),
                     SaveChoice::File => state.sounds.open(Dialog::SavePatchFile, move || {
                         Box::pin(async move {
-                            rfd::AsyncFileDialog::new()
+                            zerosize_dialog::AsyncFileDialog::new()
                                 .set_title("Save the preset as a .p00 file (the patch only, no samples)")
                                 .set_file_name(format!("{numbered}.p00"))
                                 .add_filter("V-Synth patch (.p00)", &["p00", "P00"])
@@ -1369,7 +1369,7 @@ fn preset_row(ui: &mut egui::Ui, state: &mut State, busy: bool, vsynth: bool) {
                 match choice {
                     LoadChoice::Folder => state.sounds.open(Dialog::LoadPresetFolder { slot }, || {
                         Box::pin(async move {
-                            rfd::AsyncFileDialog::new()
+                            zerosize_dialog::AsyncFileDialog::new()
                                 .set_title("Load a preset folder (.prj)")
                                 .pick_folder()
                                 .await
@@ -1378,7 +1378,7 @@ fn preset_row(ui: &mut egui::Ui, state: &mut State, busy: bool, vsynth: bool) {
                     }),
                     LoadChoice::File => state.sounds.open(Dialog::LoadPreset { slot }, || {
                         Box::pin(async move {
-                            rfd::AsyncFileDialog::new()
+                            zerosize_dialog::AsyncFileDialog::new()
                                 .set_title("Load a preset (.p00; the samples in its folder come with it)")
                                 .add_filter("V-Synth patch (.p00)", &["p00", "P00"])
                                 .pick_file()
@@ -1414,7 +1414,7 @@ fn project_row(ui: &mut egui::Ui, state: &mut State, busy: bool, vsynth: bool) {
             if button(ui, "SAVE PROJECT\u{2026}", !busy && vsynth) {
                 state.sounds.open(Dialog::SaveProject, || {
                     Box::pin(async move {
-                        rfd::AsyncFileDialog::new()
+                        zerosize_dialog::AsyncFileDialog::new()
                             .set_title("Save the whole project as a folder (512 patches and the samples)")
                             .set_file_name("Project.prj")
                             .save_file()
@@ -1427,7 +1427,7 @@ fn project_row(ui: &mut egui::Ui, state: &mut State, busy: bool, vsynth: bool) {
             if button(ui, "LOAD PROJECT\u{2026}", !busy && vsynth) {
                 state.sounds.open(Dialog::LoadProject, || {
                     Box::pin(async move {
-                        rfd::AsyncFileDialog::new()
+                        zerosize_dialog::AsyncFileDialog::new()
                             .set_title("Load a project folder (.prj)")
                             .pick_folder()
                             .await
@@ -1479,7 +1479,7 @@ fn card_row(ui: &mut egui::Ui, state: &mut State, busy: bool, card: &CardStatus)
             if button(ui, "CHOOSE\u{2026}", !busy) {
                 state.sounds.open(Dialog::ChooseCard, || {
                     Box::pin(async move {
-                        rfd::AsyncFileDialog::new()
+                        zerosize_dialog::AsyncFileDialog::new()
                             .set_title("Choose a card image file")
                             .add_filter("Card image (.img)", &["img", "IMG"])
                             .pick_file()
@@ -1505,7 +1505,7 @@ fn card_row(ui: &mut egui::Ui, state: &mut State, busy: bool, card: &CardStatus)
                     let size_bytes = CARD_SIZES[state.sounds.new_card.unwrap_or(DEFAULT_CARD_SIZE)].0;
                     state.sounds.open(Dialog::NewCard { size_bytes }, || {
                         Box::pin(async move {
-                            rfd::AsyncFileDialog::new()
+                            zerosize_dialog::AsyncFileDialog::new()
                                 .set_title("Save the new card image file")
                                 .set_file_name("V-Synth Card.img")
                                 .save_file()

@@ -603,6 +603,38 @@ mod tests {
         assert!(leads[150..].iter().all(|&l| l <= bound), "lead after the port switch: {:?}", leads.iter().max());
     }
 
+    /// An offline export at 48 kHz, fed by a worker that pushes in small bursts, takes every frame:
+    /// the converter's pulls wait for the worker, so the port never runs dry.
+    #[test]
+    #[allow(clippy::cast_precision_loss, reason = "a test signal")]
+    fn an_offline_render_at_48k_from_a_slow_worker_has_no_underrun() {
+        let (mut port, mut tx) = AudioPort::detached(64);
+        port.set_offline(true);
+        let worker = std::thread::spawn(move || {
+            for burst in 0..125u32 {
+                for i in 0..32u32 {
+                    let frame = [((burst * 32 + i) as f32 * 0.05).sin() * 0.5, 0.25];
+                    while tx.push(frame).is_err() {
+                        if tx.is_abandoned() {
+                            return;
+                        }
+                        std::thread::sleep(std::time::Duration::from_micros(50));
+                    }
+                }
+                std::thread::sleep(std::time::Duration::from_micros(500));
+            }
+        });
+        let mut r = HostResampler::new(48_000.0, 512).expect("48 kHz ratio");
+        let mut out = vec![[0.0f32; 2]; 480];
+        for _ in 0..4 {
+            r.render(&mut port, &mut out);
+        }
+        assert_eq!(r.missing, 0, "the offline render waited for every engine frame: no pull came back short");
+        assert!(out.iter().any(|f| f[0].abs() > 0.01), "the output carries the signal");
+        drop(port);
+        worker.join().expect("worker");
+    }
+
     #[test]
     #[allow(clippy::cast_precision_loss, reason = "a test signal")]
     fn input_resampler_push_does_not_allocate() {

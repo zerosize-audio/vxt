@@ -76,6 +76,18 @@ Where to find the setting in each host:
 - **Cubase:** activate the instrument's side-chain bus. Route MIDI to the FX.
 - **Reaper:** route a track to channels 3/4 of the instrument's track. Send MIDI to the FX track.
 
+## XMOD
+
+The XMOD page connects VXT to every other synth with [XMOD](https://github.com/zerosize-audio/mod) that runs on the same computer, also in another DAW, and to other instances of VXT. The page shows them all, with everything that each one sends and takes.
+
+Press **+ ROUTE** to connect a source to a destination. What arrives is added to the patch's own value and never written to the patch.
+
+- **VXT sends** both oscillators, five LFOs, 13 envelopes and its output. LFOs and envelopes are those of the voice that was played last.
+- **VXT takes** modulation at every destination of the synth's own matrix. Pitch, pulse width and time, formant and fat, level, amp, pan, the three effect sends and the cutoff and resonance of the TVFs follow at audio rate. The others, such as envelope times and LFO rates, move about 90 times per second.
+- **EXT IN** takes audio, for an oscillator that is set to ExtIn.
+
+Routes are saved with the project. C1, C2, Pad X and Pad Y are sources for all synths. Modulation of the voices needs OS 2.02; with another version, VXT still sends its output and takes EXT IN. The LCD skin has no XMOD page, but the routes work there too.
+
 ## Samples, presets and projects
 
 SETUP → SOUNDS loads your own samples, saves and loads presets and projects, and handles the PC card:

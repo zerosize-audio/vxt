@@ -305,6 +305,7 @@ mod tests {
             preset: crate::preset::PresetField::new(std::sync::Arc::clone(&hub)),
             work_copy: crate::work_copy::WorkCopyField::new(std::sync::Arc::clone(&hub)),
             card_work: crate::card_work::CardWorkField::new(std::sync::Arc::clone(&hub)),
+            xmod: crate::xmod::Seat::default(),
             settings: crate::settings::Global::default(),
         };
         State::new(hub, std::sync::Arc::new(params))

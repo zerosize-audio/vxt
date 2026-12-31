@@ -1,7 +1,7 @@
 //! Render a scripted MIDI session offline and hash the audio, to compare two builds bit for bit.
 //!
 //! ```text
-//! cargo run --release -p vxt-engine --example det_render -- <package.zip> <cache-dir> <seconds> [--no-jit] [--jit-sync] [--block-timing] [--hot N] [--pace] [--warm] [--wav out.wav]
+//! cargo run --release -p vxt-engine --example det_render -- <package.zip> <cache-dir> <seconds> [--no-jit] [--jit-sync] [--block-timing] [--hot N] [--pace] [--warm] [--voice-mod] [--wav out.wav]
 //! ```
 //!
 //! Loads the cached play snapshot (the engine must have booted this package once), then runs the
@@ -83,13 +83,13 @@ fn warm_keys(cache_dir: &Path, hash: &str) -> Vec<(u32, sh4_jit::Key)> {
 fn main() {
     let raw: Vec<String> = std::env::args().skip(1).collect();
     if raw.len() < 3 {
-        eprintln!("usage: det_render <package.zip> <cache-dir> <seconds> [--no-jit] [--jit-sync] [--block-timing] [--hot N] [--pace] [--warm] [--wav out.wav]");
+        eprintln!("usage: det_render <package.zip> <cache-dir> <seconds> [--no-jit] [--jit-sync] [--block-timing] [--hot N] [--pace] [--warm] [--voice-mod] [--wav out.wav]");
         std::process::exit(2);
     }
     let (package, cache_dir, total): (&str, &str, f64) = (&raw[0], &raw[1], raw[2].parse().expect("seconds"));
     let mut opts = Options::default();
     let mut wav: Option<String> = None;
-    let (mut pace, mut warm, mut block) = (false, false, false);
+    let (mut pace, mut warm, mut block, mut voice_mod) = (false, false, false, false);
     let mut i = 3;
     while i < raw.len() {
         match raw[i].as_str() {
@@ -102,6 +102,7 @@ fn main() {
             "--pace" => pace = true,
             "--block-timing" => block = true,
             "--warm" => warm = true,
+            "--voice-mod" => voice_mod = true,
             "--wav" => {
                 i += 1;
                 wav = Some(raw[i].clone());
@@ -117,6 +118,7 @@ fn main() {
     m.idle_skip = opts.idle_skip;
     m.idle_profile = false;
     m.set_block_timing(block);
+    m.set_voice_mod(voice_mod);
     if opts.jit {
         m.enable_jit().expect("jit");
         m.set_jit_async(opts.jit_async).expect("async jit");

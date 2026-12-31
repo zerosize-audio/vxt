@@ -591,18 +591,22 @@ pub(crate) fn screen_area(ui: &mut egui::Ui, state: &mut State, snap: &Snapshot,
     // (no editor's navigation line names it).
     let mut setup_body = None;
     let mut setup_titled = false;
+    // Where the XMOD page goes, when it is the screen's page.
+    let mut xmod_body = None;
     match &loading {
         None if use_native_hd && state.card == CardMode::VSynth => {
             let painted_3d = bg3d_frame(ui, state, rect);
             let (actions, body) = native_ui::draw(ui, rect, &mut state.native_ui, state.catalog.as_deref(), !painted_3d, state.setup_open);
             native_actions = actions;
             setup_body = state.setup_open.then_some(body);
+            xmod_body = on_xmod(state).then_some(body);
         }
         None if use_native_hd => {
             let painted_3d = bg3d_frame(ui, state, rect);
             let (actions, body) = native_ui::card::draw(ui, rect, &mut state.card_ui, !painted_3d, state.setup_open);
             native_actions = actions;
             setup_body = state.setup_open.then_some(body);
+            xmod_body = on_xmod(state).then_some(body);
         }
         _ if setup_page_on_hd => {
             // Over the loading view or the firmware's LCD: an opaque page under the floating keys.
@@ -625,9 +629,22 @@ pub(crate) fn screen_area(ui: &mut egui::Ui, state: &mut State, snap: &Snapshot,
     // The editor's actions belong to the screen it drew this frame: they go out before the page can
     // change the card or the skin.
     dispatch(state, native_actions);
+    if let Some(body) = xmod_body {
+        state.params.xmod.show(ui, body);
+    }
     if let Some(body) = setup_body {
         setup_page(ui, state, snap, body, setup_titled);
     }
+}
+
+/// Whether the shown HD editor is on its XMOD page.
+fn on_xmod(state: &State) -> bool {
+    let page = match state.card {
+        CardMode::VSynth => return !state.setup_open && state.native_ui.page == native_ui::Page::Xmod,
+        CardMode::Vc1 => state.card_ui.vc1.page,
+        CardMode::Vc2 => state.card_ui.vc2.page,
+    };
+    !state.setup_open && page == native_ui::card::XMOD_PAGE
 }
 
 /// SETUP's sections as the HD screen's page: a scrolling column in `body`, the width of the page.
@@ -742,7 +759,7 @@ fn bg_view(state: &State) -> BgView {
         native_ui::Page::Filter => BgView::Filter,
         native_ui::Page::Amp => BgView::Amp,
         native_ui::Page::Fx => BgView::Fx,
-        native_ui::Page::Matrix | native_ui::Page::Arp => BgView::Matrix,
+        native_ui::Page::Matrix | native_ui::Page::Xmod | native_ui::Page::Arp => BgView::Matrix,
     }
 }
 
@@ -1457,7 +1474,7 @@ fn adc_section(ui: &mut egui::Ui, state: &mut State) {
 fn start_choose_package(state: &mut State) {
     open_dialog(&state.pending_pick, || {
         Box::pin(
-            rfd::AsyncFileDialog::new()
+            zerosize_dialog::AsyncFileDialog::new()
                 .set_title("Choose your V-Synth XT OS package")
                 .add_filter("V-Synth OS package (ZIP)", &["zip"])
                 .pick_file(),
@@ -1818,6 +1835,7 @@ mod tests {
             preset: crate::preset::PresetField::new(Arc::clone(&hub)),
             work_copy: crate::work_copy::WorkCopyField::new(Arc::clone(&hub)),
             card_work: crate::card_work::CardWorkField::new(Arc::clone(&hub)),
+            xmod: crate::xmod::Seat::default(),
             settings: crate::settings::Global::default(),
         };
         State::new(hub, Arc::new(params))
@@ -1953,6 +1971,7 @@ mod tests {
             preset: crate::preset::PresetField::new(Arc::clone(&hub)),
             work_copy: crate::work_copy::WorkCopyField::new(Arc::clone(&hub)),
             card_work: crate::card_work::CardWorkField::new(Arc::clone(&hub)),
+            xmod: crate::xmod::Seat::default(),
             settings: crate::settings::Global::default(),
         });
         let inner = ReportsState(Arc::clone(&params.editor_state));
@@ -2243,6 +2262,7 @@ mod tests {
             preset: crate::preset::PresetField::new(Arc::clone(&hub)),
             work_copy: crate::work_copy::WorkCopyField::new(Arc::clone(&hub)),
             card_work: crate::card_work::CardWorkField::new(Arc::clone(&hub)),
+            xmod: crate::xmod::Seat::default(),
             settings: crate::settings::Global::default(),
         };
         let s = State::new(hub, Arc::new(params));

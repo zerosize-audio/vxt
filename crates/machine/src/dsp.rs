@@ -225,6 +225,14 @@ fn native_chip(background: bool) -> NativeEsp {
 
 /// Most external audio input frames held at once. Older frames are dropped beyond this.
 const EXT_FIFO_LIMIT: usize = 8192;
+/// Most frames of [`Dsp::mix_ext_audio`] held at once, 6 ms.
+const EXT_MIX_LIMIT: usize = 256;
+
+/// The external input of the next frame, silence where there is none.
+fn next_ext(input: &mut VecDeque<[i32; 2]>, mix: &mut VecDeque<i32>) -> [i32; 2] {
+    let mix = mix.pop_front().unwrap_or(0);
+    input.pop_front().unwrap_or([0, 0]).map(|x| x.saturating_add(mix))
+}
 
 /// The DSP chip, its frame count and the audio FIFOs between the board's DMA and the chip.
 pub struct Dsp {
@@ -236,6 +244,8 @@ pub struct Dsp {
     /// External stereo audio input frames (`[left, right]`, 24-bit left-justified in `i32`),
     /// written to ESP GRAM `0x10`/`0x12` (Analog In L/R) before each frame sync. Transient.
     ext_in_frames: VecDeque<[i32; 2]>,
+    /// Audio of other synths, one sample per frame, that is added to the external input. Transient.
+    ext_mix: VecDeque<i32>,
     /// Set once external audio has been pushed (cleared by [`Dsp::clear_ext_audio`]). Until then
     /// GRAM `0x10`/`0x12` are left to the program, as before external input existed. Transient.
     ext_active: bool,
@@ -289,6 +299,7 @@ impl Dsp {
             frames,
             in_words,
             ext_in_frames: VecDeque::with_capacity(EXT_FIFO_LIMIT),
+            ext_mix: VecDeque::with_capacity(EXT_MIX_LIMIT),
             ext_active: false,
             out_words,
             capture: Vec::new(),
@@ -370,6 +381,16 @@ impl Dsp {
         self.ext_active = true;
     }
 
+    /// Queue mono audio to be added to both sides of the external input, one sample per frame. It is a queue of
+    /// its own, so it needs no input from the host and does not move it.
+    pub fn mix_ext_audio(&mut self, samples: impl IntoIterator<Item = i32>) {
+        self.ext_mix.extend(samples);
+        while self.ext_mix.len() > EXT_MIX_LIMIT {
+            self.ext_mix.pop_front();
+        }
+        self.ext_active = true;
+    }
+
     /// Number of external audio input frames queued and not yet consumed by the DSP.
     #[must_use]
     pub fn ext_audio_backlog(&self) -> usize {
@@ -388,6 +409,7 @@ impl Dsp {
     /// Clear any queued external audio input frames.
     pub fn clear_ext_audio(&mut self) {
         self.ext_in_frames.clear();
+        self.ext_mix.clear();
         self.ext_active = false;
     }
 
@@ -483,7 +505,7 @@ impl Dsp {
     /// optional external stereo inputs), syncs, captures stereo/tap outputs, and drains DINT edges
     /// in a single FFI call without touching the input/output FIFOs.
     pub(crate) fn run_audio_frame_direct(&mut self, in_words: &[i32; 8]) -> [i32; 8] {
-        let ext = if self.ext_active { Some(self.ext_in_frames.pop_front().unwrap_or([0, 0])) } else { None };
+        let ext = if self.ext_active { Some(next_ext(&mut self.ext_in_frames, &mut self.ext_mix)) } else { None };
         let start = self.time_program.then(std::time::Instant::now);
         let (dac_outs, dma_outs, edges, falls) = match &mut self.chip {
             Chip::Native(c) => c.run_audio_frame(FRAME_CLOCKS, Some(in_words), ext.as_ref()),
@@ -535,7 +557,7 @@ impl Dsp {
         let mut ext = [[0i32; 2]; MAX_BATCH];
         if self.ext_active {
             for e in &mut ext[..n] {
-                *e = self.ext_in_frames.pop_front().unwrap_or([0, 0]);
+                *e = next_ext(&mut self.ext_in_frames, &mut self.ext_mix);
             }
         }
         let ext = self.ext_active.then_some(&ext[..n]);
@@ -588,7 +610,7 @@ impl Dsp {
         // Only once external audio is connected: an underrun then reads as silence (0), not as a
         // held sample.
         if self.ext_active {
-            let ext = self.ext_in_frames.pop_front().unwrap_or([0, 0]);
+            let ext = next_ext(&mut self.ext_in_frames, &mut self.ext_mix);
             self.chip.write_gram(ext[0] >> 8, EXT_INPUT_OFFSETS[0]);
             self.chip.write_gram(ext[1] >> 8, EXT_INPUT_OFFSETS[1]);
         }

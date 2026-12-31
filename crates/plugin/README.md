@@ -92,6 +92,10 @@ useful to check start-up and logging only.
   buffer and sounds exactly the reported latency later.
 - The first note played in each process takes about 2 s to sound, while the emulated CPU JIT-compiles
   the code path that the note uses. This happens once per process. The JIT cache is not saved.
+- XMOD (`src/xmod.rs`): the synth takes its place in the studio when the host first initialises it. The engine's
+  worker exchanges signals with the other synths once per chunk (`vxt_engine::patchbay`), and the audio thread only
+  tells it where the song is. `src/xmod/ports.rs` lists every parameter of the synth: a new field in `synth_state`
+  doesn't compile until it is listed there. `src/xmod/ids.txt` holds the names that projects store.
 - MIDI in: note on/off, poly and channel pressure, CC, pitch bend and program change, on channel 1 to 16.
 - MIDI is never dropped on the plugin side. `process()` queues every message in `midi::Relay`, a
   pre-sized FIFO on the audio thread, and hands it to the engine port in order. When the engine refuses

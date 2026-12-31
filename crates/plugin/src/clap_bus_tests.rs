@@ -8,6 +8,7 @@ use std::sync::Arc;
 
 use clap_sys::audio_buffer::clap_audio_buffer;
 use clap_sys::events::{clap_event_header, clap_input_events, clap_output_events};
+use clap_sys::ext::render::{clap_plugin_render, CLAP_EXT_RENDER, CLAP_RENDER_OFFLINE, CLAP_RENDER_REALTIME};
 use clap_sys::host::clap_host;
 use clap_sys::plugin::clap_plugin;
 use clap_sys::process::{CLAP_PROCESS_ERROR, clap_process};
@@ -19,8 +20,13 @@ use crate::kind::{Instrument, Kind as _};
 
 const FRAMES: u32 = 64;
 
+/// What the probe writes for the processing mode it sees.
+const REALTIME: f32 = 0.25;
+const OFFLINE: f32 = 0.75;
+
 /// A stand-in plugin with the instrument's audio layouts. Its first output sample is the first
-/// sidechain sample the wrapper hands it, so the test sees which sidechain it got.
+/// sidechain sample the wrapper hands it, so the test sees which sidechain it got, and the first of
+/// its right channel is the processing mode.
 #[derive(Default)]
 struct Probe {
     params: Arc<ProbeParams>,
@@ -47,10 +53,15 @@ impl Plugin for Probe {
         &mut self,
         buffer: &mut Buffer,
         aux: &mut AuxiliaryBuffers,
-        _context: &mut impl ProcessContext<Self>,
+        context: &mut impl ProcessContext<Self>,
     ) -> ProcessStatus {
         let side = aux.inputs.first_mut().map_or(f32::NAN, |b| b.as_slice()[0][0]);
         buffer.as_slice()[0][0] = side;
+        buffer.as_slice()[1][0] = match context.process_mode() {
+            ProcessMode::Realtime => REALTIME,
+            ProcessMode::Buffered => f32::NAN,
+            ProcessMode::Offline => OFFLINE,
+        };
         ProcessStatus::Normal
     }
 }
@@ -61,6 +72,22 @@ impl ClapPlugin for Probe {
     const CLAP_MANUAL_URL: Option<&'static str> = None;
     const CLAP_SUPPORT_URL: Option<&'static str> = None;
     const CLAP_FEATURES: &'static [ClapFeature] = &[ClapFeature::Instrument];
+}
+
+/// The host the tests present: no extensions, and no-op callbacks.
+fn test_host() -> clap_host {
+    clap_host {
+        clap_version: CLAP_VERSION,
+        host_data: ptr::null_mut(),
+        name: c"bus test".as_ptr(),
+        vendor: c"vxt".as_ptr(),
+        url: c"".as_ptr(),
+        version: c"1".as_ptr(),
+        get_extension: Some(host_get_extension),
+        request_restart: Some(host_request),
+        request_process: Some(host_request),
+        request_callback: Some(host_request),
+    }
 }
 
 unsafe extern "C" fn host_get_extension(_host: *const clap_host, _id: *const c_char) -> *const c_void {
@@ -105,18 +132,7 @@ impl Bus {
 /// sidechain filled with `side`, and the first `inputs_passed` of the two are passed. Returns the
 /// probe's first output sample: the first sidechain sample it was given.
 fn first_sidechain_sample(inputs_passed: u32, side: f32) -> f32 {
-    let host = clap_host {
-        clap_version: CLAP_VERSION,
-        host_data: ptr::null_mut(),
-        name: c"bus test".as_ptr(),
-        vendor: c"vxt".as_ptr(),
-        url: c"".as_ptr(),
-        version: c"1".as_ptr(),
-        get_extension: Some(host_get_extension),
-        request_restart: Some(host_request),
-        request_process: Some(host_request),
-        request_callback: Some(host_request),
-    };
+    let host = test_host();
     let (mut main, mut sidechain, mut out) = (Bus::filled(0.0), Bus::filled(side), Bus::filled(0.0));
     let inputs = [main.buffer(), sidechain.buffer()];
     let mut output = out.buffer();
@@ -160,4 +176,63 @@ fn a_host_that_passes_only_the_main_input_gives_a_silent_sidechain() {
 #[test]
 fn a_host_that_passes_both_inputs_gives_the_sidechain() {
     assert_eq!(first_sidechain_sample(2, 0.25), 0.25);
+}
+
+/// Runs one block through an active probe instance, with every input bus given and one output bus.
+/// Returns the processing mode the probe saw.
+///
+/// # Safety
+/// `plugin` must be an activated instance that is processing, and the buffers must stay alive for
+/// the call.
+unsafe fn run_block(plugin: *const clap_plugin, inputs: &mut [clap_audio_buffer], output: &mut clap_audio_buffer) -> f32 {
+    let in_events = clap_input_events { ctx: ptr::null_mut(), size: Some(no_events), get: Some(no_event) };
+    let out_events = clap_output_events { ctx: ptr::null_mut(), try_push: Some(push_event) };
+    let call = clap_process {
+        steady_time: 0,
+        frames_count: FRAMES,
+        transport: ptr::null(),
+        audio_inputs: inputs.as_ptr(),
+        audio_outputs: output,
+        audio_inputs_count: u32::try_from(inputs.len()).expect("a few buses"),
+        audio_outputs_count: 1,
+        in_events: &raw const in_events,
+        out_events: &raw const out_events,
+    };
+    // SAFETY: the caller guarantees an active instance and live buffers (see above).
+    let status = unsafe { (*plugin).process.unwrap()(plugin, &raw const call) };
+    assert_ne!(status, CLAP_PROCESS_ERROR, "process");
+    // SAFETY: the output bus has two channels of `FRAMES` samples, alive for the call.
+    unsafe { **output.data32.add(1) }
+}
+
+#[test]
+fn the_plugin_sees_the_render_mode_the_host_sets_without_a_new_activation() {
+    let host = test_host();
+    let (mut main, mut sidechain, mut out) = (Bus::filled(0.0), Bus::filled(0.0), Bus::filled(0.0));
+    let mut inputs = [main.buffer(), sidechain.buffer()];
+    let mut output = out.buffer();
+    // SAFETY: the same host calls, in the same order, as `first_sidechain_sample`: one instance on
+    // one thread, every pointer alive until `destroy`, which releases the `Arc` that `into_raw` leaked.
+    unsafe {
+        let wrapper = Wrapper::<Probe>::new(&raw const host);
+        let plugin: *const clap_plugin = (*Arc::into_raw(wrapper)).clap_plugin.as_ptr();
+        let p = &*plugin;
+        assert!(p.init.unwrap()(plugin), "init");
+        assert!(p.activate.unwrap()(plugin, 48_000.0, 1, FRAMES), "activate");
+        assert!(p.start_processing.unwrap()(plugin), "start_processing");
+
+        assert_eq!(run_block(plugin, &mut inputs, &mut output), REALTIME, "a new instance renders in realtime");
+
+        let render = p.get_extension.unwrap()(plugin, CLAP_EXT_RENDER.as_ptr()).cast::<clap_plugin_render>();
+        assert!(!render.is_null(), "the render extension is offered");
+        assert!((*render).set.unwrap()(plugin, CLAP_RENDER_OFFLINE), "the host sets offline");
+        assert_eq!(run_block(plugin, &mut inputs, &mut output), OFFLINE, "the next block is offline");
+
+        assert!((*render).set.unwrap()(plugin, CLAP_RENDER_REALTIME), "the host sets realtime again");
+        assert_eq!(run_block(plugin, &mut inputs, &mut output), REALTIME, "and realtime again");
+
+        p.stop_processing.unwrap()(plugin);
+        p.deactivate.unwrap()(plugin);
+        p.destroy.unwrap()(plugin);
+    }
 }

@@ -55,7 +55,7 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             libasound2-dev libgl-dev libjack-dev \
             libx11-xcb-dev libxcb1-dev libxcb-dri2-0-dev libxcb-icccm4-dev libxcursor-dev \
-            libxkbcommon-dev libxcb-shape0-dev libxcb-xfixes0-dev libwayland-dev
+            libxkbcommon-dev libxcb-shape0-dev libxcb-xfixes0-dev libwayland-dev libclang-dev
           # samply samples through perf events.
           sudo sysctl kernel.perf_event_paranoid=1
 

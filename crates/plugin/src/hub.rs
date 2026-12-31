@@ -30,6 +30,7 @@ use std::time::{Duration, Instant};
 use vxt_engine::disk::{DiskRequest, DiskResult, DiskTarget};
 use vxt_engine::flow::{FlowRequest, FlowResult};
 use vxt_engine::p00::{PatchFile, PatchLoadResult};
+use vxt_engine::patchbay::PatchSlot;
 use vxt_engine::{
     AudioPort, CardFileResult, CardMode, CardStatus, Config, Engine, EngineHandle, LoadHold, LoadMute, Options,
     PanelInput, RestoreReport, StateRequester, Stats, Status, SynthCatalog, SynthState,
@@ -43,6 +44,7 @@ use crate::card_work::CardWorkState;
 use crate::preset::PresetState;
 use crate::state::SavedState;
 use crate::work_copy::{SampleStore, WorkCopyState};
+use crate::xmod::Seat;
 
 /// How long a deactivated plugin keeps its engine before the engine is stopped. A host that
 /// activates the instance again within this time gets the running engine back, without a boot.
@@ -290,6 +292,9 @@ pub struct Hub {
     /// random-patch mute it has no cap: it ends when the load ends, and every hold is dropped with
     /// the engine or thread that keeps it.
     load_mute: LoadMute,
+    /// The synth's place in XMOD, and the engine's end of its cables. Every engine this hub starts gets them in turn.
+    pub(crate) xmod: Seat,
+    patchbay: PatchSlot,
     /// Every helper thread this instance starts (refresher, park, flush, perf log, engine stops),
     /// joined by [`Hub::stop`]. See `helpers`.
     pub(crate) helpers: Helpers,
@@ -321,6 +326,7 @@ impl Default for Hub {
 impl Hub {
     #[must_use]
     pub fn new() -> Self {
+        let xmod = Seat::default();
         Self {
             slot: Mutex::new(Slot::default()),
             handoff: Mutex::new(Handoff::default()),
@@ -354,6 +360,8 @@ impl Hub {
             mute_begin_ns: AtomicU64::new(0),
             mute_acknowledged: AtomicBool::new(false),
             load_mute: LoadMute::new(),
+            patchbay: xmod.slot(),
+            xmod,
             helpers: Helpers::default(),
             #[cfg(test)]
             point: Mutex::new(None),
@@ -521,7 +529,7 @@ impl Hub {
             config::cache_dir()
         };
         let started = match cache {
-            Some(cache) => Self::start(package, card, &cache, restore, (self.fill_frames(), host_pull), pc_card, self.load_mute.clone()),
+            Some(cache) => Self::start(package, card, &cache, restore, (self.fill_frames(), host_pull), pc_card, (self.load_mute.clone(), self.patchbay.clone())),
             None => Err("no application support folder for the snapshot cache".to_owned()),
         };
         match started {
@@ -621,12 +629,12 @@ impl Hub {
         restore: Option<Vec<u8>>,
         (fill, host_pull_frames): (usize, usize),
         pc_card: Option<PathBuf>,
-        load_mute: LoadMute,
+        (load_mute, patchbay): (LoadMute, PatchSlot),
     ) -> Result<EngineHandle, String> {
         // `host_pull_frames`: the host's pull as last said (zero before `initialize`: no capture
         // pauses the new engine until the audio side says it).
         let options = Options { target_fill_frames: fill, host_pull_frames, ..Options::default() };
-        let config = Config { card, options, restore, pc_card, load_mute, ..Config::new(package, cache) };
+        let config = Config { card, options, restore, pc_card, load_mute, patchbay: Some(patchbay), ..Config::new(package, cache) };
         Engine::start(config).map_err(|e| format!("could not start the engine thread: {e}"))
     }
 
@@ -1607,6 +1615,7 @@ pub(crate) mod tests {
             preset: crate::preset::PresetField::new(Arc::clone(hub)),
             work_copy: crate::work_copy::WorkCopyField::new(Arc::clone(hub)),
             card_work: crate::card_work::CardWorkField::new(Arc::clone(hub)),
+            xmod: crate::xmod::Seat::default(),
             settings: crate::settings::Global::default(),
         }
     }
