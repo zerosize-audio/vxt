@@ -158,6 +158,12 @@ jobs:
             exit 1
           fi
 
+      # A file dialog must not take the DAW down, whatever macOS does with it.
+      - name: Open a file dialog in the Audio Unit
+        if: runner.os == 'macOS'
+        timeout-minutes: 10
+        run: .github/check_dialog.sh
+
       - name: Bundle
         if: runner.os != 'macOS'
         working-directory: crates/plugin
