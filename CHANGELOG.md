@@ -46,6 +46,7 @@ Each release's notes. The section of a version also goes into its GitHub release
 - An export faster than real time has no gaps.
 - An export started while a project loads waits for the synth.
 - Linux: the editor takes the keyboard when a text field opens.
+- Windows: typing a value, a name or a search works in the DAW, and its shortcuts work again when the field closes.
 - Linux: a plain click is no longer taken for an Alt-click.
 
 ## 0.3.1

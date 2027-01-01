@@ -647,9 +647,16 @@ where
         // On macOS, baseview's mouseDown does not call makeFirstResponder, so clicking back into
         // an embedded plugin view inside a DAW (e.g. REAPER's FX chain) leaves the host view as
         // firstResponder and drops all keystrokes. Claim firstResponder whenever a text field
-        // becomes active, and keep Windows' existing focus workaround as well. On Linux an
-        // embedded window gets no keys until it takes the input focus, so it does the same.
+        // becomes active. On Linux an embedded window gets no keys until it takes the input
+        // focus, so it does the same. On Windows too, and there the focus goes back to the host
+        // when the field closes, so that its shortcuts work again.
         let newly_wanted = wants_kb && !self.had_keyboard_input;
+        #[cfg(target_os = "windows")]
+        if newly_wanted {
+            window.begin_typing();
+        } else if !wants_kb && self.had_keyboard_input {
+            window.end_typing();
+        }
         self.had_keyboard_input = wants_kb;
         #[cfg(any(target_os = "macos", target_os = "linux"))]
         {
@@ -660,18 +667,10 @@ where
                 }
             }
         }
-        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-        let _ = newly_wanted;
-        // A temporary workaround for keyboard input not working sometimes in Windows.
-        // See https://github.com/BillyDM/egui-baseview/issues/20
-        #[cfg(all(target_os = "windows", feature = "windows_keyboard_workaround"))]
-        if !full_output.platform_output.events.is_empty() || wants_kb {
-            window.focus();
-        }
     }
 
     fn on_event(&mut self, window: &mut Window, event: Event) -> EventStatus {
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(target_os = "linux")]
         let _ = &window;
         match &event {
             baseview::Event::Mouse(event) => match event {
@@ -700,6 +699,11 @@ where
                             }
                             self.egui_input.events.push(egui::Event::WindowFocused(true));
                         }
+                    }
+                    // Back in the editor with the field still open, after the user went to another window.
+                    #[cfg(target_os = "windows")]
+                    if self.had_keyboard_input && !window.has_focus() {
+                        window.begin_typing();
                     }
 
                     if let Some(pos) = self.pointer_in_points() {

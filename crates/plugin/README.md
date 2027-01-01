@@ -216,6 +216,11 @@ The egui 0.37 port and the window sizing:
   kit's (`zerosize_ui::window`), so nothing here holds the pointer back.
 - `vendor/baseview/src/x11/window.rs`, `Cargo.toml`: `has_focus` and `focus` use `zerosize-x11`, and
   `vendor/egui-baseview` takes the keyboard when a text field becomes active on Linux as on macOS.
+- `vendor/baseview/src/win/typing.rs` (new), `src/win/window.rs`, `src/window.rs` (`begin_typing`,
+  `end_typing`), `vendor/egui-baseview/src/window.rs` (issue #15): on Windows an embedded window never took
+  the focus, so no key reached a text field. It takes the focus while a field is open, and a message hook
+  gives it its keys before the host's loop can use them. When the field closes, the focus goes back to the
+  window that had it. Keys with Alt stay with the host. `src/windows_typing_tests.rs` checks it with real windows.
 - `vendor/baseview/src/x11/keyboard.rs`: Alt, Num Lock and Meta are read from the X modifier masks. Upstream
   reads mouse button masks, so on Linux every release of the left button came with Alt held.
 - The `wgpu` renderer is not used and not built. Its texture upload follows egui 0.37, but its `wgpu`

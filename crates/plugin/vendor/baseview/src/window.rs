@@ -120,6 +120,19 @@ impl<'a> Window<'a> {
         self.window.focus()
     }
 
+    /// A text field opened: take the focus, and get this window's keys before the host does. Added by
+    /// vxt-plugin (see crates/plugin/README.md, issue #15).
+    #[cfg(target_os = "windows")]
+    pub fn begin_typing(&mut self) {
+        self.window.begin_typing();
+    }
+
+    /// The text field closed: give the focus back to the window that had it. Added by vxt-plugin.
+    #[cfg(target_os = "windows")]
+    pub fn end_typing(&mut self) {
+        self.window.end_typing();
+    }
+
     /// If provided, then an OpenGL context will be created for this window. You'll be able to
     /// access this context through [crate::Window::gl_context].
     #[cfg(feature = "opengl")]
