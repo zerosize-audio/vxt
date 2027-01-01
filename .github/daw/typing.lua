@@ -28,7 +28,16 @@ local function session()
     r.MIDI_InsertNote(take, false, false, from, r.MIDI_GetPPQPosFromProjTime(take, i * 0.25 + 0.2), 0, 60, 100, true)
   end
   r.MIDI_Sort(take)
-  if r.TrackFX_AddByName(track, job.fx, false, -1) < 0 then error("REAPER does not find " .. job.fx) end
+  local found
+  for _ = 1, 30 do
+    for _, name in ipairs({ job.fx, "VXT Emulator (Zerosize Audio)", "VXT Emulator" }) do
+      if not found and r.TrackFX_AddByName(track, name, false, -1) >= 0 then found = name end
+    end
+    if found then break end
+    wait(1)
+  end
+  if not found then error("REAPER does not find " .. job.fx) end
+  log("plugin", found)
   local output
   for i = 0, r.TrackFX_GetNumParams(track, 0) - 1 do
     local _, name = r.TrackFX_GetParamName(track, 0, i, "")

@@ -100,20 +100,25 @@ class Session:
         name, file = names(args.format, plugins)
         if not file.exists():
             sys.exit(f"{file} is missing")
+        if args.startup_script:  # REAPER 5: where its users have the plugin
+            shared = pathlib.Path(os.environ["CommonProgramFiles"]) / "VST3" / file.name
+            shutil.rmtree(shared, ignore_errors=True)
+            shutil.copytree(file, shared) if file.is_dir() else shutil.copy(file, shared)
         args.scan_cache, args.block, args.rate = None, 512, 48000
         write_settings(self.dir / "reaper", args, plugins)
         job = self.dir / "job.lua"
         job.write_text(f"return {{ out = {json.dumps(self.dir.as_posix())}, fx = {json.dumps(name)} }}\n", encoding="utf-8")
         home = self.dir / "home"
         home.mkdir()
-        env = os.environ | {"VXT_DAW_JOB": str(job), "VXT_PACKAGE": str(args.package.resolve()), "APPDATA": str(home), "NIH_LOG": str(self.dir / "plugin.log")}
+        env = os.environ | {"VXT_DAW_JOB": str(job), "VXT_PACKAGE": str(args.package.resolve()), "APPDATA": str(home)}
         script = ["-newinst", "-ignoreerrors", str(HERE / "typing.lua")]
         if args.startup_script:
             (self.dir / "reaper/Scripts").mkdir()
             shutil.copy(HERE / "typing.lua", self.dir / "reaper/Scripts/__startup.lua")
             script = []
         self.process = subprocess.Popen(
-            [args.reaper, "-nosplash", "-cfgfile", str(self.dir / "reaper/reaper.ini"), "-new", *script], env=env)
+            [args.reaper, "-nosplash", "-cfgfile", str(self.dir / "reaper/reaper.ini"), "-new", *script], env=env,
+            stderr=open(self.dir / "stderr.txt", "wb"))
 
     def events(self):
         path = self.dir / "events.txt"
@@ -258,6 +263,20 @@ class Session:
         self.space_plays("after the editor closed")
         self.ask_quit()
 
+    def report(self):
+        """What is known about a session that ended early."""
+        for line in (self.dir / "stderr.txt").read_text(errors="replace").splitlines()[:12]:
+            print("  stderr:", line[:300])
+        for file in (self.dir / "reaper").glob("reaper-vstplugins*.ini"):
+            print("  plugin list:", file.name, [line[:120] for line in file.read_text(errors="replace").splitlines() if "VXT" in line])
+        if self.process.poll() is not None:
+            time.sleep(5)
+            query = "Get-WinEvent -FilterHashtable @{LogName='Application';ProviderName='Application Error'} -MaxEvents 1 | % { $_.Message }"
+            found = subprocess.run(["powershell", "-NoProfile", "-Command", query], capture_output=True, text=True, errors="replace", check=False)
+            for line in found.stdout.splitlines():
+                if re.search("module|code|offset", line, re.I):
+                    print("  crash:", line.strip()[:200])
+
     def ask_quit(self):
         (self.dir / "ask").write_text("quit")
         self.wait("done", 30)
@@ -283,10 +302,7 @@ def main():
         except Exception as error:  # pylint: disable=broad-except
             session.check("the session ran to its end", False, str(error))
             print("  windows:", [(class_of(h), title_of(h)[:60], [title_of(c) for c in windows(user.EnumChildWindows, h)][:6]) for h in session.own()], [e for e in session.events() if e[0] != "state"][-5:])
-            log = session.dir / "plugin.log"
-            for line in log.read_text(errors="replace").splitlines() if log.exists() else []:
-                if "panicked" in line:
-                    print("  plugin:", line[:300])
+            session.report()
         finally:
             session.process.kill()
             session.process.wait()
