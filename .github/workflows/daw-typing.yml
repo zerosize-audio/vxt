@@ -1,0 +1,100 @@
+name: daw-typing
+
+# Typing into the editor inside REAPER on Windows, the released version next to this branch. See
+# .github/daw/typing_test.py. REAPER comes from reaper.fm and the OS package from Roland at run time
+# (checked by SHA-256). Neither they nor anything made from them is cached or uploaded.
+on:
+  push:
+    branches: [daw-typing]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: daw-typing
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  BASE_TAG: v0.3.1
+  OS_URL: https://static.roland.com/assets/media/zip/VSYNTHXTv202.zip
+  OS_SHA256: e994487fb12c5f96bce1eede9a545c9ff1702727d7eb70c0db94aa845baba32c
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      # Built once per state of the source, so a change to the test alone starts at once.
+      - uses: actions/cache@v4
+        id: built
+        with:
+          path: plugin.tgz
+          key: daw-plugin-Windows-${{ hashFiles('crates/**', 'Cargo.*') }}
+      - uses: dtolnay/rust-toolchain@stable
+        if: steps.built.outputs.cache-hit != 'true'
+      - name: Bundle
+        if: steps.built.outputs.cache-hit != 'true'
+        working-directory: crates/plugin
+        run: |
+          cargo xtask bundle vxt-plugin --release
+          tar -czf ../../plugin.tgz -C target/bundled .
+      - uses: actions/upload-artifact@v4
+        with:
+          name: plugin-Windows
+          path: plugin.tgz
+          retention-days: 3
+
+  typing:
+    name: ${{ matrix.format }} in REAPER ${{ matrix.reaper }}
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { format: VST3, reaper: "786", major: 7 }
+          - { format: CLAP, reaper: "786", major: 7 }
+          - { format: VST3, reaper: "599", major: 5 }
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - run: python -m pip install --quiet numpy psutil
+      - uses: actions/download-artifact@v4
+        with:
+          name: plugin-Windows
+          path: built
+      - name: Both plugin versions
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mkdir new base released
+          tar -xzf built/plugin.tgz -C new
+          gh release download "$BASE_TAG" -R "$GITHUB_REPOSITORY" -p "*Windows.zip" -D released
+          python -m zipfile -e released/*.zip released/files
+          find released/files -maxdepth 2 -name 'VXT Emulator.*' -exec cp -R {} base/ \;
+      - name: Download the V-Synth XT OS package
+        run: |
+          set -euo pipefail
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/VSYNTHXTv202.zip" "$OS_URL"
+          echo "$OS_SHA256 *$RUNNER_TEMP/VSYNTHXTv202.zip" | tr '\\' / | sha256sum -c --quiet
+      - name: REAPER
+        shell: pwsh
+        run: |
+          curl.exe -fsSL --retry 3 -o "$env:RUNNER_TEMP\reaper.exe" "https://www.reaper.fm/files/${{ matrix.major }}.x/reaper${{ matrix.reaper }}_x64-install.exe"
+          Start-Process -Wait "$env:RUNNER_TEMP\reaper.exe" -ArgumentList '/S'
+          Test-Path "C:/Program Files/REAPER (x64)/reaper.exe"
+      - name: Type
+        env:
+          PYTHONUTF8: "1"
+        run: |
+          python .github/daw/typing_test.py --reaper "C:/Program Files/REAPER (x64)/reaper.exe" --package "$RUNNER_TEMP/VSYNTHXTv202.zip" \
+            --work "$RUNNER_TEMP/typing" --format ${{ matrix.format }} released=base new=new
