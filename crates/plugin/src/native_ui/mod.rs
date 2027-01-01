@@ -137,9 +137,7 @@ pub enum ActivePicker {
 pub enum NativeAction {
     /// Send raw MIDI / Roland `SysEx` `DT1` bytes to the engine's MIDI RX port.
     MidiRaw(Vec<u8>),
-    /// Switch to the original `320×240` LCD skin (for Roland utilities, System, Sampling, Write).
-    SwitchToLcd,
-    /// Open or close SETUP (a page in the HD skin, a window in the LCD skin).
+    /// Open or close SETUP, a page of the screen.
     ToggleSetup,
     /// Open (true) or close (false) SETUP, as a click on the navigation line's SETUP item or on a page
     /// while it is open does.
@@ -549,9 +547,9 @@ const LEVEL_CELL_GAP: f32 = SPACE_3;
 const LEVEL_RING_R: f32 = 12.0;
 /// Width the level rings take in a status line, with the gap that follows them.
 pub(crate) const LEVEL_RINGS_SPAN: f32 = LEVEL_CELL_W[0] + LEVEL_CELL_W[1] + LEVEL_CELL_GAP + STATUS_GAP;
-/// The widths of the system keys (`LCD`, SETUP, PANIC) and of their group.
-pub(crate) const SYSTEM_KEY_WIDTHS: [f32; 3] = [56.0, 40.0, 40.0];
-pub(crate) const SYSTEM_KEYS_W: f32 = SYSTEM_KEY_WIDTHS[0] + SYSTEM_KEY_WIDTHS[1] + SYSTEM_KEY_WIDTHS[2];
+/// The widths of the system keys (SETUP, PANIC) and of their group.
+pub(crate) const SYSTEM_KEY_WIDTHS: [f32; 2] = [40.0, 40.0];
+pub(crate) const SYSTEM_KEYS_W: f32 = SYSTEM_KEY_WIDTHS[0] + SYSTEM_KEY_WIDTHS[1];
 
 /// The label of SETUP in a navigation line.
 pub(crate) const SETUP_LABEL: &str = "SETUP";
@@ -706,8 +704,8 @@ pub(crate) fn selector_row(content: Rect) -> (Rect, Rect) {
     (row, body)
 }
 
-/// Status line: zone, structure, mono/poly, tempo, octave, ARP, PORTA on the left flow, the
-/// original LCD switch on the right. Items are laid out by their measured width.
+/// Status line: zone, structure, mono/poly, tempo, octave, ARP, PORTA on the left flow, the system
+/// keys on the right. Items are laid out by their measured width.
 #[allow(clippy::too_many_lines, reason = "one flowing status row: items are laid out in order")]
 fn draw_status_line(ui: &mut egui::Ui, rect: Rect, state: &mut NativeUiState, actions: &mut Vec<NativeAction>) {
     let painter = ui.painter().clone();
@@ -822,9 +820,9 @@ fn draw_status_line(ui: &mut egui::Ui, rect: Rect, state: &mut NativeUiState, ac
     system_keys(ui, rect, &state.engine, actions);
 }
 
-/// The keys at the status line's right end, one outlined group: `LCD` (the firmware's own screen,
-/// for its utilities), SETUP (a gear whose hub is the engine's light) and PANIC (all notes off). The
-/// group is a kit button's height, centred in `rect`, and the level rings sit to its left.
+/// The keys at the status line's right end, one outlined group: SETUP (a gear whose hub is the
+/// engine's light) and PANIC (all notes off). The group is a kit button's height, centred in `rect`,
+/// and the level rings sit to its left.
 pub(crate) fn system_keys(ui: &mut egui::Ui, rect: Rect, engine: &EngineInfo, actions: &mut Vec<NativeAction>) {
     let painter = ui.painter().clone();
     let cy = rect.center().y;
@@ -833,32 +831,28 @@ pub(crate) fn system_keys(ui: &mut egui::Ui, rect: Rect, engine: &EngineInfo, ac
         Vec2::new(SYSTEM_KEYS_W, BUTTON_H),
     );
     let mut x = group.left();
-    let mut cells = [Rect::NOTHING; 3];
+    let mut cells = [Rect::NOTHING; 2];
     for (cell, w) in cells.iter_mut().zip(SYSTEM_KEY_WIDTHS) {
         *cell = Rect::from_min_size(Pos2::new(x, group.top()), Vec2::new(w, group.height()));
         x += w;
     }
-    let [lcd, setup, panic] = cells;
+    let [setup, panic] = cells;
     level_rings(ui, group.left() - STATUS_GAP, cy, &engine.levels, actions);
-    let lcd_resp = ui.interact(lcd, ui.scope_id().with("key_lcd"), Sense::click());
     let setup_resp = ui.interact(setup, ui.scope_id().with("key_setup"), Sense::click());
     let panic_resp = ui.interact(panic, ui.scope_id().with("key_panic"), Sense::click());
 
-    for (cell, resp) in [(lcd, &lcd_resp), (setup, &setup_resp), (panic, &panic_resp)] {
+    for (cell, resp) in [(setup, &setup_resp), (panic, &panic_resp)] {
         if resp.hovered() {
             painter.rect_filled(cell.shrink(1.0), CornerRadius::same(1), theme::HOVER);
         }
     }
     painter.rect_stroke(group, CornerRadius::same(2), Stroke::new(1.0_f32, theme::HAIRLINE_HI), StrokeKind::Inside);
-    for divider in [lcd.right(), setup.right()] {
-        painter.line_segment(
-            [Pos2::new(divider, group.top() + 6.0), Pos2::new(divider, group.bottom() - 6.0)],
-            Stroke::new(1.0_f32, theme::HAIRLINE_HI),
-        );
-    }
+    let divider = setup.right();
+    painter.line_segment(
+        [Pos2::new(divider, group.top() + 6.0), Pos2::new(divider, group.bottom() - 6.0)],
+        Stroke::new(1.0_f32, theme::HAIRLINE_HI),
+    );
     let ink = |resp: &egui::Response| if resp.hovered() { theme::ACCENT } else { theme::INK_SEC };
-
-    paint_tracked(&painter, lcd.center(), Align2::CENTER_CENTER, "LCD", Type::CAPTION, ink(&lcd_resp));
 
     // SETUP: an eight-toothed gear; its hub is the engine's light.
     let c = setup.center();
@@ -882,20 +876,16 @@ pub(crate) fn system_keys(ui: &mut egui::Ui, rect: Rect, engine: &EngineInfo, ac
     painter.circle_stroke(c, 9.0, Stroke::new(1.4_f32, ink(&panic_resp)));
     painter.rect_filled(Rect::from_center_size(c, Vec2::splat(7.0)), CornerRadius::ZERO, ink(&panic_resp));
 
-    if lcd_resp.clicked() {
-        actions.push(NativeAction::SwitchToLcd);
-    }
     if setup_resp.clicked() {
         actions.push(NativeAction::ToggleSetup);
     }
     if panic_resp.clicked() {
         actions.push(NativeAction::Panic);
     }
-    lcd_resp.on_hover_text("LCD: the firmware's own screen, for System, Sampling, Patch Write and Disk.");
     let tip = if engine.summary.is_empty() {
-        "SETUP: package, backlight colour and the engine's numbers.".to_owned()
+        "SETUP: package, sounds, display and the engine's numbers.".to_owned()
     } else {
-        format!("SETUP: package, backlight colour and the engine's numbers.\n{}", engine.summary)
+        format!("SETUP: package, sounds, display and the engine's numbers.\n{}", engine.summary)
     };
     setup_resp.on_hover_text(tip);
     panic_resp.on_hover_text("PANIC: all notes off, releases every held note.");
@@ -1743,58 +1733,6 @@ pub(crate) mod tests {
             now += Duration::from_secs(3);
             ui_state.tick(&mut actions, now);
         }
-    }
-
-    /// Renders the LCD skin's whole XT panel at 2x, with the knobs at a spread of values, to
-    /// `$NATIVE_UI_OUT/xt_panel.png` for visual inspection.
-    #[test]
-    #[ignore = "writes the XT panel preview to $NATIVE_UI_OUT for visual inspection"]
-    fn render_xt_panel_preview() {
-        let Some(out) = std::env::var_os("NATIVE_UI_OUT") else {
-            eprintln!("NATIVE_UI_OUT is not set: no XT panel preview written");
-            return;
-        };
-        let out_dir = std::path::PathBuf::from(out);
-        std::fs::create_dir_all(&out_dir).expect("create preview directory");
-
-        let hub = std::sync::Arc::new(crate::hub::Hub::new());
-        let params = crate::VxtParams {
-            input_gain: crate::gain::input_param(),
-            output_gain: crate::gain::output_param(),
-            c1: crate::controller::int_param(vxt_engine::controllers::Controller::C1),
-            c2: crate::controller::int_param(vxt_engine::controllers::Controller::C2),
-            pad_x: crate::controller::int_param(vxt_engine::controllers::Controller::PadX),
-            pad_y: crate::controller::int_param(vxt_engine::controllers::Controller::PadY),
-            beam: crate::controller::int_param(vxt_engine::controllers::Controller::Beam),
-            package_path: std::sync::Mutex::new(String::new()),
-            backlight: std::sync::Mutex::new(String::new()),
-            skin: std::sync::Mutex::new("lcd".into()),
-            buffer: crate::buffer::BufferField::new(std::sync::Arc::clone(&hub)),
-            daw_sync: std::sync::Mutex::new(String::new()),
-            bg3d: std::sync::atomic::AtomicBool::new(true),
-            card: crate::state::CardField::new(std::sync::Arc::clone(&hub)),
-            pc_card: crate::state::PcCardField::new(std::sync::Arc::clone(&hub)),
-            editor_state: nih_plug_egui::EguiState::from_size(crate::panels::xt::XT_SIZE.0, crate::panels::xt::XT_SIZE.1),
-            machine_state: crate::state::MachineState::new(std::sync::Arc::clone(&hub)),
-            preset: crate::preset::PresetField::new(std::sync::Arc::clone(&hub)),
-            work_copy: crate::work_copy::WorkCopyField::new(std::sync::Arc::clone(&hub)),
-            card_work: crate::card_work::CardWorkField::new(std::sync::Arc::clone(&hub)),
-            xmod: crate::xmod::Seat::default(),
-            settings: crate::settings::Global::default(),
-        };
-        let mut state = crate::editor::State::new(std::sync::Arc::clone(&hub), std::sync::Arc::new(params));
-        state.knobs = [0, 18, 36, 54, 73, 91, 109, 127];
-        let snap = state.hub.snapshot();
-
-        let ctx = egui::Context::default();
-        ctx.set_fonts(crate::skin::fonts());
-        let mut atlas = Atlas::default();
-        let size = Vec2::new(1560.0, 572.0);
-        let (rgba, w, h) = render_view(&ctx, &mut atlas, size, 2.0, &mut |ui, _| {
-            crate::panels::xt::panel(ui, &mut state, &snap);
-        });
-        assert_eq!((w, h), (3120, 1144));
-        write_png(&out_dir.join("xt_panel.png"), w as u32, h as u32, &rgba);
     }
 
     /// Premultiplied RGBA (0..=255) of `tex` at normalised `(u, v)`: nearest-neighbour for glyph

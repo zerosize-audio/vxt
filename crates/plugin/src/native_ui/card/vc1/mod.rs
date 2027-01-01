@@ -75,7 +75,7 @@ pub fn draw(ui: &mut egui::Ui, screen: Rect, st: &mut CardUiState, actions: &mut
     }
 }
 
-/// Status line: `TONE U L`, `PARTIAL 1 2`, the key mode as a readout and the LCD button.
+/// Status line: `TONE U L`, `PARTIAL 1 2`, the key mode as a readout and the system keys at the right end.
 fn draw_status(ui: &mut egui::Ui, rect: Rect, st: &mut CardUiState, actions: &mut Vec<NativeAction>) {
     let painter = ui.painter().clone();
     painter.line_segment([rect.left_bottom(), rect.right_bottom()], Stroke::new(1.0_f32, theme::HAIRLINE));

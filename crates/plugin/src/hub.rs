@@ -228,10 +228,8 @@ pub struct Snapshot {
 pub struct Hub {
     slot: Mutex<Slot>,
     handoff: Mutex<Handoff>,
-    /// Whether the editor is open and wants the framebuffer published.
-    framebuffer_wanted: AtomicBool,
-    /// Whether the editor wants the 4× HD vector renderer active (`SkinMode::Hd`).
-    hd_wanted: AtomicBool,
+    /// Whether the editor is open and wants the engine to publish its synth state.
+    editor_open: AtomicBool,
     /// Bumped whenever the engine is replaced, so the editor can re-send its panel state.
     generation: AtomicU64,
     /// The generation of the engine the newest reset replaces ([`NO_RESET`] before any reset).
@@ -330,8 +328,7 @@ impl Hub {
         Self {
             slot: Mutex::new(Slot::default()),
             handoff: Mutex::new(Handoff::default()),
-            framebuffer_wanted: AtomicBool::new(false),
-            hd_wanted: AtomicBool::new(true),
+            editor_open: AtomicBool::new(false),
             generation: AtomicU64::new(0),
             reset_replaces: AtomicU64::new(NO_RESET),
             latency_ms: AtomicU32::new(0),
@@ -534,8 +531,7 @@ impl Hub {
         };
         match started {
             Ok(mut handle) => {
-                handle.set_framebuffer_enabled(self.framebuffer_wanted.load(Ordering::Relaxed));
-                handle.set_hd_enabled(self.hd_wanted.load(Ordering::Relaxed));
+                handle.set_state_publishing(self.editor_open.load(Ordering::Relaxed));
                 let audio = handle.take_audio();
                 let mut slot = self.lock_slot();
                 if self.saved.is_stopping() {
@@ -1044,19 +1040,12 @@ impl Hub {
         self.lock_slot().engine.as_ref().is_some_and(|e| e.send_panel_input(input))
     }
 
-    /// Turn framebuffer publishing on or off. Applied now and to every engine started later.
-    pub fn set_framebuffer_wanted(&self, on: bool) {
-        self.framebuffer_wanted.store(on, Ordering::Relaxed);
+    /// Whether an editor window is open: the engine publishes its synth state while one is. Applied
+    /// now and to every engine started later.
+    pub fn set_editor_open(&self, on: bool) {
+        self.editor_open.store(on, Ordering::Relaxed);
         if let Some(engine) = self.lock_slot().engine.as_ref() {
-            engine.set_framebuffer_enabled(on);
-        }
-    }
-
-    /// Turn live 4× HD vector rendering on or off. Applied now and to every engine started later.
-    pub fn set_hd_wanted(&self, on: bool) {
-        self.hd_wanted.store(on, Ordering::Relaxed);
-        if let Some(engine) = self.lock_slot().engine.as_ref() {
-            engine.set_hd_enabled(on);
+            engine.set_state_publishing(on);
         }
     }
 
@@ -1209,14 +1198,15 @@ impl Hub {
         self.take_disk(Owner::Editor)
     }
 
-    /// The latest framebuffer (`0x00RRGGBB`), when publishing is on and an engine runs.
-    pub fn framebuffer(&self) -> Option<Vec<u32>> {
-        self.lock_slot().engine.as_ref()?.framebuffer()
-    }
-
     /// Latest live V-Synth XT Temporary Patch state when newer than `seen_generation`.
     pub fn synth_state(&self, seen_generation: u64) -> Option<SynthState> {
         self.lock_slot().engine.as_ref()?.synth_state(seen_generation)
+    }
+
+    /// Whether the running engine publishes a V-Synth XT synth state: false with no engine, on
+    /// VC-1 / VC-2, and on an OS that is not 2.02.
+    pub fn has_synth_state(&self) -> bool {
+        self.lock_slot().engine.as_ref().is_some_and(|e| e.has_synth_state())
     }
 
     /// Messages handed to the engine that have not started on the wire yet (0 with no engine).
@@ -1603,8 +1593,6 @@ pub(crate) mod tests {
             pad_y: crate::controller::int_param(vxt_engine::controllers::Controller::PadY),
             beam: crate::controller::int_param(vxt_engine::controllers::Controller::Beam),
             package_path: Mutex::new(String::new()),
-            backlight: Mutex::new(String::new()),
-            skin: Mutex::new(String::new()),
             buffer: crate::buffer::BufferField::new(Arc::clone(hub)),
             daw_sync: Mutex::new(String::new()),
             bg3d: std::sync::atomic::AtomicBool::new(true),
@@ -1777,7 +1765,7 @@ pub(crate) mod tests {
                 let mut reads = 0u64;
                 while !done.load(Ordering::Relaxed) {
                     let _ = hub.snapshot();
-                    let _ = hub.framebuffer();
+                    let _ = hub.has_synth_state();
                     let _ = hub.generation();
                     hub.set_latency_ms(1.0);
                     let _ = hub.latency_ms();

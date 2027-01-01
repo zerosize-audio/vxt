@@ -184,14 +184,14 @@ Changes (search for "Patched in by vxt-plugin" or "vxt-plugin" in `vendor/`):
   edits, and texture changes are held until the next drawn frame. A minimised window cost 60 frames a
   second, a whole core with NVIDIA's OpenGL driver (GTX 1060). Windows only: elsewhere
   `is_visible` is always true.
-- `vendor/egui-baseview` and `vendor/nih_plug_egui` re-export `egui_glow`, for the HD skin's 3D background.
+- `vendor/egui-baseview` and `vendor/nih_plug_egui` re-export `egui_glow`, for the editor's 3D background.
 - `vendor/nih_plug_egui/src/editor.rs`: no vsync on Windows. Intel's OpenGL driver busy-waits for the
   vertical blank in `SwapBuffers`, which took about 90 % of a core on the UI thread (HD Graphics 630);
   baseview's 15 ms frame timer paces the frames there. Other systems keep vsync.
 - `vendor/egui-baseview/src/window.rs`: on Windows, a frame that looks like the one on screen is not
   drawn. The UI code runs at every tick as before, and its shapes, size and texture changes are compared
   with those last drawn, so a widget needs no repaint request of its own. The picture is drawn at least
-  once a second all the same, in case the system lost it. The HD skin's 3D background moves 30 times a
+  once a second all the same, in case the system lost it. The editor's 3D background moves 30 times a
   second and keeps its paint callback in between, since a new callback always counts as a change.
 - `vendor/egui-baseview/src/renderer/opengl/renderer.rs`: on Windows, synchronous debug output is on,
   which keeps NVIDIA's driver from running the GL calls on a thread of its own. That thread spun
@@ -236,35 +236,23 @@ The bundler in `nih_plug_xtask` finds the workspace root by walking up to the ou
 which here would be the emu workspace. `xtask/` therefore calls `nih_plug_xtask::build` and `bundle`
 directly from this folder.
 
-## Panel skin
+## Editor
 
-The editor has two skins, `SkinMode::Hd` (the default) and `SkinMode::Lcd` (`src/skin/layout.rs`). The
-window size follows the skin. Nothing in the skins is a bitmap from a file: every surface is drawn at run time.
+The editor is one HD screen, laid out on a 1280 x 960 design (`EDITOR_SIZE` in `src/lib.rs`). The
+window may be any multiple of that size, kept at its aspect ratio. The grip in the bottom-right corner
+sets the window scale, from 0.3 to 1.25; a new window opens at 0.625 (800 x 600). Nothing in the editor
+is a bitmap from a file: every surface is drawn at run time.
 
-- HD: the native synth editor in `src/native_ui`, drawn with egui vector primitives on a 640 x 480 screen
-  (a 24 px status line, six pages in a 640 x 416 body, a 40 px navigation line). `src/panels/hd.rs` shows
-  the loading view until an editor has its data.
-- LCD: a control-for-control copy of the V-Synth XT front panel, 1560 x 572 logical points. The faceplate is
-  rasterised once in software by `src/skin/xt_chassis.rs` with the helpers of `src/skin/chassis.rs`
-  (antialiased shapes, box shadows, grain, and text in Roboto Condensed Bold). The key caps are rasterised
-  the same way into one sprite sheet by `src/skin/xt_caps.rs`. `src/panels/xt.rs` paints the moving parts
-  each frame: caps, knob marks, the VALUE dimple and the firmware's 320 x 240 screen. The 2x raster is used
-  when the scale factor is 1.5 or more (`skin::wants_2x`).
-- Fonts: `assets/fonts`, embedded with `include_bytes!` in `src/skin/assets.rs`. Geist and Geist Mono set
-  the HD UI text and numerals; JetBrains Mono Medium is the readout font; Roboto Condensed Regular and Bold
-  are used by the loading view and the LCD labels.
-
-Key map, panel rows left to right:
-
-- MODE, MENU, FUNC, TRANSFORM (page keys, lit while held)
-- EXIT, ENTER, UP, DOWN
-- LEFT, PANIC (all notes off), RIGHT, BANK (opens the BANK popover: BANK down and up, NUM 1 to 10)
-- DEC, INC; SETUP (the small key by the status strip, opens the SETUP popover: package, backlight colour,
-  engine numbers, analog channels)
-
-Encoders 1 to 8 (a 4 x 2 grid above the key rows, numbered row by row) are edit knobs 1 to 8, the VALUE
-wheel is the value dial. The status strip shows BOOTING,
-LOADING, READY (green, red when there are dropouts) or ERROR, with the speed, dropouts and latency.
+- `src/panels/hd.rs` draws the screen. It shows the native synth editor once the engine has published
+  its state: the V-Synth editor in `src/native_ui`, and the VC-1 and VC-2 editors in `src/native_ui/card`.
+  Until then it shows a loading view with the engine's state, the boot or compile percentage, and what to
+  do after an error or with no package. On an OS other than 2.02 the view says the editor needs 2.02, and
+  that the OS still plays. The SETUP and PANIC keys float over the loading view in the top-right corner.
+- SETUP is a page of the screen, not a window. It holds the package, the sounds, the display (the 3D
+  background) and the engine's numbers, including the analog channels.
+- Fonts: `assets/fonts`, embedded with `include_bytes!` in `src/skin/assets.rs`. Geist and Geist Mono,
+  from the Zerosize UI kit, set the native UI's text and numerals. JetBrains Mono Medium sets the loading
+  view's state line. Roboto Condensed Regular and Bold set the loading view's title and hints.
 
 ## Licences of bundled assets
 
@@ -278,11 +266,7 @@ LOADING, READY (green, red when there are dropouts) or ERROR, with the speed, dr
 
 ## Known limits (phase 1)
 
-- The page keys MODE, MENU, FUNC and TRANSFORM light only while held: the panel's LED packets are not
-  decoded yet, so the active page is not shown. The LCD shows a loading screen (the engine's state, the boot percentage, and what to do after an error or
-with no package) until the engine is ready and its first picture has arrived.
-  The analog channels are a collapsed slider section under SETUP. The LCD's crosshair of the old window
-  is gone with the new panel. Parameters: the backlight colour (saved in the plugin state).
+- The analog channels are a collapsed slider section under SETUP.
 - DAW loading and audio have not been tested in a DAW. The standalone and the bundle layout were checked
   locally; the user should test in their DAW.
 - Only macOS arm64 is measured. Windows and Linux are built and unit-tested in CI only.

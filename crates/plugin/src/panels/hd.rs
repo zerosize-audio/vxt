@@ -1,7 +1,7 @@
-//! The HD skin's panel: the screen is the whole window. It shows the loading view, the native HD
-//! editor (the V-Synth's, or the VC-1 / VC-2 editor) or, until an editor has its data, the
-//! firmware's LCD. The editors carry the LCD, SETUP and PANIC keys at the right end of their status
-//! line; over the loading view and the firmware's LCD the same keys float in the top-right corner.
+//! The editor's panel: the screen is the whole window. It shows the native HD editor (the V-Synth's,
+//! or the VC-1 / VC-2 editor) or, until an editor has its data, the loading view. The editors carry
+//! the SETUP and PANIC keys at the right end of their status line; over the loading view the same
+//! keys float in the top-right corner.
 
 use nih_plug_egui::egui::{self, CornerRadius, Rect, Sense, Vec2};
 use zerosize_ui::metrics::BUTTON_H;
@@ -26,7 +26,7 @@ pub(crate) fn panel(ui: &mut egui::Ui, state: &mut State, snap: &Snapshot) {
     }
     let strip = strip_of(rect);
     ui.painter().rect_filled(strip, CornerRadius { sw: 4, ..CornerRadius::ZERO }, theme::with_alpha(theme::VOID, 230));
-    // Clicks on the backing do not reach the firmware's LCD under it.
+    // Clicks on the backing do not reach the screen under it.
     let _ = ui.interact(strip, ui.scope_id().with("hd-floating-keys"), Sense::click_and_drag());
     let engine = editor::engine_info(state, snap);
     let mut actions = Vec::new();
@@ -39,8 +39,8 @@ fn strip_of(rect: Rect) -> Rect {
     Rect::from_min_size(rect.right_top() - Vec2::new(KEYS_W, 0.0), Vec2::new(KEYS_W, KEYS_H))
 }
 
-/// Where SETUP's page sits over the loading view and the firmware's LCD: below the floating keys'
-/// strip with a gap of 20 pt, inside the editors' side margins and bottom margin.
+/// Where SETUP's page sits over the loading view: below the floating keys' strip with a gap of 20
+/// pt, inside the editors' side margins and bottom margin.
 pub(crate) fn page_body(rect: Rect) -> Rect {
     let top = KEYS_H + 20.0;
     Rect::from_min_max(
@@ -75,8 +75,8 @@ mod tests {
         assert!((body.bottom() - (native_ui::CANVAS.y - native_ui::BODY_MARGIN)).abs() < 1e-3);
     }
 
-    /// Render the whole HD window while it waits for the engine (the loading view and the floating
-    /// keys) to `$NATIVE_UI_OUT/hd_loading.png`, at 2x.
+    /// Render the whole window while it waits for the engine (the loading view and the floating keys)
+    /// to `$NATIVE_UI_OUT/hd_loading.png`.
     #[test]
     #[ignore = "writes a PNG preview to $NATIVE_UI_OUT for visual inspection"]
     fn render_hd_loading_preview() {
@@ -96,8 +96,6 @@ mod tests {
             pad_y: crate::controller::int_param(vxt_engine::controllers::Controller::PadY),
             beam: crate::controller::int_param(vxt_engine::controllers::Controller::Beam),
             package_path: std::sync::Mutex::new(String::new()),
-            backlight: std::sync::Mutex::new(String::new()),
-            skin: std::sync::Mutex::new(String::new()),
             buffer: crate::buffer::BufferField::new(std::sync::Arc::clone(&hub)),
             daw_sync: std::sync::Mutex::new(String::new()),
             bg3d: std::sync::atomic::AtomicBool::new(true),

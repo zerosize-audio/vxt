@@ -78,7 +78,7 @@ pub fn draw(ui: &mut egui::Ui, screen: Rect, st: &mut CardUiState, actions: &mut
 }
 
 /// Status line: `ALGO ‹ 01 ›`, the MONO / POLY segment and `BPM` (drag or scroll, double-click to
-/// type), with the LCD switch at the right end.
+/// type), with the system keys at the right end.
 fn draw_status(ui: &mut egui::Ui, rect: Rect, st: &mut CardUiState, actions: &mut Vec<NativeAction>) {
     let painter = ui.painter().clone();
     painter.line_segment([rect.left_bottom(), rect.right_bottom()], Stroke::new(1.0_f32, theme::HAIRLINE));

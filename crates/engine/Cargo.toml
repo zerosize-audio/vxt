@@ -19,7 +19,6 @@ vsynth-pkg.workspace = true
 rtrb = "0.3"
 rubato = "5.1"
 audioadapter-buffers = "5.2"
-ab_glyph = "0.2.32"
 machine-uid = "0.6"
 hmac = "0.12"
 chacha20poly1305 = "0.10"

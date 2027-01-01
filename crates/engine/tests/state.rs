@@ -99,8 +99,8 @@ fn play(m: &mut Machine, until: u64, events: &mut VecDeque<(u64, Event)>, out: &
     }
 }
 
-/// The LCD as the engine renders it for the editor.
-fn lcd(m: &Machine) -> Vec<u32> {
+/// The emulated display's pixels, read from the display chip through the default window.
+fn display_pixels(m: &Machine) -> Vec<u32> {
     let fb = Framebuffer::default();
     let mut buf = vec![0u32; fb.pixels()];
     m.board.video.render(&mut buf, fb.width, fb.height, fb.base, fb.stride);
@@ -197,7 +197,7 @@ fn saved_state_resumes_exactly_and_the_engine_restores_it() {
     eprintln!("restore (decode + prepare): {:.0} ms", t_restore.elapsed().as_secs_f64() * 1000.0);
     assert!(restored.payload() == payload, "the rebuilt state encodes differently from the saved one");
 
-    // Phase 2: the same future input to both, compared sample for sample and on the LCD.
+    // Phase 2: the same future input to both, compared sample for sample and on the display.
     let future = |at: u64| {
         vec![
             (at, Event::Midi([0x90, 60, 100], 3)),
@@ -214,7 +214,7 @@ fn saved_state_resumes_exactly_and_the_engine_restores_it() {
     play(&mut restored, now + CPU_HZ, &mut events_b, &mut audio_b);
     assert!(audio_a.len() > 40_000, "a second of audio, got {} frames", audio_a.len());
     assert!(audio_a == audio_b, "the next second of audio differs after the restore");
-    assert!(lcd(&original) == lcd(&restored), "the LCD differs after the restore");
+    assert!(display_pixels(&original) == display_pixels(&restored), "the display differs after the restore");
     assert!(original.payload() == restored.payload(), "the states differ after the second second");
     let nonzero = audio_a.iter().filter(|f| f[0] != 0 || f[1] != 0).count();
     eprintln!("resumed identically: {} frames compared, {} non-silent", audio_a.len(), nonzero);

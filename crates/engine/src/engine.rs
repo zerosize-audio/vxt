@@ -11,7 +11,6 @@ use machine::dsp::DspEngine;
 pub use machine::panel::Switch;
 
 use crate::card_sysex::{self, CardImage, Model, PatchNames};
-use crate::framebuffer::Framebuffer;
 use crate::load_mute::LoadMute;
 use crate::disk::{DiskRequest, DiskResult, DiskTarget};
 use crate::flow::{FlowRequest, FlowResult};
@@ -172,8 +171,6 @@ pub struct Config {
     pub card: CardMode,
     /// Tuning.
     pub options: Options,
-    /// Display framebuffer published by the worker when enabled.
-    pub framebuffer: Framebuffer,
     /// A saved state to continue from instead of the boot (a delta made by
     /// [`EngineHandle::request_state`]). Used only if it matches this package and the cached boot
     /// snapshot; otherwise the engine starts fresh and [`EngineHandle::restore_report`] says why.
@@ -191,14 +188,13 @@ pub struct Config {
 }
 
 impl Config {
-    /// A configuration with default tuning and framebuffer, starting fresh on V-Synth 2.0.
+    /// A configuration with default tuning, starting fresh on V-Synth 2.0.
     pub fn new(package: impl Into<PathBuf>, cache_dir: impl Into<PathBuf>) -> Self {
         Self {
             package: package.into(),
             cache_dir: cache_dir.into(),
             card: CardMode::VSynth,
             options: Options::default(),
-            framebuffer: Framebuffer::default(),
             restore: None,
             pc_card: None,
             load_mute: LoadMute::new(),
@@ -356,8 +352,7 @@ impl Engine {
     /// # Errors
     /// Fails only if the thread cannot be spawned.
     pub fn start(config: Config) -> io::Result<EngineHandle> {
-        let pixels = config.framebuffer.pixels();
-        let shared = Arc::new(Shared::new(pixels, config.options.target_fill_frames));
+        let shared = Arc::new(Shared::new(config.options.target_fill_frames));
         shared.host_pull.store(config.options.host_pull_frames, Ordering::Relaxed);
         let stop = Arc::new(AtomicBool::new(false));
         let target = config.options.target_fill_frames;
@@ -414,19 +409,6 @@ impl Engine {
             config: kept,
         })
     }
-}
-
-/// One published 4× HD vector framebuffer update (either a full `1280×960` frame or a dirty
-/// sub-rectangle patch when `full == false`).
-#[derive(Clone, Debug)]
-pub struct HdFrame {
-    pub x: usize,
-    pub y: usize,
-    pub width: usize,
-    pub height: usize,
-    pub full: bool,
-    pub rgba: Vec<u8>,
-    pub generation: u64,
 }
 
 /// A running engine. Dropping it stops and joins the worker.
@@ -785,69 +767,10 @@ impl EngineHandle {
         self.shared.synth_catalog.lock().ok()?.clone()
     }
 
-    /// Turn framebuffer publishing on or off (about 30 times per second while on).
-    pub fn set_framebuffer_enabled(&self, on: bool) {
-        self.shared.framebuffer_enabled.store(on, Ordering::Relaxed);
-    }
-
-    /// Turn live 4× HD vector rendering on or off (only active while framebuffer publishing is on).
-    pub fn set_hd_enabled(&self, on: bool) {
-        self.shared.hd_enabled.store(on, Ordering::Relaxed);
-    }
-
-    /// Copy of the latest published framebuffer (`0x00RRGGBB`), or `None` while publishing is off.
-    #[must_use]
-    pub fn framebuffer(&self) -> Option<Vec<u32>> {
-        if !self.shared.framebuffer_enabled.load(Ordering::Relaxed) {
-            return None;
-        }
-        self.shared.framebuffer.lock().ok().map(|f| f.clone())
-    }
-
-    /// Copy of the latest published 4× HD RGBA framebuffer when its generation is newer than
-    /// `seen_generation`. Returns `None` while HD rendering is disabled, not yet rendered, or
-    /// unchanged since `seen_generation`.
-    #[must_use]
-    pub fn hd_framebuffer(&self, seen_generation: u64) -> Option<HdFrame> {
-        if !self.shared.framebuffer_enabled.load(Ordering::Relaxed)
-            || !self.shared.hd_enabled.load(Ordering::Relaxed)
-        {
-            return None;
-        }
-        let guard = self.shared.hd_framebuffer.lock().ok()?;
-        if guard.generation == 0 || guard.generation == seen_generation || guard.rgba.is_empty() {
-            return None;
-        }
-        // Fast path: editor already holds the immediately preceding generation and we have a tight
-        // dirty-rect patch -> return only the changed sub-rectangle for `texture.set_partial`.
-        if seen_generation > 0
-            && seen_generation.wrapping_add(1) == guard.generation
-            && guard.patch_gen == guard.generation
-        {
-            let [x0, y0, x1, y1] = guard.patch_rect;
-            let rw = x1.saturating_sub(x0);
-            let rh = y1.saturating_sub(y0);
-            if rw > 0 && rh > 0 && guard.patch_rgba.len() == rw * rh * 4 {
-                return Some(HdFrame {
-                    x: x0,
-                    y: y0,
-                    width: rw,
-                    height: rh,
-                    full: false,
-                    rgba: guard.patch_rgba.clone(),
-                    generation: guard.generation,
-                });
-            }
-        }
-        Some(HdFrame {
-            x: 0,
-            y: 0,
-            width: guard.width,
-            height: guard.height,
-            full: true,
-            rgba: guard.rgba.clone(),
-            generation: guard.generation,
-        })
+    /// Turn synth state publishing on or off (about 60 times per second while on). The state and the
+    /// catalog are published once at start in either case, before the engine reports ready.
+    pub fn set_state_publishing(&self, on: bool) {
+        self.shared.state_publishing.store(on, Ordering::Relaxed);
     }
 
     /// Block until the worker is ready or failed, or until `timeout`. Returns the last status.

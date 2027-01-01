@@ -8,7 +8,6 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
-ab_glyph = "0.2.32"
 anyhow.workspace = true
 frontend.workspace = true
 machine.workspace = true

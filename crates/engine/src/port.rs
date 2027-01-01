@@ -469,7 +469,7 @@ impl AudioPort {
         drop(frame_tx);
         let (in_tx, _in_rx) = rtrb::RingBuffer::new(1);
         let (midi_tx, midi_rx) = rtrb::RingBuffer::new(midi_capacity);
-        let shared = Arc::new(Shared::new(0, 4096));
+        let shared = Arc::new(Shared::new(4096));
         shared.ready.store(true, std::sync::atomic::Ordering::Release);
         (Self::new(frame_rx, in_tx, midi_tx, shared), MidiTap { midi: midi_rx })
     }
@@ -481,7 +481,7 @@ impl AudioPort {
         let (frame_tx, frame_rx) = rtrb::RingBuffer::new(capacity);
         let (in_tx, _in_rx) = rtrb::RingBuffer::new(capacity.max(1));
         let (midi_tx, _midi_rx) = rtrb::RingBuffer::new(16);
-        let shared = Arc::new(Shared::new(0, 4096));
+        let shared = Arc::new(Shared::new(4096));
         shared.ready.store(true, std::sync::atomic::Ordering::Release);
         (Self::new(frame_rx, in_tx, midi_tx, shared), frame_tx)
     }

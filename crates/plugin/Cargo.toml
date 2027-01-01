@@ -50,8 +50,6 @@ rfd = "0.15"
 zerosize-dialog = { git = "https://github.com/zerosize-audio/ui", branch = "main" }
 rubato = "5.1"
 audioadapter-buffers = "5.2"
-# Rasterises the chassis labels (src/skin/chassis.rs).
-ab_glyph = "0.2.32"
 # The HD ANALYZER page spectrum (src/analyzer).
 rustfft = "6"
 # Reads the JSON chunk of the 3D background's GLB model (src/native_ui/bg3d.rs).
@@ -101,7 +99,7 @@ baseview = { path = "vendor/baseview" }
 egui-baseview = { path = "vendor/egui-baseview" }
 
 # nih_plug_egui with `set_requested_size` made public, so the editor can ask the host for a window
-# size per skin (see `editor::set_skin_mode`). Otherwise the same crate at the same nih-plug rev.
+# size (see `window_scale`). Otherwise the same crate at the same nih-plug rev.
 [patch."https://github.com/robbert-vdh/nih-plug"]
 nih_plug_egui = { path = "vendor/nih_plug_egui" }
 # nih_plug with the wrappers' auxiliary bus loops bounded by the buses the host passed: a host that

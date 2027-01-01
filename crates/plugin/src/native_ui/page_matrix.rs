@@ -754,8 +754,8 @@ mod tests {
         };
         let cache = std::env::var_os("VSYNTH_XT_CACHE").map_or_else(|| std::env::temp_dir().join("vsynth-xt-cache"), PathBuf::from);
         let mut engine = Engine::start(Config::new(zip, cache)).expect("the engine starts");
-        // Without the framebuffer the engine keeps no synth state to read back.
-        engine.set_framebuffer_enabled(true);
+        // Without publishing on, the engine keeps no synth state to read back.
+        engine.set_state_publishing(true);
         assert!(matches!(engine.wait_ready(Duration::from_mins(15)), Status::Ready { .. }), "the engine is ready");
         let mut audio = engine.take_audio().expect("the audio port");
         let gate = Instant::now();

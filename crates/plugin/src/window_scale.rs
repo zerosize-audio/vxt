@@ -1,5 +1,5 @@
-//! The editor window's scale. Each skin is laid out at a fixed design size (see
-//! [`crate::editor_size`]); the window may be any multiple of it, kept at the skin's aspect ratio,
+//! The editor window's scale. The editor is laid out at a fixed design size (see
+//! [`crate::editor_size`]); the window may be any multiple of it, kept at the design's aspect ratio,
 //! and the whole UI is zoomed to fill it. Hosts cannot resize the window themselves (nih-plug
 //! reports it as fixed), so a grip in the window's bottom-right corner asks the host for a new
 //! size. The window's size is part of the saved plugin state, so the scale is too; the scale a drag
@@ -20,87 +20,66 @@ use zerosize_ui::window::{self, ScaleLimits};
 
 pub use zerosize_ui::window::{fit_scale, panel_rect};
 
-use crate::skin::layout::SkinMode;
+/// The smallest scale the grip goes down to. The canvas is the UI kit's 1280 × 960: a window of
+/// 384 × 288 points is the smallest.
+pub const MIN_SCALE: f32 = 0.3;
+/// The largest scale the grip goes up to: a window of 1600 × 1200 points.
+pub const MAX_SCALE: f32 = 1.25;
 
-/// The smallest scale the grip goes down to on the LCD skin's panel.
-pub const MIN_SCALE: f32 = 0.6;
-/// The largest scale the grip goes up to on the LCD skin's panel.
-pub const MAX_SCALE: f32 = 2.5;
-/// The HD skin's range: its canvas is the UI kit's 1280 × 960, twice the 640 × 480 screen it
-/// was, so the same windows (384 × 288 up to 1600 × 1200) are half the scale.
-pub const HD_MIN_SCALE: f32 = MIN_SCALE / 2.0;
-pub const HD_MAX_SCALE: f32 = MAX_SCALE / 2.0;
-
-/// The scale range of a skin laid out at `design`: [`HD_MIN_SCALE`]..=[`HD_MAX_SCALE`] for the
-/// HD canvas, [`MIN_SCALE`]..=[`MAX_SCALE`] otherwise.
+/// The scale range the grip and the settings accept.
 #[must_use]
-pub fn scale_range(design: (u32, u32)) -> (f32, f32) {
-    if design == crate::EDITOR_SIZE {
-        (HD_MIN_SCALE, HD_MAX_SCALE)
-    } else {
-        (MIN_SCALE, MAX_SCALE)
-    }
+pub const fn scale_range() -> (f32, f32) {
+    (MIN_SCALE, MAX_SCALE)
 }
 
 /// [`scale_range`] as the kit takes it.
-fn scale_limits(design: (u32, u32)) -> ScaleLimits {
-    let (min, max) = scale_range(design);
-    ScaleLimits::new(min, max)
+fn scale_limits() -> ScaleLimits {
+    ScaleLimits::new(MIN_SCALE, MAX_SCALE)
 }
 
-/// The scale the editor opens at when nothing is saved: the HD canvas at 800 x 600, the LCD
-/// skin's panel (1560 wide) at 1040 points.
+/// The scale the editor opens at when nothing is saved: 800 x 600 points.
 #[must_use]
-pub const fn default_scale(skin: SkinMode) -> f32 {
-    match skin {
-        SkinMode::Hd => 0.625,
-        SkinMode::Lcd => 2.0 / 3.0,
-    }
+pub const fn default_scale() -> f32 {
+    0.625
 }
 
 /// The window size, in logical points, for `design` at `scale`.
 #[must_use]
 pub fn scaled_size(design: (u32, u32), scale: f32) -> (u32, u32) {
-    scale_limits(design).scaled_size(design, scale)
+    scale_limits().scaled_size(design, scale)
 }
 
 /// The scale a window of `window` points has over `design`, or `None` when the window is not the
-/// design's shape or is outside the scale range (a size left behind by another skin or build).
+/// design's shape or is outside the scale range (a size left behind by an older build).
 #[must_use]
 pub fn scale_of(window: (u32, u32), design: (u32, u32)) -> Option<f32> {
-    scale_limits(design).scale_of(window, design)
+    scale_limits().scale_of(window, design)
 }
 
-/// The scale shown for the editor's current window and `skin`: the window's scale over the
-/// skin's design size, or the scale that fits the design in it when the window is another shape.
+/// The scale shown for the editor's current window: the window's scale over the design size, or
+/// the scale that fits the design in it when the window is another shape.
 #[must_use]
-pub fn current_scale(state: &EguiState, skin: SkinMode) -> f32 {
-    let design = crate::editor_size(skin);
-    scale_limits(design).current_scale(state.size(), design)
+pub fn current_scale(state: &EguiState) -> f32 {
+    let design = crate::editor_size();
+    scale_limits().current_scale(state.size(), design)
 }
 
-/// Zoom the UI so the skin's design size fills the window. Called first in every pass. The kit
+/// Zoom the UI so the design size fills the window. Called first in every pass. The kit
 /// lays a pass that changed the zoom or the window out again, and also turns off egui's keyboard
 /// zoom, which would zoom the UI without resizing the window.
-pub fn apply_zoom(ctx: &egui::Context, state: &EguiState, skin: SkinMode) {
-    let design = crate::editor_size(skin);
-    window::apply_zoom_within(ctx, state.size(), design, scale_limits(design));
+pub fn apply_zoom(ctx: &egui::Context, state: &EguiState) {
+    let design = crate::editor_size();
+    window::apply_zoom_within(ctx, state.size(), design, scale_limits());
 }
 
 /// The kit's resize grip in the bottom-right corner of `ui`'s rect. Dragging it asks the host
-/// for a window at the scale under the pointer; a double-click asks for the skin's default scale.
+/// for a window at the scale under the pointer; a double-click asks for the default scale.
 ///
 /// Returns the scale the user settled on: at the end of a drag (not on every frame of it) or on a
 /// double-click, and `None` otherwise.
-pub fn resize_grip(ui: &mut Ui, editor_state: &Arc<EguiState>, skin: SkinMode) -> Option<f32> {
-    let design = crate::editor_size(skin);
-    let grip = window::resize_grip_within(
-        ui,
-        editor_state.size(),
-        design,
-        default_scale(skin),
-        scale_limits(design),
-    );
+pub fn resize_grip(ui: &mut Ui, editor_state: &Arc<EguiState>) -> Option<f32> {
+    let design = crate::editor_size();
+    let grip = window::resize_grip_within(ui, editor_state.size(), design, default_scale(), scale_limits());
     if let Some(size) = grip.request {
         editor_state.set_requested_size(size);
     }
@@ -116,7 +95,7 @@ mod tests {
     const DESIGN: (u32, u32) = crate::EDITOR_SIZE;
 
     fn scale_for(pointer: Vec2, design: (u32, u32)) -> f32 {
-        scale_limits(design).scale_for_pointer(pointer, design)
+        scale_limits().scale_for_pointer(pointer, design)
     }
 
     #[test]
@@ -127,7 +106,7 @@ mod tests {
 
     #[test]
     fn a_scaled_size_reads_back_as_its_scale() {
-        for scale in [HD_MIN_SCALE, 0.5, 0.625, 0.75, 1.0, HD_MAX_SCALE] {
+        for scale in [MIN_SCALE, 0.5, 0.625, 0.75, 1.0, MAX_SCALE] {
             let size = scaled_size(DESIGN, scale);
             let back = scale_of(size, DESIGN).expect("a scaled size has a scale");
             assert!((back - scale).abs() < 0.005, "{scale} came back as {back}");
@@ -144,7 +123,7 @@ mod tests {
 
     #[test]
     fn a_window_of_another_shape_shows_the_whole_panel_centred() {
-        // The LCD skin's wide window holding the HD screen: fitted by height, centred across.
+        // A wide window (1560 x 572) holding the design: fitted by height, centred across.
         let scale = fit_scale((1560, 572), DESIGN);
         assert!((scale - 572.0 / DESIGN.1 as f32).abs() < 1e-6);
         let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1560.0, 572.0) / scale);
@@ -160,16 +139,11 @@ mod tests {
     fn the_pointer_scale_follows_a_diagonal_drag_and_stops_at_the_ends() {
         let at = |scale: f32| Vec2::new(DESIGN.0 as f32 * scale, DESIGN.1 as f32 * scale);
         assert!((scale_for(at(0.75), DESIGN) - 0.75).abs() < 1e-4);
-        assert!((scale_for(at(0.1), DESIGN) - HD_MIN_SCALE).abs() < 1e-6);
-        assert!((scale_for(at(9.0), DESIGN) - HD_MAX_SCALE).abs() < 1e-6);
+        assert!((scale_for(at(0.1), DESIGN) - MIN_SCALE).abs() < 1e-6);
+        assert!((scale_for(at(9.0), DESIGN) - MAX_SCALE).abs() < 1e-6);
         // Dragging only to the right still grows the window.
         let right = Vec2::new(DESIGN.0 as f32 * 1.2, DESIGN.1 as f32);
         assert!(scale_for(right, DESIGN) > 1.05);
-        // The LCD skin's panel keeps the wider range.
-        let lcd = crate::editor_size(SkinMode::Lcd);
-        let lcd_at = |scale: f32| Vec2::new(lcd.0 as f32 * scale, lcd.1 as f32 * scale);
-        assert!((scale_for(lcd_at(9.0), lcd) - MAX_SCALE).abs() < 1e-6);
-        assert!((scale_for(lcd_at(0.1), lcd) - MIN_SCALE).abs() < 1e-6);
     }
 
     /// Dragging the grip asks for sizes as it goes but settles on a scale only at the release.
@@ -190,7 +164,7 @@ mod tests {
             let mut settled = None;
             ctx.run_ui(input, |ui| {
                 egui::CentralPanel::default().frame(egui::Frame::NONE).show(ui, |ui| {
-                    settled = settled.or(resize_grip(ui, &state, SkinMode::Hd));
+                    settled = settled.or(resize_grip(ui, &state));
                 });
             }).drop_without_applying_deltas();
             settled
@@ -214,7 +188,7 @@ mod tests {
     fn a_resize_inside_a_frame_lays_it_out_for_the_new_window() {
         let ctx = egui::Context::default();
         let design = Vec2::new(DESIGN.0 as f32, DESIGN.1 as f32);
-        let mut size = scaled_size(DESIGN, 0.625);
+        let mut size = scaled_size(DESIGN, default_scale());
         for scale in [0.625, 0.75, 1.0, 1.25, 0.9, 0.5, 0.625] {
             // The screen the window gives the frame: its size before the resize, at the zoom then.
             let before = Vec2::new(size.0 as f32, size.1 as f32);
@@ -234,7 +208,7 @@ mod tests {
                     let asked = Vec2::new(size.0 as f32, size.1 as f32) / ui.ctx().zoom_factor();
                     ui.ctx().send_viewport_cmd(egui::ViewportCommand::InnerSize(asked));
                 }
-                apply_zoom(ui.ctx(), &state, SkinMode::Hd);
+                apply_zoom(ui.ctx(), &state);
             });
             output.textures_delta.clear();
             let window = Vec2::new(size.0 as f32, size.1 as f32);
@@ -261,16 +235,16 @@ mod tests {
     fn a_drag_past_the_windows_edge_goes_on_until_the_release() {
         use egui::{Event, PointerButton, RawInput};
         let ctx = egui::Context::default();
-        let size = scaled_size(DESIGN, 0.625);
+        let size = scaled_size(DESIGN, default_scale());
         let state = EguiState::from_size(size.0, size.1);
         let frame = |events: Vec<Event>| {
             let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(DESIGN.0 as f32, DESIGN.1 as f32));
             let input = RawInput { screen_rect: Some(screen), events, ..RawInput::default() };
             let mut settled = None;
             let mut output = ctx.run_ui(input, |ui| {
-                apply_zoom(ui.ctx(), &state, SkinMode::Hd);
+                apply_zoom(ui.ctx(), &state);
                 egui::CentralPanel::default().frame(egui::Frame::NONE).show(ui, |ui| {
-                    settled = settled.or(resize_grip(ui, &state, SkinMode::Hd));
+                    settled = settled.or(resize_grip(ui, &state));
                 });
             });
             output.textures_delta.clear();
@@ -305,7 +279,7 @@ mod tests {
         let first_zoom = std::cell::Cell::new(0.0_f32);
         let run = |state: &EguiState| {
             ctx.run_ui(egui::RawInput::default(), |_| {
-                apply_zoom(&ctx, state, SkinMode::Hd);
+                apply_zoom(&ctx, state);
                 if passes.get() == 0 {
                     first_zoom.set(ctx.zoom_factor());
                 }

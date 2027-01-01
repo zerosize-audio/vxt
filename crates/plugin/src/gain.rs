@@ -1,4 +1,4 @@
-//! The input and output level knobs: two host parameters, and the interaction both skins use to
+//! The input and output level knobs: two host parameters, and the interaction the editor uses to
 //! turn them.
 //!
 //! The input scales the host's audio before the engine hears it (the V-Synth's EXT IN, the VC-2's
@@ -84,7 +84,7 @@ pub(crate) fn param(params: &VxtParams, g: Gain) -> &FloatParam {
     }
 }
 
-/// The readout the HD rings and the LCD tooltips show: the normalized value, its default and the
+/// The readout the HD rings and the tooltips show: the normalized value, its default and the
 /// display string with the unit.
 pub(crate) fn level(params: &VxtParams, g: Gain) -> Level {
     let p = param(params, g);
@@ -139,7 +139,7 @@ pub(crate) fn set_gesture(ui: &egui::Ui, id: egui::Id, g: Gain, normalized: f32,
     edits.extend([GainEdit::Begin(g), GainEdit::Set(g, normalized), GainEdit::End(g)]);
 }
 
-/// The interaction both skins share. A drag sets the value from the pointer's movement, starting
+/// The interaction the editor's knobs share. A drag sets the value from the pointer's movement, starting
 /// from the value when the drag began. A wheel notch steps it. Alt-click resets it to `default`, and
 /// only when it differs. Every change is queued in `edits` as a complete gesture.
 pub(crate) fn interact(

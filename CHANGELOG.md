@@ -16,7 +16,13 @@ Each release's notes. The section of a version also goes into its GitHub release
 ### Changed
 
 - Patch changes are smoother, most of all the first time a patch loads.
-- The editor uses the current Zerosize UI kit on egui 0.37, so its text is drawn differently and the resize grip takes the skin's colour.
+- The editor uses the current Zerosize UI kit on egui 0.37, so its text is drawn differently and the resize grip takes the editor's colour.
+
+### Removed
+
+- The LCD skin and the LCD key are gone; projects that used them open in the HD editor.
+- The SKIN and BACKLIGHT settings are gone with them.
+- An OS other than V-Synth XT 2.02 still plays, but has no editor.
 
 ### Fixed
 

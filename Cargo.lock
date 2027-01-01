@@ -1824,7 +1824,6 @@ dependencies = [
 name = "poc"
 version = "0.1.0"
 dependencies = [
- "ab_glyph",
  "anyhow",
  "frontend",
  "machine",
@@ -2589,7 +2588,6 @@ dependencies = [
 name = "vxt-engine"
 version = "0.1.0"
 dependencies = [
- "ab_glyph",
  "anyhow",
  "assert_no_alloc",
  "audioadapter-buffers",

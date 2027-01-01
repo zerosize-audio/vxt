@@ -20,7 +20,6 @@ use crate::flow::{FlowRunner, Restored};
 use crate::card_sysex::{self, CardImage, Model, PatchNames, SysexOutbox, SysexParser};
 use crate::cache;
 use crate::engine::{CardMode, Config, Options, PanelInput, Status};
-use crate::framebuffer::Framebuffer;
 use crate::load_mute::{Load, LoadHold, LoadHolds};
 use crate::p00::{PatchFile, PatchLoadResult};
 use crate::pc_card::CardSlot;
@@ -53,8 +52,8 @@ const IDLE_SLEEP: Duration = Duration::from_micros(500);
 /// machine runs keeps the ring short of its fill, so without this limit nothing was served for as
 /// long as the underruns lasted, and a disk operation ran out of time waiting.
 const SERVE_EVERY: Duration = Duration::from_millis(5);
-/// Framebuffer publishing interval (~60 Hz for snappy HD & LCD responsiveness).
-const FB_INTERVAL: Duration = Duration::from_millis(16);
+/// Synth state publishing interval (~60 Hz, so an editor sees changes promptly).
+const STATE_INTERVAL: Duration = Duration::from_millis(16);
 /// How often the native DSP's counters are published.
 const DSP_INTERVAL: Duration = Duration::from_millis(250);
 /// Time the firmware gets to answer the last `SysEx` sent, after it has been sent: 100 ms.
@@ -201,9 +200,9 @@ pub(crate) fn run(
             .options
             .warm_jit
             .then(|| Learner::new(crate::warm::learned_path(&config.cache_dir, &hash, config.card), &m));
-        // Publish static catalog (512 patches + PCM waveforms), initial live synth state, and an
-        // initial 320×240 LCD frame before reporting Ready so frame 1 is instantaneous in both skins.
-        let mut synth_sync = SynthSync::init(&m, shared, &config.framebuffer);
+        // Publish static catalog (512 patches + PCM waveforms) and the initial live synth state before
+        // reporting Ready, so the first read after Ready already has them.
+        let mut synth_sync = SynthSync::init(&m, shared);
         let mut card = CardSync::new(config.card);
         let origin = m.cycles;
         state::prepare(&m, shared);
@@ -976,30 +975,19 @@ impl CompileWatch {
     }
 }
 
-/// Live synth state & LCD publisher owned by the worker thread.
+/// Live synth state publisher owned by the worker thread.
 ///
 /// Reads bit-packed synth parameters directly from `m.board.xt_ram` (~50 µs, zero firmware GUI
-/// hooks, zero JIT stop PCs) and only renders the `320×240` VRAM framebuffer when the LCD skin is
-/// active or a non-V-Synth OS (such as VC-1 or VC-2) is running.
+/// hooks, zero JIT stop PCs) and publishes them when they change.
 struct SynthSync {
     last_state: Option<SynthState>,
     generation: u64,
-    was_hd: bool,
 }
 
 impl SynthSync {
-    fn init(m: &Machine, shared: &Shared, fb: &Framebuffer) -> Self {
+    fn init(m: &Machine, shared: &Shared) -> Self {
         Self::refresh_catalog(m, shared);
-        // Seed initial 320×240 VRAM frame so switching to LCD skin (or VC cards) shows immediately.
-        if let Ok(mut buf) = shared.framebuffer.lock() {
-            buf.resize(fb.pixels(), 0);
-            m.board.video.render(&mut buf, fb.width, fb.height, fb.base, fb.stride);
-        }
-        let mut sync = Self {
-            last_state: None,
-            generation: 0,
-            was_hd: shared.hd_enabled.load(Ordering::Relaxed),
-        };
+        let mut sync = Self { last_state: None, generation: 0 };
         sync.publish_synth(m, shared);
         sync
     }
@@ -1013,7 +1001,7 @@ impl SynthSync {
         }
     }
 
-    fn publish_synth(&mut self, m: &Machine, shared: &Shared) -> bool {
+    fn publish_synth(&mut self, m: &Machine, shared: &Shared) {
         match SynthState::read_from_machine(m) {
             Some(mut current) => {
                 let changed = self.last_state.as_ref().is_none_or(|prev| !prev.same_params(&current));
@@ -1025,7 +1013,6 @@ impl SynthSync {
                     }
                     self.last_state = Some(current);
                 }
-                true
             }
             None => {
                 if self.last_state.take().is_some()
@@ -1033,7 +1020,6 @@ impl SynthSync {
                 {
                     *slot = None;
                 }
-                false
             }
         }
     }
@@ -1135,7 +1121,7 @@ fn play(
     let mut abandoned_logged = 0usize;
     let opts = &config.options;
     let mut pending: VecDeque<Scheduled> = VecDeque::new();
-    let mut last_fb: Option<Instant> = None;
+    let mut last_state: Option<Instant> = None;
     let mut last_dsp: Option<Instant> = None;
     let mut prerolled = false;
     // Set once the compile threads have been narrowed to `STEADY_COMPILE_THREADS`.
@@ -1201,11 +1187,6 @@ fn play(
             && !card_slot.is_busy()
             && shared.card_pending_in.load(Ordering::Acquire) == 0;
         guard.watch(m, card, shared, clock_external, gate);
-        let hd_on = shared.hd_enabled.load(Ordering::Relaxed);
-        if hd_on != synth_sync.was_hd {
-            synth_sync.was_hd = hd_on;
-            last_fb = None;
-        }
         feed_ext_audio(m, in_frames, ext_keep);
         take_midi(midi, &mut pending, origin, card, shared);
         let mut card_commands = 0u64;
@@ -1417,10 +1398,10 @@ fn play(
                 );
                 card.pump(m, shared);
                 shared.cycles.store(m.cycles, Ordering::Relaxed);
-                publish_display(m, shared, &config.framebuffer, synth_sync, &mut last_fb);
+                publish_state(m, shared, synth_sync, &mut last_state);
                 continue;
             }
-            publish_display(m, shared, &config.framebuffer, synth_sync, &mut last_fb);
+            publish_state(m, shared, synth_sync, &mut last_state);
             sleeper.sleep(IDLE_SLEEP);
             continue;
         }
@@ -1502,9 +1483,9 @@ fn play(
             }
             shared.skipped_cycles.store(m.skipped_cycles, Ordering::Relaxed);
             publish_dsp(m, shared, &mut last_dsp);
-            publish_display(m, shared, &config.framebuffer, synth_sync, &mut last_fb);
+            publish_state(m, shared, synth_sync, &mut last_state);
         }
-        publish_display(m, shared, &config.framebuffer, synth_sync, &mut last_fb);
+        publish_state(m, shared, synth_sync, &mut last_state);
     }
     if let Some(l) = learner {
         l.finish(m);
@@ -2848,31 +2829,16 @@ fn publish_dsp(m: &Machine, shared: &Shared, last: &mut Option<Instant>) {
     }
 }
 
-fn publish_display(
-    m: &Machine,
-    shared: &Shared,
-    fb: &Framebuffer,
-    synth_sync: &mut SynthSync,
-    last: &mut Option<Instant>,
-) {
-    if !shared.framebuffer_enabled.load(Ordering::Relaxed) {
+fn publish_state(m: &Machine, shared: &Shared, synth_sync: &mut SynthSync, last: &mut Option<Instant>) {
+    if !shared.state_publishing.load(Ordering::Relaxed) {
         return;
     }
     let now = Instant::now();
-    if last.is_some_and(|t| now.duration_since(t) < FB_INTERVAL) {
+    if last.is_some_and(|t| now.duration_since(t) < STATE_INTERVAL) {
         return;
     }
     *last = Some(now);
-    let hd_on = shared.hd_enabled.load(Ordering::Relaxed);
-    let has_synth = synth_sync.publish_synth(m, shared);
-    // Only rasterize the 320×240 VRAM LCD when in LCD skin OR when no native synth state is active
-    // (e.g., VC-1 D-50 or VC-2 Vocal Designer mode). In Native HD V-Synth mode, zero VRAM cost!
-    if (!hd_on || !has_synth)
-        && let Ok(mut buf) = shared.framebuffer.lock()
-    {
-        buf.resize(fb.pixels(), 0);
-        m.board.video.render(&mut buf, fb.width, fb.height, fb.base, fb.stride);
-    }
+    synth_sync.publish_synth(m, shared);
 }
 
 #[cfg(test)]
@@ -3352,7 +3318,7 @@ mod tests {
     /// look that lets it run on, a `larger` block than any before, sent then, must find what it
     /// takes queued. Returns the frames queued when it gave way.
     fn run_capture(f: &FillControl, pull: usize, block: usize, larger: usize) -> usize {
-        let shared = Shared::new(0, 4096);
+        let shared = Shared::new(4096);
         let (_tx, mut rx) = rtrb::RingBuffer::<TimedMidi>::new(8);
         let none = VecDeque::new();
         let pause = Duration::from_millis(25);
@@ -3445,7 +3411,7 @@ mod tests {
     #[test]
     fn a_capture_gives_way_to_the_floor_and_to_music_taken_or_not() {
         use crate::state::GiveWay;
-        let shared = Shared::new(0, 4096);
+        let shared = Shared::new(4096);
         let (mut tx, mut rx) = rtrb::RingBuffer::<TimedMidi>::new(8);
         let msg = |bytes: [u8; 3]| TimedMidi { frame: 0, len: 3, bytes };
         let mut pending = VecDeque::new();
@@ -3472,7 +3438,7 @@ mod tests {
     #[test]
     fn a_note_left_pending_holds_a_capture_back_only_while_the_host_pulls() {
         use crate::state::GiveWay;
-        let shared = Shared::new(0, 4096);
+        let shared = Shared::new(4096);
         let (_tx, mut rx) = rtrb::RingBuffer::<TimedMidi>::new(8);
         let note = TimedMidi { frame: 0, len: 3, bytes: [0x90, 60, 100] };
         let at = 1_000_000;
@@ -3504,7 +3470,7 @@ mod tests {
     #[test]
     fn a_larger_block_mid_capture_raises_the_floor_at_once() {
         use crate::state::GiveWay;
-        let shared = Shared::new(0, 4096);
+        let shared = Shared::new(4096);
         let (_tx, mut rx) = rtrb::RingBuffer::<TimedMidi>::new(8);
         let none = VecDeque::new();
         shared.host_pull.store(512 + 256 + 64, Ordering::Relaxed);
@@ -3669,7 +3635,7 @@ mod tests {
 
     #[test]
     fn a_program_change_keeps_the_queued_controller_setup() {
-        let shared = Shared::new(0, 4096);
+        let shared = Shared::new(4096);
         let mut card = CardSync::new(CardMode::VSynth);
         let setup = setup_messages();
         for msg in &setup {
@@ -3734,7 +3700,7 @@ mod tests {
     /// with a new generation even when no byte changed.
     #[test]
     fn a_card_flow_end_reads_the_card_again_and_settles_the_image() {
-        let shared = Shared::new(0, 4096);
+        let shared = Shared::new(4096);
         let model = Model::Vc2;
         let dump = card_sysex::dump_requests(model);
         let mut card = CardSync::new(CardMode::Vc2);
@@ -3780,7 +3746,7 @@ mod tests {
 
     #[test]
     fn a_new_clock_source_replaces_the_one_kept_for_program_changes() {
-        let shared = Shared::new(0, 4096);
+        let shared = Shared::new(4096);
         let mut card = CardSync::new(CardMode::VSynth);
         card.keep = vec![crate::controllers::clock_source_message(false)];
         card.keep.extend(setup_messages());
@@ -3865,7 +3831,7 @@ mod tests {
     /// target: the queue dips under the target during the pause, as the host pulls it down.
     #[test]
     fn an_unboosted_capture_gives_way_only_to_the_pull_floor() {
-        let shared = Shared::new(0, 4096);
+        let shared = Shared::new(4096);
         let (_tx, mut rx) = rtrb::RingBuffer::<TimedMidi>::new(8);
         let pending = VecDeque::new();
         let pause = Duration::from_millis(30);
@@ -3891,7 +3857,7 @@ mod tests {
     /// margin and `CAPTURE_FLOOR`, so a queue that underran at the grown fill is not taken below it.
     #[test]
     fn an_unboosted_capture_keeps_the_fill_margin_above_the_pull() {
-        let shared = Shared::new(0, 4096);
+        let shared = Shared::new(4096);
         let (_tx, mut rx) = rtrb::RingBuffer::<TimedMidi>::new(8);
         let pending = VecDeque::new();
         let pause = Duration::from_millis(30);
@@ -3932,7 +3898,7 @@ mod tests {
     /// pull as before. A host pull of zero (not known) stays zero.
     #[test]
     fn an_unboosted_floor_is_the_least_fill_plus_the_margin_and_the_capture_floor() {
-        let shared = Shared::new(0, 4096);
+        let shared = Shared::new(4096);
         shared.host_pull.store(832, Ordering::Relaxed);
         shared.fill_floor.store(1377, Ordering::Relaxed);
         assert_eq!(pull_for(&shared, false), 1377, "unboosted: the least fill");
@@ -3965,7 +3931,7 @@ mod tests {
     /// (so `capture_possible` refuses it), while a boosted one keeps the host's pull as before.
     #[test]
     fn an_unknown_least_fill_admits_no_unboosted_capture() {
-        let shared = Shared::new(0, 4096);
+        let shared = Shared::new(4096);
         shared.host_pull.store(832, Ordering::Relaxed);
         assert_eq!(pull_for(&shared, false), 0, "unboosted, the least fill not known: refused");
         assert_eq!(pull_for(&shared, true), 832, "boosted: the host's pull");
@@ -4070,7 +4036,7 @@ mod tests {
     #[cfg(feature = "profiling")]
     #[test]
     fn guard_lines_keep_the_newest_ones_stamped_and_are_taken_once() {
-        let shared = Arc::new(Shared::new(0, 4096));
+        let shared = Arc::new(Shared::new(4096));
         let (tx, _rx) = std::sync::mpsc::channel();
         let requester = crate::state::StateRequester::new(tx, Arc::clone(&shared));
         for i in 0..GUARD_LINES + 5 {
@@ -4369,7 +4335,7 @@ mod tests {
     fn pumping_a_clock_dt1_records_its_cycle() {
         let mut m = Machine::new(vec![0; 0x20000], machine::Model::VSynthXt, None);
         let mut card = CardSync::new(CardMode::VSynth);
-        let shared = Shared::new(0, 4096);
+        let shared = Shared::new(4096);
         card.outbox.push(crate::controllers::clock_source_message(false));
         m.cycles = 42;
         card.pump(&mut m, &shared);
@@ -4382,7 +4348,7 @@ mod tests {
         let mut m = Machine::new(vec![0; 0x20000], machine::Model::VSynthXt, None);
         m.board.xt_ram = crate::synth_state::healthy_midi_ram();
         let mut card = CardSync::new(CardMode::VSynth);
-        let shared = Shared::new(0, 4096);
+        let shared = Shared::new(4096);
         card.outbox.push(crate::controllers::clock_source_message(false));
         m.cycles = 42;
         card.pump(&mut m, &shared);
@@ -4547,7 +4513,7 @@ mod tests {
         card.clock_dt1_at = Some(0);
         card.clock_dt1_write = Some(synth_state::MIDI_RING_START_VA);
         card.reply_until = u64::MAX;
-        let shared = Shared::new(0, 4096);
+        let shared = Shared::new(4096);
         let mut guard = MidiGuard::default();
         m.cycles = 0;
         guard.watch(&mut m, &mut card, &shared, false, true);
@@ -4574,7 +4540,7 @@ mod tests {
         card.clock_dt1_at = Some(0);
         card.clock_dt1_write = Some(synth_state::MIDI_RING_START_VA);
         card.reply_until = 0;
-        let shared = Shared::new(0, 4096);
+        let shared = Shared::new(4096);
         let mut guard = MidiGuard::default();
         for k in 0..=6u64 {
             m.cycles = k * MIDI_STALL_CYCLES;
@@ -4608,7 +4574,7 @@ mod tests {
         card.clock_dt1_at = Some(0);
         card.clock_dt1_write = Some(synth_state::MIDI_RING_START_VA);
         card.reply_until = u64::MAX;
-        let shared = Shared::new(0, 4096);
+        let shared = Shared::new(4096);
         let mut guard = MidiGuard::default();
         m.cycles = 0;
         guard.watch(&mut m, &mut card, &shared, false, true);
@@ -4637,7 +4603,7 @@ mod tests {
         card.clock_dt1_write = Some(synth_state::MIDI_RING_START_VA);
         card.keep = vec![crate::controllers::clock_source_message(false)];
         card.reply_until = 0;
-        let shared = Shared::new(0, 4096);
+        let shared = Shared::new(4096);
         let mut guard = MidiGuard::default();
         m.cycles = 0;
         guard.watch(&mut m, &mut card, &shared, false, true);
@@ -4663,7 +4629,7 @@ mod tests {
         card.clock_dt1_at = Some(0);
         card.clock_dt1_write = Some(synth_state::MIDI_RING_START_VA);
         card.reply_until = u64::MAX;
-        let shared = Shared::new(0, 4096);
+        let shared = Shared::new(4096);
         let mut guard = MidiGuard::default();
         m.cycles = 0;
         guard.watch(&mut m, &mut card, &shared, false, true);
@@ -4703,7 +4669,7 @@ mod tests {
         card.clock_dt1_at = Some(0);
         card.clock_dt1_write = Some(synth_state::MIDI_RING_START_VA);
         card.reply_until = u64::MAX;
-        let shared = Shared::new(0, 4096);
+        let shared = Shared::new(4096);
         let mut guard = MidiGuard { notes_off_at_recovery: true, ..MidiGuard::default() };
         m.cycles = 0;
         guard.watch(&mut m, &mut card, &shared, false, true);
@@ -4736,7 +4702,7 @@ mod tests {
         card.clock_dt1_at = Some(0);
         card.clock_dt1_write = Some(synth_state::MIDI_RING_START_VA);
         card.reply_until = u64::MAX;
-        let shared = Shared::new(0, 4096);
+        let shared = Shared::new(4096);
         let mut guard = MidiGuard::default();
         m.cycles = 0;
         guard.watch(&mut m, &mut card, &shared, false, true);
@@ -4753,7 +4719,7 @@ mod tests {
     fn a_held_clock_sends_no_clock_source_from_settle_park_or_pump() {
         let mut m = Machine::new(vec![0; 0x20000], machine::Model::VSynthXt, None);
         m.board.xt_ram = synth_state::midi_ram(&[synth_state::MIDI_RELAY_NODE_VA]);
-        let shared = Shared::new(0, 4096);
+        let shared = Shared::new(4096);
         let flows = FlowRunner::new();
         let mut card = CardSync::new(CardMode::VSynth);
         let mut guard = MidiGuard::default();
@@ -4779,7 +4745,7 @@ mod tests {
     fn park_parks_the_clock_when_not_held() {
         let mut m = Machine::new(vec![0; 0x20000], machine::Model::VSynthXt, None);
         m.board.xt_ram = synth_state::midi_ram(&[synth_state::MIDI_RELAY_NODE_VA]);
-        let shared = Shared::new(0, 4096);
+        let shared = Shared::new(4096);
 
         let mut card = CardSync::new(CardMode::VSynth);
         let mut guard = MidiGuard::default();
@@ -4826,7 +4792,7 @@ mod tests {
         card.clock_dt1_at = Some(0);
         card.clock_dt1_write = Some(synth_state::MIDI_RING_START_VA);
         card.reply_until = u64::MAX;
-        let shared = Shared::new(0, 4096);
+        let shared = Shared::new(4096);
         let mut guard = MidiGuard::default();
         m.cycles = 0;
         guard.watch(&mut m, &mut card, &shared, false, true);
@@ -5018,7 +4984,7 @@ mod tests {
         card.clock_dt1_at = Some(0);
         card.clock_dt1_write = Some(synth_state::MIDI_RING_START_VA);
         card.reply_until = u64::MAX;
-        let shared = Shared::new(0, 4096);
+        let shared = Shared::new(4096);
         let mut guard = MidiGuard::default();
         m.cycles = 0;
         guard.watch(&mut m, &mut card, &shared, false, true);
@@ -5048,7 +5014,7 @@ mod tests {
         card.clock_dt1_at = Some(0);
         card.clock_dt1_write = Some(synth_state::MIDI_RING_START_VA);
         card.reply_until = u64::MAX;
-        let shared = Shared::new(0, 4096);
+        let shared = Shared::new(4096);
         let mut guard = MidiGuard::default();
         m.cycles = 0;
         guard.watch(&mut m, &mut card, &shared, false, true);
@@ -5102,7 +5068,7 @@ mod tests {
         let mut m = Machine::new(vec![0; 0x20000], machine::Model::VSynthXt, None);
         m.board.xt_ram = synth_state::midi_ram(&[synth_state::MIDI_RELAY_NODE_VA]);
         let mut card = CardSync::new(CardMode::VSynth);
-        let shared = Shared::new(0, 4096);
+        let shared = Shared::new(4096);
         let mut guard = MidiGuard { clock_sent: Some(true), ..MidiGuard::default() };
         let mut flows = FlowRunner::new();
         flows.submit_leave_restored(Restored::OnDisk);
@@ -5126,7 +5092,7 @@ mod tests {
         let mut m = Machine::new(vec![0; 0x20000], machine::Model::VSynthXt, None);
         m.board.xt_ram = synth_state::midi_ram(&[synth_state::MIDI_RELAY_NODE_VA]);
         let mut card = CardSync::new(CardMode::VSynth);
-        let shared = Shared::new(0, 4096);
+        let shared = Shared::new(4096);
         let mut guard = MidiGuard { clock_sent: Some(true), ..MidiGuard::default() };
         let mut flows = FlowRunner::new();
         flows.submit_leave_restored(Restored::OnDisk);
@@ -5140,7 +5106,7 @@ mod tests {
     #[test]
     fn the_loop_rotates_the_midi_head_only_once_the_guest_ring_is_read_empty() {
         let mut m = Machine::new(vec![0; 0x20000], machine::Model::VSynthXt, None);
-        let shared = Shared::new(0, 4096);
+        let shared = Shared::new(4096);
         let flows = FlowRunner::new();
         let mut card = CardSync::new(CardMode::VSynth);
         let mut guard = MidiGuard::default();

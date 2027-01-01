@@ -1,7 +1,7 @@
 //! What the V-Synth OS shows on its screen, read from its own text draw calls.
 //!
 //! The OS draws every title, button label, list row and dialog line through one text routine,
-//! which [`machine::hd_gfx::HdDrawRecorder`] intercepts (the HD renderer's hook). [`ScreenText`]
+//! which [`machine::hd_gfx::HdDrawRecorder`] intercepts. [`ScreenText`]
 //! replays those calls, and the fills that erase them, into the set of texts the LCD shows now, so
 //! a flow can ask which screen or dialog is up without looking at pixels. Only short UI texts the
 //! OS draws are matched (screen titles, button labels, dialog words); no bitmaps are read.

@@ -57,47 +57,30 @@ use vxt_engine::{AudioPort, CardMode, HostResampler, InputResampler, ENGINE_RATE
 use crate::hub::Hub;
 use crate::kind::{Effect, Instrument, Kind};
 use crate::mute::OutputMute;
-use crate::skin::layout::SkinMode;
 
-/// The HD skin's design size in logical points: the screen, which is the whole window, at 100 %
-/// (a 320 x 240 LCD at 2x). The window is a multiple of it chosen with the resize grip, and opens
-/// at [`window_scale::default_scale`] (see [`default_editor_size`]).
+/// The editor's design size in logical points: the screen, which is the whole window, at 100 %.
+/// The window is a multiple of it chosen with the resize grip, and opens at
+/// [`window_scale::default_scale`] (see [`default_editor_size`]).
 pub const EDITOR_SIZE: (u32, u32) = (1280, 960);
 
-/// The editor window in logical points for `skin`: [`EDITOR_SIZE`] for HD, the hardware-copy panel
-/// for LCD.
+/// The editor's design size in logical points (see [`EDITOR_SIZE`]).
 #[must_use]
-pub const fn editor_size(skin: SkinMode) -> (u32, u32) {
-    match skin {
-        SkinMode::Hd => EDITOR_SIZE,
-        SkinMode::Lcd => panels::xt::XT_SIZE,
-    }
+pub const fn editor_size() -> (u32, u32) {
+    EDITOR_SIZE
 }
 
-/// The window size `skin` opens at before the grip has chosen one: its design size at the skin's
+/// The window size the editor opens at before the grip has chosen one: its design size at the
 /// default scale.
 #[must_use]
-pub fn default_editor_size(skin: SkinMode) -> (u32, u32) {
-    window_scale::scaled_size(editor_size(skin), window_scale::default_scale(skin))
+pub fn default_editor_size() -> (u32, u32) {
+    window_scale::scaled_size(editor_size(), window_scale::default_scale())
 }
 
-/// The skin saved in the plugin state, `Hd` when it is missing or unknown.
-#[must_use]
-pub fn persisted_skin(params: &VxtParams) -> SkinMode {
-    params
-        .skin
-        .lock()
-        .ok()
-        .and_then(|name| SkinMode::from_name(&name))
-        .unwrap_or_default()
-}
-
-/// Keep the editor's saved size when it is the persisted skin's panel at a scale in range, and
-/// set it to the skin's panel at `fallback_scale` otherwise: a size of another shape (another
-/// skin's, or an older build's) must not reach the host or the window. Never blocks, and runs off
-/// the audio thread.
-pub fn pin_editor_size(state: &Arc<EguiState>, skin: SkinMode, fallback_scale: f32) {
-    let design = editor_size(skin);
+/// Keep the editor's saved size when it is the design's shape at a scale in range, and set it to
+/// the design at `fallback_scale` otherwise: a size of another shape (an older build's) must not
+/// reach the host or the window. Never blocks, and runs off the audio thread.
+pub fn pin_editor_size(state: &Arc<EguiState>, fallback_scale: f32) {
+    let design = editor_size();
     let scale = window_scale::scale_of(state.size(), design).unwrap_or(fallback_scale);
     let (width, height) = window_scale::scaled_size(design, scale);
     if state.size() == (width, height) {
@@ -108,11 +91,10 @@ pub fn pin_editor_size(state: &Arc<EguiState>, skin: SkinMode, fallback_scale: f
     }
 }
 
-/// [`pin_editor_size`] for `params`' persisted skin, with the global scale this instance started
-/// from for that skin (see `settings`) when the saved size is not the skin's.
+/// [`pin_editor_size`] for `params`, with the global scale this instance started from (see
+/// `settings`) when the saved size is not the design's.
 pub fn pin_persisted_editor_size(params: &VxtParams) {
-    let skin = persisted_skin(params);
-    pin_editor_size(&params.editor_state, skin, params.settings.start().scale(skin));
+    pin_editor_size(&params.editor_state, params.settings.start().scale);
 }
 
 /// Whether clock ticks keep going at the host tempo while the transport is stopped. With the XT on
@@ -210,12 +192,6 @@ pub struct VxtParams {
     pub beam: IntParam,
     #[persist = "package-path"]
     pub package_path: Mutex<String>,
-    /// The backlight colour of the panel's keys and readouts: `red` (default), `amber` or `green`.
-    #[persist = "backlight"]
-    pub backlight: Mutex<String>,
-    /// Visual skin: `hd` (default: the graphite face with the native editor) or `lcd` (the hardware-copy panel around the original 320×240 LCD).
-    #[persist = "skin"]
-    pub skin: Mutex<String>,
     /// Latency: `normal` (default), `low` or `lowest`. See `buffer`.
     #[persist = "buffer"]
     pub buffer: buffer::BufferField,
@@ -231,8 +207,8 @@ pub struct VxtParams {
     #[persist = "card-file"]
     pub pc_card: state::PcCardField,
     /// The editor's size. Saved under a new key: the old `editor-state` key holds sizes from earlier
-    /// builds (760 x 700, 760 x 600) and is no longer read. The size is pinned to the persisted
-    /// skin's size whatever is loaded (see [`pin_editor_size`] and [`editor_size`]).
+    /// builds (760 x 700, 760 x 600) and is no longer read. The size is pinned to the editor's
+    /// design shape whatever is loaded (see [`pin_editor_size`] and [`editor_size`]).
     #[persist = "editor-state-v2"]
     pub editor_state: Arc<EguiState>,
     /// The emulator's state as a delta against the cached boot snapshot (base64). See `state`.
@@ -297,8 +273,6 @@ impl<K: Kind> Vxt<K> {
                 pad_y: controller::int_param(Controller::PadY),
                 beam: controller::int_param(Controller::Beam),
                 package_path: Mutex::new(String::new()),
-                backlight: Mutex::new(start.backlight.name().to_owned()),
-                skin: Mutex::new(start.skin.name().to_owned()),
                 buffer: {
                     let field = buffer::BufferField::new(Arc::clone(&hub));
                     field.choose(start.buffer);
@@ -309,7 +283,7 @@ impl<K: Kind> Vxt<K> {
                 card: state::CardField::new(Arc::clone(&hub)),
                 pc_card: state::PcCardField::new(Arc::clone(&hub)),
                 editor_state: {
-                    let (width, height) = window_scale::scaled_size(editor_size(start.skin), start.scale(start.skin));
+                    let (width, height) = window_scale::scaled_size(editor_size(), start.scale);
                     EguiState::from_size(width, height)
                 },
                 machine_state: state::MachineState::new(Arc::clone(&hub)),
@@ -461,8 +435,6 @@ impl<K: Kind> Vxt<K> {
 
     /// The package path from the persisted state, or the environment or config file.
     fn start_engine(&self) {
-        let skin = persisted_skin(&self.params);
-        self.hub.set_hd_wanted(skin == SkinMode::Hd);
         let card = self.start_card();
         let persisted = self.params.package_path.lock().map(|p| p.clone()).unwrap_or_default();
         match config::resolve_package(&persisted) {
@@ -886,35 +858,24 @@ mod tests {
         <Arc<EguiState> as PersistentField<'_, EguiState>>::set(&params.editor_state, stale);
         assert_eq!(params.editor_state.size(), (760, 700), "the stale size was loaded");
 
-        pin_editor_size(&params.editor_state, SkinMode::Hd, window_scale::default_scale(SkinMode::Hd));
-        assert_eq!(params.editor_state.size(), default_editor_size(SkinMode::Hd));
+        pin_editor_size(&params.editor_state, window_scale::default_scale());
+        assert_eq!(params.editor_state.size(), default_editor_size());
 
         let framed = Arc::into_inner(EguiState::from_size(720, 606)).expect("unshared");
         <Arc<EguiState> as PersistentField<'_, EguiState>>::set(&params.editor_state, framed);
-        pin_editor_size(&params.editor_state, SkinMode::Hd, window_scale::default_scale(SkinMode::Hd));
-        assert_eq!(params.editor_state.size(), default_editor_size(SkinMode::Hd));
+        pin_editor_size(&params.editor_state, window_scale::default_scale());
+        assert_eq!(params.editor_state.size(), default_editor_size());
     }
 
-    /// The LCD skin pins to its own, wider panel size, and the HD skin pins back to its default size.
-    #[test]
-    fn the_editor_size_follows_the_persisted_skin() {
-        let params = VxtEmulator::default().params.clone();
-        pin_editor_size(&params.editor_state, SkinMode::Lcd, window_scale::default_scale(SkinMode::Lcd));
-        assert_eq!(params.editor_state.size(), default_editor_size(SkinMode::Lcd));
-        pin_editor_size(&params.editor_state, SkinMode::Hd, window_scale::default_scale(SkinMode::Hd));
-        assert_eq!(params.editor_state.size(), default_editor_size(SkinMode::Hd));
-        assert_eq!(editor_size(SkinMode::Lcd), panels::xt::XT_SIZE);
-    }
 
-    /// A size the resize grip chose (the panel at 75 %) is kept, and kept at that scale when the
-    /// skin changes.
+    /// A size the resize grip chose (the panel at 75 %) is kept.
     #[test]
     fn a_scaled_editor_size_is_kept() {
         let params = VxtEmulator::default().params.clone();
         let scaled = window_scale::scaled_size(EDITOR_SIZE, 0.75);
         let saved = Arc::into_inner(EguiState::from_size(scaled.0, scaled.1)).expect("unshared");
         <Arc<EguiState> as PersistentField<'_, EguiState>>::set(&params.editor_state, saved);
-        pin_editor_size(&params.editor_state, SkinMode::Hd, window_scale::default_scale(SkinMode::Hd));
+        pin_editor_size(&params.editor_state, window_scale::default_scale());
         assert_eq!(params.editor_state.size(), scaled);
     }
 
@@ -1022,33 +983,26 @@ mod tests {
     }
 
     /// A new instance starts from the global settings, and its window opens at the global scale
-    /// for its skin, which pinning keeps.
+    /// which pinning keeps.
     #[test]
     fn a_new_instance_starts_from_the_global_settings() {
         let dir = settings::tests::TempDir::new("new-instance");
         std::fs::write(dir.file(), GLOBALS).expect("written");
         let plugin = plugin_with_globals(&dir);
         let params = &plugin.params;
-        assert_eq!(persisted_skin(params), SkinMode::Lcd);
-        assert_eq!(params.backlight.lock().expect("not poisoned").as_str(), "amber");
         assert_eq!(params.buffer.get(), buffer::Buffer::Low);
         assert_eq!(params.daw_sync.lock().expect("not poisoned").as_str(), "off");
         assert!(!plugin.daw_sync);
         assert!(!params.bg3d.load(Ordering::Relaxed), "the 3D background from the globals");
-        let at_global = window_scale::scaled_size(editor_size(SkinMode::Lcd), 1.0);
+        // The old `scale-hd = 1.5` over the 640 x 480 screen: 0.75 over the canvas.
+        let at_global = window_scale::scaled_size(editor_size(), 0.75);
         assert_eq!(params.editor_state.size(), at_global);
         pin_persisted_editor_size(params);
         assert_eq!(params.editor_state.size(), at_global, "pinning keeps the global scale");
         // What the host saves for this instance carries the global values.
         let fields = params.serialize_fields();
-        assert_eq!(fields.get("skin").map(String::as_str), Some("\"lcd\""));
         assert_eq!(fields.get("buffer").map(String::as_str), Some("\"low\""));
-
-        // A project with the HD skin and no size it can use opens at the global HD scale: the old
-        // `scale-hd = 1.5` over the 640 x 480 screen, so 0.75 over the canvas.
-        "hd".clone_into(&mut params.skin.lock().expect("not poisoned"));
-        pin_persisted_editor_size(params);
-        assert_eq!(params.editor_state.size(), window_scale::scaled_size(EDITOR_SIZE, 0.75));
+        assert!(!fields.contains_key("skin") && !fields.contains_key("backlight"), "the removed fields are not saved");
     }
 
     /// Without a settings file a new instance has the built-in defaults.
@@ -1056,9 +1010,8 @@ mod tests {
     fn without_global_settings_a_new_instance_has_the_defaults() {
         let dir = settings::tests::TempDir::new("no-file");
         let plugin = plugin_with_globals(&dir);
-        assert_eq!(persisted_skin(&plugin.params), SkinMode::Hd);
         assert_eq!(plugin.params.buffer.get(), buffer::Buffer::DEFAULT);
-        assert_eq!(plugin.params.editor_state.size(), default_editor_size(SkinMode::Hd));
+        assert_eq!(plugin.params.editor_state.size(), default_editor_size());
         assert!(plugin.daw_sync);
         assert!(plugin.params.bg3d.load(Ordering::Relaxed));
         assert!(!dir.file().exists(), "making an instance writes nothing");
@@ -1078,12 +1031,10 @@ mod tests {
         let plugin = plugin_with_globals(&dir);
         plugin.params.deserialize_fields(&project);
         let params = &plugin.params;
-        assert_eq!(persisted_skin(params), SkinMode::Hd);
-        assert_eq!(params.backlight.lock().expect("not poisoned").as_str(), "red");
         assert_eq!(params.buffer.get(), buffer::Buffer::DEFAULT);
         assert_eq!(params.daw_sync.lock().expect("not poisoned").as_str(), "off", "the global value");
         pin_persisted_editor_size(params);
-        assert_eq!(params.editor_state.size(), default_editor_size(SkinMode::Hd), "the project's size");
+        assert_eq!(params.editor_state.size(), default_editor_size(), "the project's size");
 
         let mut state = editor::State::new(Arc::clone(&plugin.hub), Arc::clone(&plugin.params));
         let ctx = nih_plug_egui::egui::Context::default();
@@ -1093,7 +1044,7 @@ mod tests {
         assert_eq!(std::fs::read_dir(&dir.0).expect("folder").count(), 1, "nothing else was written");
     }
 
-    /// The HD window opens at 125 %, 800 x 600; the LCD skin at two thirds of its panel's width.
+    /// The editor is laid out on the UI kit's canvas.
     #[test]
     #[allow(clippy::cast_precision_loss, reason = "the canvas is 1280 x 960, exact in f32")]
     fn the_hd_editor_is_the_ui_kits_canvas() {
@@ -1105,7 +1056,50 @@ mod tests {
     fn the_default_editor_size_is_the_screen_at_its_default_scale() {
         let params = VxtEmulator::default().params.clone();
         assert_eq!(params.editor_state.size(), (800, 600));
-        assert_eq!(default_editor_size(SkinMode::Lcd), (1040, 381));
+        assert_eq!(default_editor_size(), (800, 600));
+    }
+
+    /// A project saved with the removed LCD skin: `skin` and `backlight` are unknown keys now, and
+    /// its window is the LCD panel's shape (1040 x 381). It loads without error and opens the editor
+    /// at the global size, with the other settings it carries.
+    #[test]
+    fn an_old_lcd_project_opens_the_editor_at_the_global_size() {
+        let dir = settings::tests::TempDir::new("old-lcd-project");
+        std::fs::write(dir.file(), "scale-hd = 1.5\n").expect("written");
+        let plugin = plugin_with_globals(&dir);
+        let mut project = VxtEmulator::with_settings(settings::Global::default()).params.serialize_fields();
+        let lcd_panel = Arc::into_inner(EguiState::from_size(1040, 381)).expect("unshared");
+        let sized = VxtEmulator::default();
+        <Arc<EguiState> as PersistentField<'_, EguiState>>::set(&sized.params.editor_state, lcd_panel);
+        project.insert("editor-state-v2".into(), sized.params.serialize_fields()["editor-state-v2"].clone());
+        project.insert("skin".into(), "\"lcd\"".into());
+        project.insert("backlight".into(), "\"green\"".into());
+
+        plugin.params.deserialize_fields(&project);
+        assert_eq!(plugin.params.editor_state.size(), (1040, 381), "the restored size, before pinning");
+        pin_persisted_editor_size(&plugin.params);
+        assert_eq!(plugin.params.editor_state.size(), window_scale::scaled_size(editor_size(), 0.75), "the global HD scale");
+        let mut state = editor::State::new(Arc::clone(&plugin.hub), Arc::clone(&plugin.params));
+        let ctx = nih_plug_egui::egui::Context::default();
+        ctx.run_ui(nih_plug_egui::egui::RawInput::default(), |_| editor::build(&ctx, &mut state)).drop_without_applying_deltas();
+        ctx.run_ui(nih_plug_egui::egui::RawInput::default(), |ui| editor::draw(ui, &mut state)).drop_without_applying_deltas();
+        assert_eq!(plugin.params.editor_state.size(), window_scale::scaled_size(editor_size(), 0.75));
+    }
+
+    /// A project with an HD window keeps its size.
+    #[test]
+    fn an_hd_project_keeps_its_window_size() {
+        let dir = settings::tests::TempDir::new("hd-project");
+        let plugin = plugin_with_globals(&dir);
+        let kept = window_scale::scaled_size(EDITOR_SIZE, 1.1);
+        let mut project = VxtEmulator::with_settings(settings::Global::default()).params.serialize_fields();
+        let saved = Arc::into_inner(EguiState::from_size(kept.0, kept.1)).expect("unshared");
+        let sized = VxtEmulator::default();
+        <Arc<EguiState> as PersistentField<'_, EguiState>>::set(&sized.params.editor_state, saved);
+        project.insert("editor-state-v2".into(), sized.params.serialize_fields()["editor-state-v2"].clone());
+        plugin.params.deserialize_fields(&project);
+        pin_persisted_editor_size(&plugin.params);
+        assert_eq!(plugin.params.editor_state.size(), kept);
     }
 
     /// Without a load, an offline block does not wait.

@@ -2,7 +2,7 @@
 //!
 //! Boots the OS package (or loads its cached boot snapshot), then pulls audio the way a host does
 //! and measures four cases of `seconds` each: `idle` (pulling, no notes), `playing` (a chord every
-//! second), `editor open` (the same, with the framebuffer and HD rendering published and read) and
+//! second), `editor open` (the same, with the synth state published and read) and
 //! `host stopped` (no pulls). Per case it reports the process CPU, the engine worker's busy share,
 //! the underrun and produced frames, and the threads that use at least 5 % of a core.
 //!
@@ -201,16 +201,15 @@ fn read(engine: &EngineHandle) -> Reading {
     }
 }
 
-/// Waits for `dur`. With the editor open, reads the framebuffers about every 16 ms, as an editor
-/// would, so the engine has a consumer.
-fn hold(engine: &EngineHandle, editor: bool, hd_gen: &mut u64, dur: Duration) {
+/// Waits for `dur`. With the editor open, reads the synth state about every 16 ms, as an editor
+/// would, so the engine has a consumer. `seen` is the generation last read.
+fn hold(engine: &EngineHandle, editor: bool, seen: &mut u64, dur: Duration) {
     let until = Instant::now() + dur;
     loop {
-        if editor {
-            let _ = engine.framebuffer();
-            if let Some(frame) = engine.hd_framebuffer(*hd_gen) {
-                *hd_gen = frame.generation;
-            }
+        if editor
+            && let Some(state) = engine.synth_state(*seen)
+        {
+            *seen = state.generation;
         }
         let left = until.saturating_duration_since(Instant::now());
         if left.is_zero() {
@@ -241,22 +240,20 @@ fn run_case(
 ) -> Outcome {
     mode.store(case.mode as u8, Ordering::Relaxed);
     if case.editor {
-        engine.set_framebuffer_enabled(true);
-        engine.set_hd_enabled(true);
+        engine.set_state_publishing(true);
     }
-    let mut hd_gen = 0;
-    hold(engine, case.editor, &mut hd_gen, SETTLE);
+    let mut seen = 0;
+    hold(engine, case.editor, &mut seen, SETTLE);
 
     // The first call only takes the per-thread baseline; the second, at the end, reports the window.
     sampler.sample(Duration::ZERO);
     let start = read(engine);
-    hold(engine, case.editor, &mut hd_gen, window);
+    hold(engine, case.editor, &mut seen, window);
     let end = read(engine);
     let threads = sampler.sample(end.at - start.at);
 
     if case.editor {
-        engine.set_framebuffer_enabled(false);
-        engine.set_hd_enabled(false);
+        engine.set_state_publishing(false);
     }
 
     let wall_ns = (end.at - start.at).as_nanos() as f64;

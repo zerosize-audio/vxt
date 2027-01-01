@@ -1280,7 +1280,7 @@ mod tests {
     #[test]
     fn a_request_during_a_flow_is_answered_busy_and_keeps_the_buffer() {
         let (tx, rx) = mpsc::channel();
-        let shared = Arc::new(Shared::new(0, 4096));
+        let shared = Arc::new(Shared::new(4096));
         *spare_lock(&shared.state_buffer) = Some(Vec::with_capacity(1234));
         let requester = StateRequester::new(tx, Arc::clone(&shared));
         let flow_busy = Arc::new(AtomicBool::new(true));
@@ -1324,7 +1324,7 @@ mod tests {
         ready: Arc<AtomicBool>,
     ) -> (StateRequester, Arc<AtomicBool>, Arc<AtomicBool>, std::thread::JoinHandle<()>) {
         let (tx, rx) = mpsc::channel();
-        let shared = Arc::new(Shared::new(0, 4096));
+        let shared = Arc::new(Shared::new(4096));
         let requester = StateRequester::new(tx, shared);
         let stop = Arc::new(AtomicBool::new(false));
         let paused = Arc::new(AtomicBool::new(false));
@@ -1806,7 +1806,7 @@ mod tests {
     /// A worker answering light reads for `card` on a machine whose XT RAM is `xt_ram`.
     fn serving_cards(flow_busy: bool, disk_quiet: bool, card: Option<Model>, xt_ram: Vec<u8>) -> (StateRequester, Arc<AtomicBool>, std::thread::JoinHandle<()>) {
         let (tx, rx) = mpsc::channel();
-        let shared = Arc::new(Shared::new(0, 4096));
+        let shared = Arc::new(Shared::new(4096));
         *spare_lock(&shared.preset_buffer) = Some(preset_spare_buffer());
         let requester = StateRequester::new(tx, shared);
         let (stop, worker) = serve_light_on(rx, flow_busy, disk_quiet, card, xt_ram);
@@ -1987,7 +1987,7 @@ mod tests {
     /// given. Returns the requester, the stop flag and the thread.
     fn serving_presets(flow_busy: bool, xt_ram: Vec<u8>) -> (StateRequester, Arc<AtomicBool>, std::thread::JoinHandle<()>) {
         let (tx, rx) = mpsc::channel();
-        let shared = Arc::new(Shared::new(0, 4096));
+        let shared = Arc::new(Shared::new(4096));
         // The spare the engine start keeps (see `prepare`).
         *spare_lock(&shared.preset_buffer) = Some(preset_spare_buffer());
         let requester = StateRequester::new(tx, shared);
@@ -2034,7 +2034,7 @@ mod tests {
     #[test]
     fn a_preset_request_while_a_read_is_in_flight_is_refused_at_once() {
         let (tx, rx) = mpsc::channel();
-        let shared = Arc::new(Shared::new(0, 4096));
+        let shared = Arc::new(Shared::new(4096));
         *shared.preset_read_until.lock().expect("not poisoned") = Some(Instant::now() + Duration::from_hours(1));
         let requester = StateRequester::new(tx, shared);
         assert!(matches!(requester.request_preset(Duration::from_secs(5)), Err(StateError::Busy)));
@@ -2047,7 +2047,7 @@ mod tests {
     #[test]
     fn a_lost_preset_spare_does_not_stop_later_reads() {
         let (tx, rx) = mpsc::channel();
-        let shared = Arc::new(Shared::new(0, 4096));
+        let shared = Arc::new(Shared::new(4096));
         *spare_lock(&shared.preset_buffer) = Some(preset_spare_buffer());
         let requester = StateRequester::new(tx, Arc::clone(&shared));
         assert!(requester.request_preset(Duration::from_millis(5)).is_err(), "the read times out");
@@ -2066,7 +2066,7 @@ mod tests {
     #[test]
     fn a_retry_within_the_margin_after_a_timeout_is_refused_busy() {
         let (tx, rx) = mpsc::channel();
-        let shared = Arc::new(Shared::new(0, 4096));
+        let shared = Arc::new(Shared::new(4096));
         *spare_lock(&shared.preset_buffer) = Some(preset_spare_buffer());
         let requester = StateRequester::new(tx, Arc::clone(&shared));
         assert!(requester.request_preset(Duration::from_millis(5)).is_err(), "the first read times out");
@@ -2083,7 +2083,7 @@ mod tests {
     #[test]
     fn an_unexpected_reply_to_a_preset_request_returns_its_buffer() {
         let (tx, rx) = mpsc::channel();
-        let shared = Arc::new(Shared::new(0, 4096));
+        let shared = Arc::new(Shared::new(4096));
         *spare_lock(&shared.preset_buffer) = Some(preset_spare_buffer());
         let requester = StateRequester::new(tx, Arc::clone(&shared));
         let asked = std::thread::spawn(move || requester.request_preset(Duration::from_secs(5)));
@@ -2098,7 +2098,7 @@ mod tests {
     #[test]
     fn a_preset_request_hands_over_the_spare_buffer_itself() {
         let (tx, rx) = mpsc::channel();
-        let shared = Arc::new(Shared::new(0, 4096));
+        let shared = Arc::new(Shared::new(4096));
         let spare = preset_spare_buffer();
         let spare_ptr = spare.as_ptr();
         *spare_lock(&shared.preset_buffer) = Some(spare);
@@ -2137,7 +2137,7 @@ mod tests {
     #[test]
     fn a_preset_answer_reaches_the_requester_through_its_slot() {
         let (tx, rx) = mpsc::channel();
-        let shared = Arc::new(Shared::new(0, 4096));
+        let shared = Arc::new(Shared::new(4096));
         *spare_lock(&shared.preset_buffer) = Some(preset_spare_buffer());
         let requester = StateRequester::new(tx, shared);
         let asked = std::thread::spawn(move || requester.request_preset(Duration::from_secs(5)));
