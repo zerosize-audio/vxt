@@ -39,6 +39,7 @@ Each release's notes. The section of a version also goes into its GitHub release
 
 ### Fixed
 
+- The corner that resizes the editor is as easy to take hold of in a very small window.
 - D-50 and VC-2: a value edited right after a patch change no longer jumps back.
 - Picking a COSM type such as the TB filter or a sideband filter no longer silences the sound.
 - The FILTER page's knobs and names match each COSM type's own parameters.
