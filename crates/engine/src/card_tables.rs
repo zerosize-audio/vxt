@@ -62,6 +62,15 @@ const VC1_EDIT_BUFFER: usize = 0x01CD_0671;
 /// selected memory set's byte (`0x01CA_E7A5`).
 const VC1_SELECTED: usize = 0x01CA_E79C;
 
+/// The names of the VC-1's PCM waves in `xt_ram`, in wave order: [`VC1_WAVES`] entries of
+/// [`VC1_WAVE_STRIDE`] bytes, each a name of [`VC1_WAVE_NAME_LEN`] ASCII characters padded with spaces,
+/// then zeros. Found by search for wave names in the running card's memory.
+const VC1_WAVE_NAMES: usize = 0x015C_5ABC;
+/// The VC-1's PCM waves, the values of a partial's PCM wave byte.
+const VC1_WAVES: usize = 128;
+const VC1_WAVE_STRIDE: usize = 8;
+const VC1_WAVE_NAME_LEN: usize = 6;
+
 /// First byte of the VC-2 table in `xt_ram`: entry 0. A `DT1` to stored patch `p` changes entry
 /// `64 + p` here and nothing else in the table, and a program change plays the entry as written
 /// here. The table at `0x0020_C230` holds the `.p02` file bodies byte for byte and is not changed by a
@@ -112,6 +121,25 @@ pub const fn table_range(model: Model) -> Range<usize> {
         Model::Vc2 => VC2_TABLE,
     };
     start..start + entries(model) * entry_len(model)
+}
+
+/// The names of the VC-1's 128 PCM waves, in the order of the PCM wave byte, read from the running card.
+/// Empty unless every entry is a name, so a memory that is not the VC-1's gives none.
+#[must_use]
+pub fn vc1_wave_names(xt_ram: &[u8]) -> Vec<String> {
+    let Some(table) = xt_ram.get(VC1_WAVE_NAMES..VC1_WAVE_NAMES + VC1_WAVES * VC1_WAVE_STRIDE) else { return Vec::new() };
+    table
+        .as_chunks::<VC1_WAVE_STRIDE>()
+        .0
+        .iter()
+        .map(|entry| {
+            let (name, end) = entry.split_at(VC1_WAVE_NAME_LEN);
+            let named = name.iter().all(|b| (b' '..=b'~').contains(b)) && end.iter().all(|&b| b == 0);
+            let name = str::from_utf8(name).ok().filter(|_| named)?.trim();
+            (!name.is_empty()).then(|| name.to_owned())
+        })
+        .collect::<Option<_>>()
+        .unwrap_or_default()
 }
 
 /// The bytes of entry `index`, or `None` past the table or past the end of `xt_ram`.
@@ -354,6 +382,23 @@ mod tests {
         assert!(vc1.end <= 64 << 20 && vc2.end <= 64 << 20);
         assert_eq!(VC1_EDIT_BUFFER + VC1_ENTRY_LEN, VC1_TABLE);
         assert_eq!(READ_BYTES, 128 * 5_028);
+    }
+
+    /// The 128 names come out in order without their padding; one entry that is no name, or a memory
+    /// that ends early, gives none at all.
+    #[test]
+    fn wave_names_are_all_or_none() {
+        let mut ram = vec![0u8; VC1_WAVE_NAMES + VC1_WAVES * VC1_WAVE_STRIDE];
+        assert!(vc1_wave_names(&ram).is_empty(), "blank memory holds no names");
+        for (i, entry) in ram[VC1_WAVE_NAMES..].as_chunks_mut::<VC1_WAVE_STRIDE>().0.iter_mut().enumerate() {
+            entry[..VC1_WAVE_NAME_LEN].copy_from_slice(format!("W{i:<5}").as_bytes());
+        }
+        let names = vc1_wave_names(&ram);
+        assert_eq!(names.len(), VC1_WAVES);
+        assert_eq!((names[0].as_str(), names[127].as_str()), ("W0", "W127"));
+        assert!(vc1_wave_names(&ram[..ram.len() - 1]).is_empty());
+        ram[VC1_WAVE_NAMES + 50 * VC1_WAVE_STRIDE + VC1_WAVE_NAME_LEN] = 1;
+        assert!(vc1_wave_names(&ram).is_empty());
     }
 
     #[test]

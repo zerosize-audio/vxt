@@ -124,8 +124,15 @@ pub(crate) fn pcm_wave_items(catalog: Option<&vxt_engine::SynthCatalog>) -> Vec<
 /// Overlay picker popup currently open inside the `640×480` synth viewport (if any).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ActivePicker {
+    /// The PCM wave of oscillator 1 or 2.
     PcmWave { osc2: bool },
+    /// The analog wave of oscillator 1 or 2.
+    AnalogWave { osc2: bool },
     MfxType,
+    ChorusType,
+    ReverbType,
+    /// The type of COSM 1 or COSM 2.
+    CosmType { cosm2: bool },
     /// The source of matrix slot `slot` (`0..MATRIX_SLOTS`).
     MatrixSource { slot: u8 },
     /// The first (`second` false) or second destination of matrix slot `slot`.
@@ -236,7 +243,7 @@ pub struct NativeUiState {
     pub last_local_edit: Option<Instant>,
     /// Patch browser search query.
     pub patch_search: String,
-    /// Inline overlay picker search query (for PCM waveforms / MFX types).
+    /// Inline overlay picker search query (for the picker lists).
     pub picker_search: String,
     /// Currently open inline picker overlay, if any.
     pub picker: Option<ActivePicker>,
@@ -456,9 +463,13 @@ impl NativeUiState {
     /// The state of the loaded patch: the value an Alt-click returns a control to. Before a patch is
     /// adopted it is `local`.
     pub(crate) fn stored(&self) -> &SynthState {
+        self.known_reference().unwrap_or(&self.local)
+    }
+
+    /// The patch as it was loaded, or `None` while the engine has not reported one.
+    pub(crate) fn known_reference(&self) -> Option<&SynthState> {
         match &self.reference {
-            Reference::Following(Some(st)) | Reference::Frozen(Some(st)) => st,
-            Reference::Following(None) | Reference::Frozen(None) => &self.local,
+            Reference::Following(state) | Reference::Frozen(state) => state.as_ref(),
         }
     }
 
@@ -1186,6 +1197,7 @@ pub(crate) mod tests {
         st.local.arp = sample_arp();
 
         let catalog = SynthCatalog {
+            vc1_waves: Vec::new(),
             patches: (0..512u16)
                 .map(|i| PatchEntry {
                     index: i,
@@ -1443,17 +1455,16 @@ pub(crate) mod tests {
             set_view(&mut st, Page::Osc, OscSel::One, CosmSel::One);
             (st, catalog)
         };
-        // Find the wave name: the spot whose click opens the PCM wave picker. Each try starts
-        // afresh, since a click elsewhere can change the page's state.
-        let spots = (40..440).step_by(6).flat_map(|y| (24..616).step_by(12).map(move |x| Pos2::new(x as f32, y as f32)));
-        let name = spots
-            .into_iter()
-            .find(|&at| {
-                let (mut st, catalog) = fresh();
-                click_at(&mut st, &catalog, at);
-                matches!(st.picker, Some(ActivePicker::PcmWave { osc2: false }))
-            })
-            .expect("a click on the wave name opens the picker");
+        // The wave name's centre, as the page lays it out: a click there opens the PCM wave picker.
+        let name = {
+            let (mut st, catalog) = fresh();
+            let mut s = Screen::new();
+            let (_, root) = page_frame(&mut s, &mut st, &catalog, page_osc::draw, vec![], Modifiers::NONE);
+            centre(&s, root.with(("osc_name", false)))
+        };
+        let (mut st, catalog) = fresh();
+        click_at(&mut st, &catalog, name);
+        assert!(matches!(st.picker, Some(ActivePicker::PcmWave { osc2: false })), "a click on the wave name opens the picker");
 
         let (mut st, catalog) = fresh();
         st.overlays_locked = true;
@@ -2126,11 +2137,11 @@ pub(crate) mod tests {
     #[test]
     fn typing_a_wave_number_on_the_caption_selects_it() {
         let (mut st, catalog) = sample_state();
-        set_view(&mut st, Page::Osc, OscSel::One, CosmSel::One);
+        set_view(&mut st, Page::Osc, OscSel::Two, CosmSel::One);
         let mut s = Screen::new();
         let page: PageDraw = page_osc::draw;
         let (_, root) = page_frame(&mut s, &mut st, &catalog, page, vec![], Modifiers::NONE);
-        let caption = root.with(("osc_caption", false));
+        let caption = root.with(("osc_caption", true));
         let at = centre(&s, caption);
         page_frame(&mut s, &mut st, &catalog, page, click(at, Modifiers::NONE), Modifiers::NONE);
         let (sent, _) = page_frame(&mut s, &mut st, &catalog, page, click(at, Modifiers::NONE), Modifiers::NONE);
@@ -2139,7 +2150,7 @@ pub(crate) mod tests {
         page_frame(&mut s, &mut st, &catalog, page, vec![text("5")], Modifiers::NONE);
         let (sent, _) = page_frame(&mut s, &mut st, &catalog, page, vec![enter()], Modifiers::NONE);
         let zone = usize::from(st.active_zone);
-        assert_eq!(st.local.zones[zone].osc1.wave_num, 5, "wave 5 is typed in");
+        assert_eq!(st.local.zones[zone].osc2.ana_wave, 4, "wave 5 is typed in");
         assert!(!sent.is_empty(), "the typed wave is sent");
     }
 
@@ -2147,11 +2158,11 @@ pub(crate) mod tests {
     #[test]
     fn the_caption_field_centres_on_the_wave_number() {
         let (mut st, catalog) = sample_state();
-        set_view(&mut st, Page::Osc, OscSel::One, CosmSel::One);
+        set_view(&mut st, Page::Osc, OscSel::Two, CosmSel::One);
         let mut s = Screen::new();
         let page: PageDraw = page_osc::draw;
         let (_, root) = page_frame(&mut s, &mut st, &catalog, page, vec![], Modifiers::NONE);
-        let caption = root.with(("osc_caption", false));
+        let caption = root.with(("osc_caption", true));
         let at = centre(&s, caption);
         page_frame(&mut s, &mut st, &catalog, page, click(at, Modifiers::NONE), Modifiers::NONE);
         page_frame(&mut s, &mut st, &catalog, page, click(at, Modifiers::NONE), Modifiers::NONE);
@@ -2164,7 +2175,13 @@ pub(crate) mod tests {
         assert!(hit.width() <= text_w + 8.0, "the caption's hit target is the WAVE nn text, not the hint after it: {hit:?}");
     }
 
-    /// FILTER's CUTOFF and RESO numbers type in by double-click; Alt-click returns the cutoff to the loaded value.
+    /// The centre of FILTER's cutoff ring: the large ring in the slot at the left of the hero.
+    fn filter_cutoff_ring() -> Pos2 {
+        let content = content_rect();
+        Pos2::new(content.left() + 100.0, content.top() + 196.0 + kit::RingSize::Large.diameter() * 0.5)
+    }
+
+    /// FILTER's cutoff ring types in by double-click; Alt-click returns the cutoff to the loaded value.
     #[test]
     fn typing_the_filter_cutoff_sets_it_and_alt_click_returns_it() {
         let (mut st, catalog) = sample_state();
@@ -2176,13 +2193,11 @@ pub(crate) mod tests {
         st.sync_from_engine(Some(st.local.clone()), false);
         let mut s = Screen::new();
         let page: PageDraw = page_filter::draw;
-        let (_, root) = page_frame(&mut s, &mut st, &catalog, page, vec![], Modifiers::NONE);
-        let number = root.with(("filter_num", false, 4usize));
-        let at = centre(&s, number);
+        page_frame(&mut s, &mut st, &catalog, page, vec![], Modifiers::NONE);
+        let at = filter_cutoff_ring();
         page_frame(&mut s, &mut st, &catalog, page, click(at, Modifiers::NONE), Modifiers::NONE);
         let (sent, _) = page_frame(&mut s, &mut st, &catalog, page, click(at, Modifiers::NONE), Modifiers::NONE);
         assert!(sent.is_empty(), "the double-click sends nothing: {sent:?}");
-        assert!(typing_at(&s, number), "the double-click opens the field on the cutoff");
         page_frame(&mut s, &mut st, &catalog, page, vec![text("100")], Modifiers::NONE);
         let (sent, _) = page_frame(&mut s, &mut st, &catalog, page, vec![enter()], Modifiers::NONE);
         assert_eq!(st.local.zones[0].cosm1.params[4], 100, "cutoff 100 is typed in");
@@ -2190,6 +2205,34 @@ pub(crate) mod tests {
         wait(&mut s, &mut st, &catalog, page, 8);
         page_frame(&mut s, &mut st, &catalog, page, click(at, Modifiers::ALT), Modifiers::ALT);
         assert_eq!(st.local.zones[0].cosm1.params[4], 64, "Alt-click returns the cutoff to the loaded value");
+    }
+
+    /// FILTER's LFO delay ring types in by double-click, and its KEY SYNC switch turns on with a click;
+    /// both write the selected COSM's LFO only.
+    #[test]
+    fn the_cosm_lfo_takes_a_delay_and_key_sync() {
+        let (mut st, catalog) = sample_state();
+        set_view(&mut st, Page::Filter, OscSel::One, CosmSel::Two);
+        let mut s = Screen::new();
+        let page: PageDraw = page_filter::draw;
+        page_frame(&mut s, &mut st, &catalog, page, vec![], Modifiers::NONE);
+        let content = content_rect();
+        let ring_y = content.top() + 580.0 + kit::RingSize::Small.diameter() * 0.5;
+        let delay = Pos2::new(content.left() + 640.0 + 210.0, ring_y);
+        for _ in 0..2 {
+            page_frame(&mut s, &mut st, &catalog, page, click(delay, Modifiers::NONE), Modifiers::NONE);
+        }
+        page_frame(&mut s, &mut st, &catalog, page, vec![text("33")], Modifiers::NONE);
+        let (sent, _) = page_frame(&mut s, &mut st, &catalog, page, vec![enter()], Modifiers::NONE);
+        assert_eq!(st.local.zones[0].cosm2.lfo.delay, 33);
+        assert!(!sent.is_empty(), "the delay is sent");
+        wait(&mut s, &mut st, &catalog, page, 8);
+        let sync = Pos2::new(content.left() + 640.0 + 320.0 + 60.0, ring_y);
+        let before = st.local.zones[0].cosm2.lfo.key_sync;
+        let (sent, _) = page_frame(&mut s, &mut st, &catalog, page, click(sync, Modifiers::NONE), Modifiers::NONE);
+        assert_eq!(st.local.zones[0].cosm2.lfo.key_sync, !before);
+        assert!(!sent.is_empty(), "the switch is sent");
+        assert_eq!(st.local.zones[0].cosm1.lfo, vxt_engine::synth_state::LfoState::default(), "COSM 1 is untouched");
     }
 
     /// FILTER's COSM type name types in by double-click and Enter sets the type.
@@ -2231,35 +2274,65 @@ pub(crate) mod tests {
         assert!(!sent.is_empty(), "the typed wave is sent");
     }
 
+    /// A single click on the name `name_of` finds on `page`, then frames until the double-click window has
+    /// passed: the list the click opened, if any.
+    fn list_after_a_click(st: &mut NativeUiState, catalog: &SynthCatalog, page: PageDraw, name_of: impl Fn(egui::Id) -> egui::Id) -> Option<ActivePicker> {
+        st.picker = None;
+        let mut s = Screen::new();
+        let (_, root) = page_frame(&mut s, st, catalog, page, vec![], Modifiers::NONE);
+        let at = centre(&s, name_of(root));
+        page_frame(&mut s, st, catalog, page, click(at, Modifiers::NONE), Modifiers::NONE);
+        wait(&mut s, st, catalog, page, 2);
+        assert_eq!(st.picker, None, "the list waits out the double-click window");
+        wait(&mut s, st, catalog, page, 5);
+        st.picker
+    }
+
+    /// A click on the PCM wave's name opens its list at once, and neither the name nor its number
+    /// takes typing.
     #[test]
-    fn double_clicking_the_pcm_wave_name_types_and_opens_no_picker() {
+    fn the_pcm_wave_is_chosen_from_its_list_and_never_typed() {
         let (mut st, catalog) = sample_state();
         set_view(&mut st, Page::Osc, OscSel::One, CosmSel::One);
         let mut s = Screen::new();
         let page: PageDraw = page_osc::draw;
         let (_, root) = page_frame(&mut s, &mut st, &catalog, page, vec![], Modifiers::NONE);
-        let name = root.with(("osc_name", false));
+        let (name, caption) = (root.with(("osc_name", false)), root.with(("osc_caption", false)));
+        let at = centre(&s, caption);
+        page_frame(&mut s, &mut st, &catalog, page, click(at, Modifiers::NONE), Modifiers::NONE);
+        page_frame(&mut s, &mut st, &catalog, page, click(at, Modifiers::NONE), Modifiers::NONE);
+        assert!(!typing_at(&s, caption), "a double-click on the number opens no field");
+        assert_eq!(st.picker, None);
         let at = centre(&s, name);
         page_frame(&mut s, &mut st, &catalog, page, click(at, Modifiers::NONE), Modifiers::NONE);
-        page_frame(&mut s, &mut st, &catalog, page, click(at, Modifiers::NONE), Modifiers::NONE);
-        assert!(typing_at(&s, name), "the double-click opens the field on the name");
-        wait(&mut s, &mut st, &catalog, page, 8);
-        assert_eq!(st.picker, None, "no picker opens");
+        assert!(!typing_at(&s, name));
+        assert_eq!(st.picker, Some(ActivePicker::PcmWave { osc2: false }), "the list opens at once");
     }
 
     #[test]
-    fn a_single_click_on_the_pcm_wave_name_opens_its_list_after_the_double_click_window() {
+    fn a_single_click_on_the_analog_wave_name_opens_its_list_after_the_double_click_window() {
         let (mut st, catalog) = sample_state();
-        set_view(&mut st, Page::Osc, OscSel::One, CosmSel::One);
-        let mut s = Screen::new();
-        let page: PageDraw = page_osc::draw;
-        let (_, root) = page_frame(&mut s, &mut st, &catalog, page, vec![], Modifiers::NONE);
-        let at = centre(&s, root.with(("osc_name", false)));
-        page_frame(&mut s, &mut st, &catalog, page, click(at, Modifiers::NONE), Modifiers::NONE);
-        wait(&mut s, &mut st, &catalog, page, 2);
-        assert_eq!(st.picker, None, "the list waits out the double-click window");
-        wait(&mut s, &mut st, &catalog, page, 5);
-        assert_eq!(st.picker, Some(ActivePicker::PcmWave { osc2: false }), "the list opens after 0.3 s");
+        set_view(&mut st, Page::Osc, OscSel::Two, CosmSel::One);
+        let opened = list_after_a_click(&mut st, &catalog, page_osc::draw, |root| root.with(("osc_name", true)));
+        assert_eq!(opened, Some(ActivePicker::AnalogWave { osc2: true }), "the list opens after 0.3 s");
+    }
+
+    #[test]
+    fn a_single_click_on_the_fx_type_names_opens_their_lists_after_the_double_click_window() {
+        let (mut st, catalog) = sample_state();
+        set_view(&mut st, Page::Fx, OscSel::One, CosmSel::One);
+        let page: PageDraw = page_fx::draw;
+        assert_eq!(list_after_a_click(&mut st, &catalog, page, |root| root.with(("fx_name", "mfx"))), Some(ActivePicker::MfxType));
+        assert_eq!(list_after_a_click(&mut st, &catalog, page, |root| root.with(("fx_name", "cho"))), Some(ActivePicker::ChorusType));
+        assert_eq!(list_after_a_click(&mut st, &catalog, page, |root| root.with(("fx_name", "rev"))), Some(ActivePicker::ReverbType));
+    }
+
+    #[test]
+    fn a_single_click_on_the_cosm_type_name_opens_its_list_after_the_double_click_window() {
+        let (mut st, catalog) = sample_state();
+        set_view(&mut st, Page::Filter, OscSel::One, CosmSel::One);
+        let opened = list_after_a_click(&mut st, &catalog, page_filter::draw, |root| root.with(("filter_name", false)));
+        assert_eq!(opened, Some(ActivePicker::CosmType { cosm2: false }), "the list opens after 0.3 s");
     }
 
     /// A list click left pending when the page is switched away does not open the list when the page
@@ -2267,11 +2340,11 @@ pub(crate) mod tests {
     #[test]
     fn a_list_click_left_behind_by_a_page_switch_opens_no_list() {
         let (mut st, catalog) = sample_state();
-        set_view(&mut st, Page::Osc, OscSel::One, CosmSel::One);
+        set_view(&mut st, Page::Osc, OscSel::Two, CosmSel::One);
         let mut s = Screen::new();
         let (osc, matrix): (PageDraw, PageDraw) = (page_osc::draw, page_matrix::draw);
         let (_, root) = page_frame(&mut s, &mut st, &catalog, osc, vec![], Modifiers::NONE);
-        let at = centre(&s, root.with(("osc_name", false)));
+        let at = centre(&s, root.with(("osc_name", true)));
         page_frame(&mut s, &mut st, &catalog, osc, click(at, Modifiers::NONE), Modifiers::NONE);
         wait(&mut s, &mut st, &catalog, matrix, 12);
         wait(&mut s, &mut st, &catalog, osc, 1);
@@ -2289,6 +2362,64 @@ pub(crate) mod tests {
         page_frame(&mut s, &mut st, &catalog, page, click(at, Modifiers::ALT), Modifiers::ALT);
         wait(&mut s, &mut st, &catalog, page, 8);
         assert_eq!(st.picker, None, "Alt-click opens no list");
+    }
+
+    /// A list's choice, committed on a fresh state: the state after it, and the `SysEx` it sent.
+    fn committed(picker: ActivePicker, val: u16) -> (NativeUiState, Vec<Vec<u8>>) {
+        let mut st = NativeUiState::default();
+        let mut actions = Vec::new();
+        picker::commit(&mut st, &mut actions, picker, val);
+        let sent = actions
+            .into_iter()
+            .filter_map(|a| match a {
+                NativeAction::MidiRaw(bytes) => Some(bytes),
+                _ => None,
+            })
+            .collect();
+        (st, sent)
+    }
+
+    /// Each new list's choice changes the local copy and sends exactly the bytes its page's writer gives.
+    #[test]
+    fn each_new_list_commits_what_its_page_writes() {
+        let (st, sent) = committed(ActivePicker::AnalogWave { osc2: true }, 5);
+        assert_eq!(st.local.zones[0].osc2.ana_wave, 5, "analog wave 5 of osc 2");
+        assert_eq!(sent, vec![page_osc::ana_wave_write(&mut NativeUiState::default(), true, 5)]);
+
+        let (st, sent) = committed(ActivePicker::ChorusType, 3);
+        assert_eq!(st.local.cho_type, 3, "chorus type 3");
+        assert_eq!(sent, vec![page_fx::write_fx(&mut NativeUiState::default(), page_fx::Fx::Chorus, page_fx::Field::Type, 3)]);
+
+        let (st, sent) = committed(ActivePicker::ReverbType, 4);
+        assert_eq!(st.local.rev_type, 4, "reverb type 4");
+        assert_eq!(sent, vec![page_fx::write_fx(&mut NativeUiState::default(), page_fx::Fx::Reverb, page_fx::Field::Type, 4)]);
+
+        let (st, sent) = committed(ActivePicker::CosmType { cosm2: true }, 10);
+        assert_eq!(st.local.zones[0].cosm2.cosm_type, 10, "COSM 2 type TVF");
+        assert_eq!(sent, vec![page_filter::write_cosm_type(&mut NativeUiState::default(), true, 10)]);
+
+        let (st, sent) = committed(ActivePicker::MfxType, 2);
+        assert_eq!(st.local.mfx_type, 2, "MFX type 2");
+        assert_eq!(sent, vec![page_fx::write_fx(&mut NativeUiState::default(), page_fx::Fx::Mfx, page_fx::Field::Type, 2)]);
+
+        let (st, sent) = committed(ActivePicker::PcmWave { osc2: false }, 7);
+        assert_eq!(st.local.zones[0].osc1.wave_num, 7, "PCM wave 7 of osc 1");
+        assert_eq!(sent, vec![page_osc::pcm_wave_write(&mut NativeUiState::default(), false, 7)]);
+    }
+
+    /// Each list has as many entries as its table, and the analog waves are numbered from 01 as the OSC
+    /// page shows them.
+    #[test]
+    fn each_list_has_as_many_items_as_its_table() {
+        use vxt_engine::synth_state::{ANALOG_WAVES, CHORUS_TYPES, COSM_TYPES, MFX_TYPES, REVERB_TYPES};
+        let items = |p| picker::picker_items(p, None, "");
+        let analog = items(ActivePicker::AnalogWave { osc2: false });
+        assert_eq!(analog.len(), ANALOG_WAVES.len());
+        assert_eq!(analog[0].1, format!("01: {}", ANALOG_WAVES[0]));
+        assert_eq!(items(ActivePicker::MfxType).len(), MFX_TYPES.len());
+        assert_eq!(items(ActivePicker::ChorusType).len(), CHORUS_TYPES.len());
+        assert_eq!(items(ActivePicker::ReverbType).len(), REVERB_TYPES.len());
+        assert_eq!(items(ActivePicker::CosmType { cosm2: false }).len(), COSM_TYPES.len());
     }
 
     #[test]

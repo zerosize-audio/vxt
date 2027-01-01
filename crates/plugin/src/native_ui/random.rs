@@ -339,10 +339,10 @@ static TABLE: &[Entry] = &[
         page_osc::structure_write(st, v as u8)
     }),
     Entry::zone(Stage::Type, Kind::Choice { n: COSM_TYPES.len() }, |s, z| i32::from(cosm(s, z, false).cosm_type), |st, v| {
-        page_filter::write_cosm_type(st, false, v as u8)
+        page_filter::write_cosm_type_only(st, false, v as u8)
     }),
     Entry::zone(Stage::Type, Kind::Choice { n: COSM_TYPES.len() }, |s, z| i32::from(cosm(s, z, true).cosm_type), |st, v| {
-        page_filter::write_cosm_type(st, true, v as u8)
+        page_filter::write_cosm_type_only(st, true, v as u8)
     }),
     // ---- zone values: oscillator 1 and 2 (the OSC page's rings, LFO and pitch envelope)
     osc_value!(false, Coarse, Kind::Cont { lo: -48, hi: 48 }),
@@ -459,6 +459,14 @@ static TABLE: &[Entry] = &[
     cosm_param!(false, 5),
     cosm_param!(false, 6),
     cosm_param!(false, 7),
+    cosm_param!(false, 8),
+    cosm_param!(false, 9),
+    cosm_param!(false, 10),
+    cosm_param!(false, 11),
+    cosm_param!(false, 12),
+    cosm_param!(false, 13),
+    cosm_param!(false, 14),
+    cosm_param!(false, 15),
     cosm_env!(true, Attack, attack),
     cosm_env!(true, Decay, decay),
     cosm_env!(true, Sustain, sustain),
@@ -474,6 +482,14 @@ static TABLE: &[Entry] = &[
     cosm_param!(true, 5),
     cosm_param!(true, 6),
     cosm_param!(true, 7),
+    cosm_param!(true, 8),
+    cosm_param!(true, 9),
+    cosm_param!(true, 10),
+    cosm_param!(true, 11),
+    cosm_param!(true, 12),
+    cosm_param!(true, 13),
+    cosm_param!(true, 14),
+    cosm_param!(true, 15),
     // ---- patch-wide switches, types and values: MFX, CHORUS, REVERB and the mono/poly choice
     Entry::patch(Stage::Switch, Kind::Switch, |s, _| i32::from(s.mfx_sw), |st, v| page_fx::write_fx(st, Fx::Mfx, Field::Switch, v)),
     Entry::patch(Stage::Switch, Kind::Switch, |s, _| i32::from(s.cho_sw), |st, v| page_fx::write_fx(st, Fx::Chorus, Field::Switch, v)),
@@ -570,27 +586,21 @@ fn cosm_kind(s: &SynthState, z: u8, cosm2: bool, pidx: u8) -> Option<Kind> {
     if label.starts_with("PARAM ") {
         return None;
     }
-    if label.contains("MODE") || label == "AMP TYPE" {
+    if ["MODE", "TYPE", "OCTAVE", "RATIO"].iter().any(|word| label.contains(word)) {
         return Some(Kind::Choice { n: (hi + 1) as usize });
     }
-    let (mut lo, mut hi) = (lo, hi);
-    let tvf = matches!(t, 10 | 11);
-    let tb = t == 16;
-    // The filter cutoff stays audible, the resonance stays short of self-oscillation.
-    if (tvf && pidx == 4) || (tb && pidx == 0) {
-        lo = lo.max(20);
-    }
-    if (tvf || tb) && pidx == 1 {
-        hi = hi.min(100);
-    }
-    // Dual filter cutoffs stay audible too.
-    if label == "FLT1 CUT" || label == "FLT2 CUT" {
-        lo = lo.max(20);
-    }
-    // Every LEVEL slot (TB, OD/DS, COMP/LIM) keeps the effect audible: floor 64.
-    if label == "LEVEL" {
-        lo = lo.max(64);
-    }
+    // The ranges that keep the sound audible: no closed filter, no level or width near 0, no envelope
+    // that shuts the filter, and a resonance short of self-oscillation.
+    let (lo, hi) = match label {
+        "CUTOFF" | "FLT1 CUT" | "FLT2 CUT" | "LPF" | "FILTER" => (lo.max(20), hi),
+        "RESONANCE" => (lo, hi.min(100)),
+        "LEVEL" => (lo.max(64), hi),
+        "WIDTH" => (lo.max(32), hi),
+        "HPF" => (lo, hi.min(64)),
+        "HPF ENV" => (lo, hi.min(20)),
+        "ENV DEPTH" | "DYN ENV" if t != 10 => (lo.max(-20), hi),
+        _ => (lo, hi),
+    };
     Some(Kind::Cont { lo, hi })
 }
 
@@ -672,6 +682,14 @@ pub(crate) fn roll(current: &SynthState, amount: f32, rng: &mut Rng, waves: &[u1
         for stage in STAGES {
             for e in TABLE.iter().filter(|e| e.scope == Scope::Zone && e.stage == stage) {
                 roll_entry(&mut ui, e, z, amount, rng, waves);
+            }
+            // A COSM type that changed starts from its own values: the old type's can silence it.
+            if stage == Stage::Type {
+                for cosm2 in [false, true] {
+                    if cosm(&ui.local, z, cosm2).cosm_type != cosm(current, z, cosm2).cosm_type {
+                        page_filter::load_start_values(&mut ui, cosm2);
+                    }
+                }
             }
         }
         // At least one oscillator sounds.
@@ -930,11 +948,14 @@ mod tests {
                 for c in [&zs.cosm1, &zs.cosm2] {
                     assert!(c.env.attack <= 127 && c.env.decay <= 127 && c.env.sustain <= 127 && c.env.release <= 127);
                     assert!(c.lfo.rate <= 127 && c.lfo.delay <= 127, "seed {seed}: cosm lfo");
-                    if matches!(c.cosm_type, 10 | 11) {
+                    if c.cosm_type == 10 {
                         assert!(c.params[4] >= 20 && c.params[1] <= 100, "seed {seed}: TVF cutoff/reso");
                     }
+                    if c.cosm_type == 11 {
+                        assert!(c.params[5] >= 20 && c.params[1] <= 100, "seed {seed}: dynamic TVF cutoff/reso");
+                    }
                     if c.cosm_type == 16 {
-                        assert!(c.params[0] >= 20 && c.params[1] <= 100, "seed {seed}: TB cutoff/reso");
+                        assert!(c.params[0] >= 20 && c.params[4] <= 100, "seed {seed}: TB cutoff/reso");
                     }
                 }
             }
@@ -948,12 +969,17 @@ mod tests {
             for zs in &out.zones {
                 for c in [&zs.cosm1, &zs.cosm2] {
                     match c.cosm_type {
-                        // TB: CUTOFF pidx 0, LEVEL pidx 7.
-                        16 => assert!(c.params[7] >= 64 && c.params[0] >= 20, "seed {seed}: TB level/cutoff"),
-                        // OD/DS (1), COMP (12) and LIM (13): LEVEL pidx 3.
-                        1 | 12 | 13 => assert!(c.params[3] >= 64, "seed {seed}: type {} level {}", c.cosm_type, c.params[3]),
-                        // Dual filter: FLT1 CUT pidx 1, FLT2 CUT pidx 5.
-                        9 => assert!(c.params[1] >= 20 && c.params[5] >= 20, "seed {seed}: dual cutoffs"),
+                        // TB: CUTOFF pidx 0, LEVEL pidx 10.
+                        16 => assert!(c.params[10] >= 64 && c.params[0] >= 20, "seed {seed}: TB level/cutoff"),
+                        // LEVEL: OD/DS and wave shape pidx 1, amp and limiter pidx 4, compressor pidx 2.
+                        1 | 2 => assert!(c.params[1] >= 64, "seed {seed}: type {} level {}", c.cosm_type, c.params[1]),
+                        3 | 13 => assert!(c.params[4] >= 64, "seed {seed}: type {} level {}", c.cosm_type, c.params[4]),
+                        12 => assert!(c.params[2] >= 64, "seed {seed}: compressor level {}", c.params[2]),
+                        // WIDTH of the sideband filters: pidx 9 and 8.
+                        6 => assert!(c.params[9] >= 32, "seed {seed}: sideband 1 width {}", c.params[9]),
+                        7 => assert!(c.params[8] >= 32, "seed {seed}: sideband 2 width {}", c.params[8]),
+                        // Dual filter: FLT1 CUT pidx 1, FLT2 CUT pidx 6.
+                        9 => assert!(c.params[1] >= 20 && c.params[6] >= 20, "seed {seed}: dual cutoffs"),
                         _ => {}
                     }
                 }

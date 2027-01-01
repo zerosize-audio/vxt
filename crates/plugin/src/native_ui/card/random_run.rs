@@ -270,6 +270,7 @@ impl CardUiState {
         let base = self.local.clone();
         let passes = if type_offsets(model).iter().any(|&o| base[o] != target[o]) { 2 } else { 1 };
         self.local.clone_from(&target);
+        self.unconfirmed.clear();
         self.random.run = Some(Run {
             kind,
             model,

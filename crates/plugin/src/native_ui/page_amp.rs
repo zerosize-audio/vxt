@@ -246,8 +246,25 @@ pub(super) fn env_well(ui: &mut egui::Ui, id: &str, rect: Rect, state: &mut Nati
 /// Drag up/down (or left/right) and scroll change a numeric value over `rect`; Alt-click resets it to
 /// `default`, and a double-click opens its typed-value field (the caller opens it). Nothing is dragged
 /// or scrolled while that field is open. Drags are accumulated in egui memory so small moves add up.
-/// Shift makes the drag finer.
+/// Shift makes the drag finer. The whole range takes 130 points of drag, whatever its span.
 pub(super) fn drag_value(ui: &egui::Ui, id_salt: &str, rect: Rect, value: i32, min: i32, max: i32, default: i32) -> Drag {
+    drag_value_over(ui, id_salt, rect, value, min, max, default, 130.0)
+}
+
+/// [`drag_value`] with the drag length of the whole range given in points: `full_points` of drag move
+/// the value across `min..=max` (Shift takes four times as many points). Used where the steps should be
+/// a fixed number of points, such as one wave per 6 points.
+#[allow(clippy::too_many_arguments, reason = "the drag of drag_value plus the length of the whole range")]
+pub(super) fn drag_value_over(
+    ui: &egui::Ui,
+    id_salt: &str,
+    rect: Rect,
+    value: i32,
+    min: i32,
+    max: i32,
+    default: i32,
+    full_points: f32,
+) -> Drag {
     let resp = ui.interact(rect, ui.scope_id().with(("drag_value", id_salt)), Sense::click_and_drag());
     let acc_id = resp.id.with("acc");
     let double_clicked = resp.double_clicked() && !ui.input(|i| i.modifiers.alt);
@@ -265,7 +282,7 @@ pub(super) fn drag_value(ui: &egui::Ui, id_salt: &str, rect: Rect, value: i32, m
             let d = resp.drag_delta();
             let fine = ui.input(|i| i.modifiers.shift);
             let span = (max - min).max(1) as f32;
-            let full = if fine { 520.0 } else { 130.0 };
+            let full = if fine { full_points * 4.0 } else { full_points };
             let dv = (d.x * 0.5 - d.y) * span / full;
             let acc: f32 = ui.ctx().data_mut(|m| m.get_temp(acc_id).unwrap_or(value as f32));
             let acc = (acc + dv).clamp(min as f32, max as f32);
@@ -684,6 +701,24 @@ mod tests {
         sent.push(s.frame(vec![release(Pos2::new(centre.x, centre.y - 60.0))], Modifiers::NONE, |ui| wide_numeral(ui, 64)));
         assert!(sent.iter().all(Option::is_none), "a drag sends nothing while the field is open: {sent:?}");
         assert_eq!(typed::open_text(&s.ctx).as_deref(), Some("64"), "the field stays open");
+    }
+
+    /// A drag of 60 points up through plain `drag_value` over 0..=127 moves the value 59 (60 of its 130
+    /// points for the whole range), as it always has.
+    #[test]
+    fn plain_drag_value_keeps_its_130_point_range() {
+        let mut s = Screen::new();
+        let hit = Rect::from_min_size(ORIGIN, Vec2::new(160.0, 60.0));
+        let drag = |ui: &mut egui::Ui| drag_value(ui, "drag_plain", hit, 0, 0, 127, 0).value;
+        s.frame(vec![], Modifiers::NONE, drag); // lays the control out
+        let centre = hit.center();
+        let press = Event::PointerButton { pos: centre, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE };
+        let mut last = s.frame(vec![Event::PointerMoved(centre), press], Modifiers::NONE, drag);
+        for step in 1..=6 {
+            let pos = Pos2::new(centre.x, centre.y - 10.0 * step as f32);
+            last = s.frame(vec![Event::PointerMoved(pos)], Modifiers::NONE, drag);
+        }
+        assert_eq!(last, Some(59), "60 points up over 0..=127 is 59 at 130 points for the range");
     }
 
     /// `drag_value` sends nothing while its typed-value field is open. The field is opened in one frame,

@@ -25,10 +25,13 @@ pub mod vc1;
 pub mod vc2;
 pub(crate) mod random;
 
-use std::time::Instant;
+use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use nih_plug_egui::egui::{self, Align2, Color32, CornerRadius, Pos2, Rect, Vec2};
 use vxt_engine::card_sysex::{self, Model};
+use vxt_engine::synth_state::SynthCatalog;
 use vxt_engine::{CardImage, PatchNames};
 
 use crate::analyzer::analysis::Analyzer;
@@ -136,6 +139,10 @@ pub fn note_name(note: i32) -> String {
     format!("{}{}", NAMES[note.rem_euclid(12) as usize], note.div_euclid(12) - 1)
 }
 
+/// How long an edit waits for the card to report it back (see [`CardUiState::keep_unconfirmed`]): the
+/// 1.5 s between two reads of the card, and the second a card can take to answer.
+const CONFIRM_TIMEOUT: Duration = Duration::from_secs(4);
+
 /// Editor-side state of a card editor: the optimistic copy of the card image and each editor's view.
 #[derive(Default)]
 pub struct CardUiState {
@@ -154,6 +161,9 @@ pub struct CardUiState {
     /// that program's image arrives, keeps the old program's image as the reference.
     following: bool,
     last_local_edit: Option<Instant>,
+    /// The image offsets edited here that the card has not reported back yet, each with its last edit's
+    /// time (see [`CardUiState::keep_unconfirmed`]).
+    unconfirmed: BTreeMap<usize, Instant>,
     last_sent: Vec<u8>,
     /// The VC-1 editor's page and selections.
     pub vc1: vc1::View,
@@ -161,6 +171,8 @@ pub struct CardUiState {
     pub vc2: vc2::View,
     /// The engine's state, set by the editor before each frame.
     pub engine: super::EngineInfo,
+    /// The engine's catalog, set by the editor each frame: on the VC-1 it names the PCM waves.
+    pub catalog: Option<Arc<SynthCatalog>>,
     /// The card's 64 stored patch names as read back so far (VC-1 / VC-2 only).
     pub names: Option<PatchNames>,
     /// The last patch-name generation taken from the engine.
@@ -187,6 +199,7 @@ impl CardUiState {
         self.has_state = false;
         self.engine_generation = 0;
         self.last_local_edit = None;
+        self.unconfirmed.clear();
         self.last_sent.clear();
         self.names = None;
         self.names_generation = 0;
@@ -224,17 +237,40 @@ impl CardUiState {
             return;
         }
         let len = model.image_len();
-        self.local = (0..len).map(|i| image.byte(i).unwrap_or(0)).collect();
+        let mut incoming: Vec<u8> = (0..len).map(|i| image.byte(i).unwrap_or(0)).collect();
         if first {
             self.following = true;
+            self.unconfirmed.clear();
         }
+        self.keep_unconfirmed(&mut incoming, now);
+        self.local = incoming;
         if self.following && self.reference != self.local {
             self.reference.clone_from(&self.local);
         }
         self.model = Some(model);
         self.has_state = image.is_complete();
-        self.engine_generation = image.generation;
+        // With an edit still unconfirmed the image is not done with: it is offered again each frame, so
+        // that its bytes show once the wait ends, even if the card never sends another image.
+        if self.unconfirmed.is_empty() {
+            self.engine_generation = image.generation;
+        }
         self.last_sent.clear();
+    }
+
+    /// Put the edits the card has not reported back yet over `incoming`. A card's image is read about
+    /// every 1.5 s, so one that arrives after an edit can still be from before it, and taking it whole
+    /// would move the control back. An edit is done with once an image carries it, or after
+    /// [`CONFIRM_TIMEOUT`]: then the card did not take it, and its own value shows.
+    fn keep_unconfirmed(&mut self, incoming: &mut [u8], now: Instant) {
+        let local = &self.local;
+        self.unconfirmed.retain(|&offset, &mut edited| {
+            let (Some(&mine), Some(theirs)) = (local.get(offset), incoming.get_mut(offset)) else { return false };
+            if *theirs == mine || now.saturating_duration_since(edited) >= CONFIRM_TIMEOUT {
+                return false;
+            }
+            *theirs = mine;
+            true
+        });
     }
 
     /// The byte of `p` in the image the loaded program came with, clamped to the parameter's range;
@@ -277,7 +313,9 @@ impl CardUiState {
         }
         self.local[offset..offset + values.len()].copy_from_slice(values);
         self.following = false;
-        self.last_local_edit = Some(Instant::now());
+        let now = Instant::now();
+        self.last_local_edit = Some(now);
+        self.unconfirmed.extend((offset..offset + values.len()).map(|i| (i, now)));
         let msg = card_sysex::dt1(model, model.address_of(offset), values);
         if msg != self.last_sent {
             self.last_sent.clone_from(&msg);
@@ -301,6 +339,7 @@ impl CardUiState {
         }
         bytes.extend_from_slice(&[0xC0, program & 0x7F]);
         self.last_local_edit = None;
+        self.unconfirmed.clear();
         self.last_sent.clear();
         actions.push(NativeAction::MidiRaw(bytes));
         true
@@ -464,7 +503,6 @@ pub(crate) fn sample_names(model: Model) -> PatchNames {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Duration;
 
     #[test]
     fn shows_write_notes_words_and_signs() {
@@ -528,6 +566,73 @@ mod tests {
         assert_eq!(st.value(&level), 40, "a stuck pointer stops guarding");
     }
 
+    /// An image from before an edit, arriving after it, leaves the edited value and takes the rest. The
+    /// image that carries the edit ends the wait; after that the card's own changes show again.
+    #[test]
+    fn a_late_image_does_not_move_an_edit_back() {
+        let model = Model::Vc1;
+        let image = |generation: u64, fill: u8, edited: u8| {
+            let mut image = CardImage::new(model);
+            for block in model.blocks() {
+                let data: Vec<u8> = (block.offset..block.offset + block.len).map(|i| if i == 128 { edited } else { fill }).collect();
+                let _ = image.apply(&card_sysex::Dt1 { model, addr: model.address_of(block.offset), data });
+            }
+            image.generation = generation;
+            image
+        };
+        let mut st = CardUiState::default();
+        st.sync_from_engine(Some(image(1, 10, 10)), false);
+        st.set(&mut Vec::new(), 128, 50);
+        let t = Instant::now();
+        st.sync_from_engine_at(Some(image(2, 20, 10)), false, t + Duration::from_secs(1));
+        assert_eq!(st.get(128), 50, "the edit stays");
+        assert_eq!(st.get(129), 20, "the other bytes are the card's");
+        st.sync_from_engine_at(Some(image(3, 20, 50)), false, t + Duration::from_secs(2));
+        assert_eq!(st.engine_generation, 3, "the edit is confirmed");
+        st.sync_from_engine_at(Some(image(4, 20, 70)), false, t + Duration::from_millis(2100));
+        assert_eq!(st.get(128), 70, "a later change of the card shows at once");
+    }
+
+    /// A card that never takes an edit wins after the wait, with no newer image: the unconfirmed image is
+    /// offered again until then.
+    #[test]
+    fn an_edit_the_card_refuses_goes_back_after_the_wait() {
+        let model = Model::Vc1;
+        let mut image = CardImage::new(model);
+        for block in model.blocks() {
+            let _ = image.apply(&card_sysex::Dt1 { model, addr: model.address_of(block.offset), data: vec![10; block.len] });
+        }
+        let mut st = CardUiState::default();
+        st.sync_from_engine(Some(image.clone()), false);
+        st.set(&mut Vec::new(), 128, 50);
+        image.generation += 1;
+        let t = Instant::now();
+        st.sync_from_engine_at(Some(image.clone()), false, t + Duration::from_secs(1));
+        assert_eq!(st.get(128), 50);
+        assert_ne!(st.engine_generation, image.generation, "the image is offered again");
+        st.sync_from_engine_at(Some(image.clone()), false, t + Duration::from_secs(5));
+        assert_eq!(st.get(128), 10);
+        assert_eq!(st.engine_generation, image.generation);
+    }
+
+    /// A Program Change drops the edits still waiting: the new program's values show.
+    #[test]
+    fn a_program_change_drops_unconfirmed_edits() {
+        let model = Model::Vc1;
+        let mut image = CardImage::new(model);
+        for block in model.blocks() {
+            let _ = image.apply(&card_sysex::Dt1 { model, addr: model.address_of(block.offset), data: vec![10; block.len] });
+        }
+        let mut st = CardUiState::default();
+        st.sync_from_engine(Some(image.clone()), false);
+        let mut actions = Vec::new();
+        st.set(&mut actions, 128, 50);
+        assert!(st.program_change(&mut actions, None, 5));
+        image.generation += 1;
+        st.sync_from_engine(Some(image), false);
+        assert_eq!(st.get(128), 10);
+    }
+
     /// The reference is the image a program loaded with: the first image, and the images the engine
     /// reports until the user's first edit. A settled image after that edit does not replace it, and a
     /// Program Change makes the following images the new program's.
@@ -550,7 +655,7 @@ mod tests {
 
         let mut actions = Vec::new();
         st.set(&mut actions, 128, 15);
-        st.sync_from_engine_at(Some(image(2, 20)), false, Instant::now() + Duration::from_secs(1));
+        st.sync_from_engine_at(Some(image(2, 20)), false, Instant::now() + Duration::from_secs(5));
         assert_eq!(st.value(&level), 20, "the settled image is shown");
         assert_eq!(st.reference_value(&level), Some(10), "but after the edit it is not the loaded program's");
 

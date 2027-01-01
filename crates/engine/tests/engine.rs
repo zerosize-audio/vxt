@@ -739,6 +739,8 @@ fn xt_vc1_card_image_reads_tone_name_and_reads_back_a_write() {
         .expect("the VC-1 temporary area never arrived");
     let name = card_sysex::d50_name(image.bytes_at(128, 10).expect("Upper Common name bytes"));
     eprintln!("VC-1 Upper Common tone name: {name:?}");
+    let waves = engine.synth_catalog().expect("catalog").vc1_waves.len();
+    assert_eq!(waves, 128, "the card's PCM waves have names");
     assert!(name.chars().any(|c| c.is_ascii_alphabetic()), "tone name has no letters: {name:?}");
 
     // Upper Common byte 0 (the first tone name character): write a different code, then read it back.

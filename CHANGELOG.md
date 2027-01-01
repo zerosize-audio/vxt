@@ -11,10 +11,18 @@ Each release's notes. The section of a version also goes into its GitHub release
 - VXT takes modulation at every destination of the synth's own matrix; pitch, pulse width and time, formant and fat, level, pan, the effect sends and the TVFs' cutoff and resonance follow at audio rate.
 - EXT IN takes another synth's audio for an oscillator that is set to ExtIn.
 - XMOD routes are saved with the DAW project and never change the patch. Modulation of the voices needs OS 2.02.
+- The FILTER page has knobs for cutoff and resonance.
+- The FILTER page's COSM LFO has knobs for rate and delay, and a key sync switch.
+- A click on an analog wave, chorus, reverb or COSM type opens a list to choose from.
+- D-50: PCM waves show their names, and a click opens a list of all 128.
+- D-50: the WG page draws the PCM wave.
+- D-50: the WG page has switches that turn each partial on and off.
 
 ### Changed
 
 - Patch changes are smoother, most of all the first time a patch loads.
+- D-50: dragging the PCM wave number is slower.
+- A click on a PCM wave opens its list at once, and its number no longer takes typing.
 - The editor uses the current Zerosize UI kit on egui 0.37, so its text is drawn differently and the resize grip takes the editor's colour.
 
 ### Removed
@@ -25,6 +33,9 @@ Each release's notes. The section of a version also goes into its GitHub release
 
 ### Fixed
 
+- D-50 and VC-2: a value edited right after a patch change no longer jumps back.
+- Picking a COSM type such as the TB filter or a sideband filter no longer silences the sound.
+- The FILTER page's knobs and names match each COSM type's own parameters.
 - An export faster than real time has no gaps.
 - An export started while a project loads waits for the synth.
 - Linux: the editor takes the keyboard when a text field opens.

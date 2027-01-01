@@ -812,6 +812,69 @@ mod tests {
         assert_eq!(readback.matrix[3], want);
     }
 
+    /// A project that was saved on a silent TB filter sounds once the type is picked again, from
+    /// another type and over itself: the page's own messages, heard on the emulated synth. It measures
+    /// levels over wall-clock windows, so it needs `--release`; a debug build skips it.
+    #[test]
+    fn firmware_picking_a_silent_tb_filter_makes_it_sound() {
+        use crate::native_ui::{NativeAction, Reference, page_filter, page_osc};
+        if crate::native_ui::skip_real_time_test() {
+            return;
+        }
+        let Some((engine, mut audio)) = boot_firmware() else { return };
+        let note = |audio: &mut AudioPort| {
+            settle(&engine, audio);
+            assert!(engine.send_midi_raw(vec![0x90, 48, 100]));
+            let _ = paced_rms(audio, Duration::from_millis(200));
+            let level = paced_rms(audio, Duration::from_millis(500));
+            assert!(engine.send_midi_raw(vec![0x80, 48, 0, 0xB0, 120, 0]));
+            let _ = paced_rms(audio, Duration::from_millis(600));
+            level
+        };
+        // The saved project: every zone on a TB filter with no level, and no other way out.
+        let mut ui = NativeUiState { local: engine.synth_state(0).expect("a synth state"), ..NativeUiState::default() };
+        for zone in 0..16 {
+            ui.active_zone = zone;
+            let mut writes = vec![
+                page_osc::structure_write(&mut ui, 0),
+                page_filter::write_cosm_sw(&mut ui, false, true),
+                page_filter::write_cosm_sw(&mut ui, true, false),
+                page_filter::write_cosm_type_only(&mut ui, false, 16),
+            ];
+            writes.extend((0..16).map(|p| page_filter::write_cosm_param(&mut ui, false, p, if p == 0 { 79 } else { 0 })));
+            for bytes in writes {
+                assert!(engine.send_midi_raw(bytes));
+            }
+        }
+        let saved = ui.local.clone();
+        let silent = note(&mut audio);
+        for path in [&[10_u8, 16][..], &[16]] {
+            let mut ui = NativeUiState { local: saved.clone(), reference: Reference::Following(Some(saved.clone())), ..NativeUiState::default() };
+            let mut actions = Vec::new();
+            for zone in 0..16 {
+                ui.active_zone = zone;
+                for &t in path {
+                    let bytes = page_filter::write_cosm_type(&mut ui, false, t);
+                    ui.emit(&mut actions, bytes);
+                }
+            }
+            for action in actions {
+                if let NativeAction::MidiRaw(bytes) = action {
+                    assert!(engine.send_midi_raw(bytes));
+                }
+            }
+            let level = note(&mut audio);
+            eprintln!("picked {path:?}: silent {silent:.4}, then {level:.4}");
+            assert!(level > silent * 10.0 && level > 0.01, "picked {path:?}: {silent} then {level}");
+            // Silent again for the next path.
+            for zone in 0..16 {
+                ui.active_zone = zone;
+                assert!(engine.send_midi_raw(page_filter::write_cosm_param(&mut ui, false, 10, 0)));
+            }
+            settle(&engine, &mut audio);
+        }
+    }
+
     /// C1 at 127 lowers a held note through a KNOB1 -> TVA level slot. It measures the level over
     /// wall-clock windows, so it needs `--release`; a debug build skips it.
     #[test]

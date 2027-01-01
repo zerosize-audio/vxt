@@ -21,7 +21,7 @@ use vxt_engine::synth_state::{
 };
 
 use super::kit::{self, RingSize, RingSpec};
-use super::page_filter::{TB_RESONANCE_DEFAULT, cosm_default};
+use super::page_filter::{TB_RESONANCE_DEFAULT, cosm_default, cosm_param_specs};
 use super::random_run::{Progress, RunKind};
 use super::theme;
 use super::{CosmSel, NativeAction, NativeUiState, OscSel, Page, page_amp, typed};
@@ -63,18 +63,16 @@ pub(crate) struct EncoderView {
 /// Primary 2 macro parameter slots `(idx, label, min, max, default)` for a given COSM type.
 pub(crate) fn cosm_primary_pair(cosm_type: u8) -> [(usize, &'static str, i32, i32, i32); 2] {
     match cosm_type {
-        // TVF (10): Param 5 (idx 4) = Cutoff, Param 2 (idx 1) = Resonance
-        // TVF (10) / Dynamic TVF (11) / TB Filter (16): cutoff and resonance
-        10 | 11 => [(4, "CUTOFF", 0, 127, 64), (1, "RESO", 0, 127, 0)],
-        16 => [(0, "CUTOFF", 0, 127, 64), (1, "RESO", 0, 127, TB_RESONANCE_DEFAULT)],
-        // Dual Filter (9)
-        9 => [(1, "FILTER 1", 0, 127, 64), (5, "FILTER 2", 0, 127, 64)],
-        // Overdrive / Dist (1)
-        1 => [(0, "DRIVE", 0, 127, 40), (1, "TONE", 0, 127, 64)],
-        // Compressor (12) / Limiter (13)
-        12 | 13 => [(0, "ATTACK", 0, 127, 20), (1, "SUSTAIN", 0, 127, 64)],
-        // Comb / Resonator / SBF / Lo-Fi / Freq Shifter / Amp / Speaker / WaveShape
-        _ => [(0, "PARAM 1", 0, 127, 64), (1, "PARAM 2", 0, 127, 64)],
+        10 => [(4, "CUTOFF", 0, 127, 64), (1, "RESO", 0, 127, 0)],
+        11 => [(5, "CUTOFF", 0, 127, 64), (1, "RESO", 0, 127, 0)],
+        16 => [(0, "CUTOFF", 0, 127, 90), (4, "RESO", 0, 127, TB_RESONANCE_DEFAULT)],
+        9 => [(1, "FILTER 1", 0, 127, 80), (6, "FILTER 2", 0, 127, 100)],
+        // The other types' two main parameters, as on the FILTER page
+        _ => match *cosm_param_specs(cosm_type) {
+            [first, second, ..] => [first, second],
+            [only] => [only, (1, "PARAM 2", 0, 127, 0)],
+            [] => [(0, "PARAM 1", 0, 127, 0), (1, "PARAM 2", 0, 127, 0)],
+        },
     }
 }
 
@@ -609,10 +607,10 @@ mod tests {
         loaded.zones[0].cosm1.params[0] = 77;
         loaded.zones[0].cosm1.params[4] = 77; // TVF slot 0 is CUTOFF (idx 4)
         st.sync_from_engine(Some(loaded), false);
-        st.local.zones[0].cosm1.cosm_type = 1; // OD/DS: DRIVE, default 40
+        st.local.zones[0].cosm1.cosm_type = 1; // OD/DS: DRIVE, starts at 64
         let v = view(&st, ENCODERS[4]);
         assert_eq!(v.label, "DRIVE");
-        assert_eq!(v.default, 40);
+        assert_eq!(v.default, 64);
         st.local.zones[0].cosm1.cosm_type = 10; // back to the loaded type: its own loaded value
         assert_eq!(view(&st, ENCODERS[4]).default, 77);
     }

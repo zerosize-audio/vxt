@@ -260,6 +260,7 @@ fn sync_from_engine(ctx: &egui::Context, state: &mut State) {
     state.native_ui.rec_in.synced = daw_sync_on(&state.params);
     state.native_ui.rec_in.dropped = state.hub.record.dropped();
     if state.card != CardMode::VSynth {
+        state.card_ui.catalog.clone_from(&state.catalog);
         let image = state.hub.card_image(state.card_ui.engine_generation).filter(|image| image.card() == state.card);
         state.card_ui.sync_from_engine(image, pointer_down);
         if let Some(names) = state.hub.card_patch_names(state.card_ui.names_generation).filter(|n| n.card() == state.card) {

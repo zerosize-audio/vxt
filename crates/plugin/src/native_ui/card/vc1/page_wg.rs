@@ -1,15 +1,19 @@
 //! WG: the selected partial's oscillator. A synth partial shows its wave (SQU or SAW) drawn with
-//! its pulse width as the hero, and the PW rings; a PCM partial shows its wave number huge. Rings
-//! for coarse, fine and keyfollow, and the LFO, P-ENV and BENDER modes as small segments.
+//! its pulse width as the hero, and the PW rings; a PCM partial shows its wave's number (one wave
+//! per 6 points of drag), the wave's name, as the card names it, whose click opens the list of all, and
+//! the OSC page's PCM picture of the wave as the hero. Rings for coarse, fine and keyfollow, and the LFO, P-ENV and BENDER modes
+//! as small segments. At the right end of the modes row, the PARTIAL 1 and PARTIAL 2 switches say
+//! which partials of the selected tone sound (the same bits as HOME's circles).
 
-use nih_plug_egui::egui::{self, Align2, Pos2, Rect, Shape, Stroke, Vec2};
+use nih_plug_egui::egui::{self, Align2, Pos2, Rect, Sense, Shape, Stroke, Vec2};
 
-use super::page_home::{P1_PCM, P2_PCM};
+use super::page_home::{partial_sounds, toggle_partial, P1_PCM, P2_PCM};
 use super::params::{self as p};
 use super::{band, caption, ROW_RING};
 use crate::native_ui::card::{ring_row, words, CardUiState};
 use crate::native_ui::kit;
-use crate::native_ui::page_amp;
+use crate::native_ui::{page_amp, page_osc};
+use crate::native_ui::picker::{self, Picked};
 use crate::native_ui::theme::{self, font_mono};
 use crate::native_ui::typed;
 use crate::native_ui::NativeAction;
@@ -26,6 +30,7 @@ pub fn draw(ui: &mut egui::Ui, content: Rect, st: &mut CardUiState, actions: &mu
     if pcm {
         pcm_hero(ui, content, st, actions, base);
     } else {
+        st.vc1.pcm_list = None;
         synth_hero(ui, content, st, actions, base);
     }
 
@@ -48,13 +53,45 @@ pub fn draw(ui: &mut egui::Ui, content: Rect, st: &mut CardUiState, actions: &mu
     }
 
     // The three modulation modes, as segments on one row.
-    let cy = content.top() + 600.0;
+    let cy = content.top() + MODES_Y;
     let modes = [("LFO", p::P_LFO_MODE.at(base)), ("P-ENV", p::P_ENV_MODE.at(base)), ("BENDER", p::P_BENDER_MODE.at(base))];
     let mut x = content.left();
     for (i, (label, param)) in modes.into_iter().enumerate() {
         caption(ui, Pos2::new(x, cy - 24.0), label);
         let w = words(ui, &format!("vc1_wg_mode{i}"), Pos2::new(x, cy + 16.0), zerosize_ui::Type::SEGMENT, st, actions, &param);
         x += w.max(240.0) + 80.0;
+    }
+
+    // Which partials sound, at the right end of the row.
+    let rects = switch_rects(content);
+    caption(ui, Pos2::new(rects[0].left(), cy - 24.0), "SOUNDS");
+    partial_switches(ui, st, actions, rects);
+}
+
+/// Centre line of the modes row, below the content top.
+const MODES_Y: f32 = 600.0;
+/// Width and height of one PARTIAL switch, and the gap between the two.
+const SWITCH_W: f32 = 148.0;
+const SWITCH_H: f32 = 36.0;
+const SWITCH_GAP: f32 = 12.0;
+
+/// The rects of the two PARTIAL switches: right-aligned in `content`, level with the mode segments.
+fn switch_rects(content: Rect) -> [Rect; 2] {
+    let cy = content.top() + MODES_Y + 16.0;
+    let left = content.right() - (2.0 * SWITCH_W + SWITCH_GAP);
+    [0.0, 1.0].map(|k| Rect::from_min_size(Pos2::new(left + k * (SWITCH_W + SWITCH_GAP), cy - SWITCH_H / 2.0), Vec2::new(SWITCH_W, SWITCH_H)))
+}
+
+/// The PARTIAL 1 and PARTIAL 2 switches of the selected tone, lit when that partial sounds. A click
+/// flips the partial's bit (one `DT1`); both show whichever partial is being edited.
+fn partial_switches(ui: &mut egui::Ui, st: &mut CardUiState, actions: &mut Vec<NativeAction>, rects: [Rect; 2]) {
+    const SWITCHES: [(&str, &str); 2] = [("vc1_wg_partial_1", "PARTIAL 1"), ("vc1_wg_partial_2", "PARTIAL 2")];
+    let tone = st.vc1.tone;
+    for (k, ((id, label), rect)) in SWITCHES.into_iter().zip(rects).enumerate() {
+        let on = partial_sounds(st, tone, k);
+        if kit::toggle(ui, id, rect, label, on) {
+            toggle_partial(st, actions, tone, k);
+        }
     }
 }
 
@@ -94,30 +131,88 @@ fn wave_points(square: bool, duty: f32) -> Vec<(f32, f32)> {
     v
 }
 
-/// A PCM partial: the wave number huge (1–128, shown from 1).
+/// The drag length of the whole 0..=127 wave range: one wave per 6 points, so 127 × 6 points.
+const PCM_DRAG_POINTS: f32 = 127.0 * 6.0;
+
+/// Centre line of the PCM wave's number and name, below the content top, and the number's text size.
+const PCM_Y: f32 = 72.0;
+const PCM_NUMERAL: f32 = 72.0;
+/// Left edge of the PCM wave's name, right of a three-digit number.
+const PCM_NAME_X: f32 = 176.0;
+
+/// A PCM partial: the wave's number (1 to 128) to drag, its name, and the wave drawn below them.
 fn pcm_hero(ui: &mut egui::Ui, content: Rect, st: &mut CardUiState, actions: &mut Vec<NativeAction>, base: usize) {
     let painter = ui.painter().clone();
     caption(ui, Pos2::new(content.left(), content.top() + 16.0), "PCM WAVE");
     let param = p::P_PCM.at(base);
     let value = i32::from(st.value(&param));
-    let hit = Rect::from_min_size(Pos2::new(content.left(), content.top() + 48.0), Vec2::new(400.0, 184.0));
     let loaded = st.reference_value(&param).map_or(0, i32::from);
-    let d = page_amp::drag_value(ui, "vc1_pcm", hit, value, 0, 127, loaded);
-    // The wave is drawn and typed as 1..=128.
-    let label = |v: i32| (v + 1).to_string();
-    let numeral = Pos2::new(content.left(), content.top() + 140.0);
-    let at = kit::numeral_rect(&painter, numeral, Align2::LEFT_CENTER, &label(value), 160.0);
-    let typed_value = page_amp::numeral_entry(ui, "vc1_pcm", at, value, (0, 127), &label, d.double_clicked);
-    let new = typed_value.or(d.value);
-    if let Some(v) = new {
+    let hit = Rect::from_min_size(Pos2::new(content.left(), content.top() + 36.0), Vec2::new(PCM_NAME_X - 24.0, 72.0));
+    let d = page_amp::drag_value_over(ui, "vc1_pcm", hit, value, 0, 127, loaded, PCM_DRAG_POINTS);
+    if let Some(v) = d.value {
         st.set(actions, param.offset, v as u8);
     }
-    let shown = new.unwrap_or(value);
+    pcm_name(ui, content, st, actions, base);
+    let shown = st.value(&param);
     let color = if d.dragging { theme::ACCENT } else { theme::INK };
-    if !typed::is_open(ui.ctx(), page_amp::drag_key(ui, "vc1_pcm")) {
-        painter.text(numeral, Align2::LEFT_CENTER, label(shown), font_mono(&painter, 160.0), color);
+    let at = Pos2::new(content.left(), content.top() + PCM_Y);
+    painter.text(at, Align2::LEFT_CENTER, (u16::from(shown) + 1).to_string(), font_mono(&painter, PCM_NUMERAL), color);
+    let well = Rect::from_min_max(Pos2::new(content.left(), content.top() + 120.0), Pos2::new(content.right(), content.top() + 248.0));
+    page_osc::draw_grid(&painter, well);
+    page_osc::pcm_hero(&painter, well, u16::from(shown) + 1);
+}
+
+/// The PCM wave's name beside its number. A click opens the list of all waves, Alt-click returns to the
+/// loaded wave. Without the card's names, the range instead.
+fn pcm_name(ui: &mut egui::Ui, content: Rect, st: &mut CardUiState, actions: &mut Vec<NativeAction>, base: usize) {
+    let param = p::P_PCM.at(base);
+    let left = content.left() + PCM_NAME_X;
+    let names = st.catalog.clone();
+    let Some(name) = names.as_deref().and_then(|c| c.vc1_waves.get(usize::from(st.value(&param)))) else {
+        caption(ui, Pos2::new(left, content.top() + PCM_Y), "1 TO 128");
+        return;
+    };
+    let painter = ui.painter().clone();
+    let at = Pos2::new(left, content.top() + PCM_Y - 8.0);
+    let (shown, style) = page_amp::name_fit(&painter, name, content.right() - left);
+    let name_at = page_amp::text_box(&painter, at, Align2::LEFT_CENTER, &shown, style);
+    let resp = ui.interact(name_at, ui.scope_id().with("vc1_pcm_name"), Sense::click());
+    if typed::alt_clicked(ui, &resp) {
+        if let Some(loaded) = st.reference_value(&param) {
+            st.set(actions, param.offset, loaded);
+        }
+    } else if resp.clicked() {
+        st.vc1.pcm_list = Some(String::new());
     }
-    caption(ui, Pos2::new(content.left() + 440.0, content.top() + 120.0), "1 TO 128");
+    let color = if resp.hovered() { theme::INK_SEC } else { theme::INK };
+    let _ = zerosize_ui::paint_tracked(&painter, at, Align2::LEFT_CENTER, &shown, style, color);
+    caption(ui, Pos2::new(left, content.top() + PCM_Y + 30.0), "CLICK TO CHOOSE");
+}
+
+/// The list of the card's PCM waves over `body` while it is open. A choice goes to the selected partial.
+pub(super) fn draw_pcm_list(ui: &mut egui::Ui, body: Rect, st: &mut CardUiState, actions: &mut Vec<NativeAction>) {
+    let Some(mut search) = st.vc1.pcm_list.take() else { return };
+    let catalog = st.catalog.clone();
+    let names = catalog.as_deref().map_or(&[][..], |c| &c.vc1_waves);
+    let param = p::P_PCM.at(super::selected_partial(st));
+    let list = picker::List {
+        salt: egui::IdSalt::new("vc1_pcm_list"),
+        title: &format!("SELECT {} PARTIAL {} PCM WAVE", if st.vc1.tone == 0 { "UPPER" } else { "LOWER" }, st.vc1.partial + 1),
+        current: st.value(&param).into(),
+        rows: &|q| picker::pair_rows(picker::numbered(names, 1, q)),
+    };
+    match picker::draw_list(ui, body, &list, &mut search) {
+        Some(Picked::Value(v)) => st.set(actions, param.offset, v as u8),
+        Some(Picked::Close) => {}
+        None => st.vc1.pcm_list = Some(search),
+    }
+}
+
+/// A catalog with 128 made-up wave names (not the card's), for the tests and previews.
+#[cfg(test)]
+pub(super) fn sample_waves() -> std::sync::Arc<vxt_engine::synth_state::SynthCatalog> {
+    let vc1_waves = (1..=128).map(|i| format!("Wave{}", char::from(b'A' + (i % 26) as u8)) + &i.to_string()).collect();
+    std::sync::Arc::new(vxt_engine::synth_state::SynthCatalog { vc1_waves, ..Default::default() })
 }
 
 #[cfg(test)]
@@ -125,7 +220,7 @@ mod tests {
     use super::*;
     use crate::native_ui::card::sample_state;
     use crate::native_ui::typed::harness::{click, enter, text, Screen};
-    use nih_plug_egui::egui::Modifiers;
+    use nih_plug_egui::egui::{Event, Modifiers, PointerButton};
     use vxt_engine::card_sysex::Model;
 
     /// The PCM hero's content rect, and the wave's value field's point on the drawn numeral.
@@ -134,25 +229,49 @@ mod tests {
     }
 
     fn numeral_point() -> Pos2 {
-        Pos2::new(content().left() + 40.0, content().top() + 140.0)
+        Pos2::new(content().left() + 40.0, content().top() + PCM_Y)
     }
 
-    /// Typing `1` into the PCM wave's field and pressing Enter writes wave 0: the field reads the wave as
-    /// it is drawn, 1..=128.
+    /// A click on the wave's name opens the list; a click on an entry sends
+    /// that wave to the selected partial and closes the list. The search finds a wave by its name.
     #[test]
-    fn typing_the_pcm_wave_writes_the_wave_it_reads() {
+    fn the_wave_name_opens_a_list_that_sets_the_wave() {
+        let mut s = Screen::new();
+        let mut st = sample_state(Model::Vc1, |_| 2);
+        st.catalog = Some(sample_waves());
+        st.vc1.page = super::super::WG_PAGE;
+        let mut actions = Vec::new();
+        let screen = Rect::from_min_size(Pos2::ZERO, crate::native_ui::CANVAS);
+        let (_, body, _) = crate::native_ui::card::frame(screen);
+        let name = Pos2::new(body.left() + PCM_NAME_X + 20.0, body.top() + 64.0);
+        let mut frame = |events: Vec<Event>, st: &mut CardUiState| {
+            s.frame(events, Modifiers::NONE, |ui| super::super::draw(ui, screen, st, &mut actions, false));
+        };
+        frame(vec![], &mut st);
+        frame(click(name, Modifiers::NONE), &mut st);
+        assert!(st.vc1.pcm_list.is_some(), "the list is open");
+        // One entry is left by the search: it is the list's first.
+        st.vc1.pcm_list = Some("wavex101".into());
+        frame(vec![], &mut st);
+        let first = Pos2::new(body.left() + 120.0, 230.0);
+        frame(click(first, Modifiers::NONE), &mut st);
+        frame(vec![], &mut st);
+        let param = p::P_PCM.at(p::partial_base(0, 0));
+        assert_eq!(st.value(&param), 100, "wave 101 is value 100");
+        assert_eq!(st.vc1.pcm_list, None, "the choice closes the list");
+        assert_eq!(actions.len(), 1, "one DT1");
+    }
+
+    /// A double-click on the number opens no field to type in and sends nothing.
+    #[test]
+    fn a_double_click_on_the_pcm_number_types_nothing() {
         let mut s = Screen::new();
         let mut st = sample_state(Model::Vc1, |_| 50);
         let mut actions = Vec::new();
-        let param = p::P_PCM.at(PCM_BASE);
-        s.frame(vec![], Modifiers::NONE, |ui| pcm_hero(ui, content(), &mut st, &mut actions, PCM_BASE));
-        s.frame(click(numeral_point(), Modifiers::NONE), Modifiers::NONE, |ui| pcm_hero(ui, content(), &mut st, &mut actions, PCM_BASE));
-        s.frame(click(numeral_point(), Modifiers::NONE), Modifiers::NONE, |ui| pcm_hero(ui, content(), &mut st, &mut actions, PCM_BASE));
-        assert!(actions.is_empty(), "the double-click sends nothing");
-        s.frame(vec![text("1")], Modifiers::NONE, |ui| pcm_hero(ui, content(), &mut st, &mut actions, PCM_BASE));
-        s.frame(vec![enter()], Modifiers::NONE, |ui| pcm_hero(ui, content(), &mut st, &mut actions, PCM_BASE));
-        assert_eq!(st.value(&param), 0, "typed 1 is wave 0");
-        assert!(!actions.is_empty(), "the wave is written to the card");
+        for events in [vec![], click(numeral_point(), Modifiers::NONE), click(numeral_point(), Modifiers::NONE), vec![text("1")], vec![enter()]] {
+            s.frame(events, Modifiers::NONE, |ui| pcm_hero(ui, content(), &mut st, &mut actions, PCM_BASE));
+        }
+        assert!(actions.is_empty());
     }
 
     /// The base of the partial the PCM test edits.
@@ -171,5 +290,56 @@ mod tests {
         s.frame(click(numeral_point(), Modifiers::ALT), Modifiers::ALT, |ui| pcm_hero(ui, content(), &mut st, &mut actions, PCM_BASE));
         assert_eq!(st.value(&param), 40);
         assert!(!actions.is_empty(), "the reset is sent to the card");
+    }
+
+    /// Each PARTIAL switch flips exactly its own bit of the selected tone's mute byte and sends one `DT1`;
+    /// the other tone's byte is left alone. Checked for both tones and both partials.
+    #[test]
+    fn partial_switches_flip_their_own_bit_of_the_selected_tone() {
+        let rects = switch_rects(content());
+        for tone in 0..2_usize {
+            for k in 0..2_usize {
+                let mut s = Screen::new();
+                let mut st = sample_state(Model::Vc1, |_| 0);
+                let mut actions = Vec::new();
+                st.set(&mut actions, p::common_base(0) + 0x2E, 0b01);
+                st.set(&mut actions, p::common_base(1) + 0x2E, 0b10);
+                actions.clear();
+                st.vc1.tone = tone;
+                let (mine, other) = (p::common_base(tone) + 0x2E, p::common_base(1 - tone) + 0x2E);
+                let (before, other_before) = (st.get(mine), st.get(other));
+                let frame = |s: &mut Screen, st: &mut CardUiState, actions: &mut Vec<NativeAction>, events: Vec<Event>| {
+                    s.frame(events, Modifiers::NONE, |ui| partial_switches(ui, st, actions, rects));
+                };
+                frame(&mut s, &mut st, &mut actions, vec![]); // lays the switches out
+                frame(&mut s, &mut st, &mut actions, click(rects[k].center(), Modifiers::NONE));
+                assert_eq!(st.get(mine), before ^ (1 << k), "tone {tone}, partial {k}: exactly its bit flips");
+                assert_eq!(st.get(other), other_before, "tone {tone}, partial {k}: the other tone is untouched");
+                assert_eq!(actions.len(), 1, "tone {tone}, partial {k}: one DT1 per click");
+                assert_eq!(partial_sounds(&st, tone, k), (before ^ (1 << k)) & (1 << k) != 0);
+            }
+        }
+    }
+
+    /// A 60-point drag up on the PCM wave moves it 10 waves (one wave per 6 points): 20 to 30.
+    #[test]
+    fn a_60_point_drag_up_moves_the_pcm_wave_ten_waves() {
+        let mut s = Screen::new();
+        let mut st = sample_state(Model::Vc1, |_| 20);
+        let mut actions = Vec::new();
+        let param = p::P_PCM.at(PCM_BASE);
+        let draw = |s: &mut Screen, st: &mut CardUiState, actions: &mut Vec<NativeAction>, events: Vec<Event>| {
+            s.frame(events, Modifiers::NONE, |ui| pcm_hero(ui, content(), st, actions, PCM_BASE));
+        };
+        draw(&mut s, &mut st, &mut actions, vec![]); // lays the wave out
+        let centre = numeral_point();
+        let press = Event::PointerButton { pos: centre, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE };
+        draw(&mut s, &mut st, &mut actions, vec![Event::PointerMoved(centre), press]);
+        for step in 1..=6 {
+            draw(&mut s, &mut st, &mut actions, vec![Event::PointerMoved(Pos2::new(centre.x, centre.y - 10.0 * step as f32))]);
+        }
+        let end = Pos2::new(centre.x, centre.y - 60.0);
+        draw(&mut s, &mut st, &mut actions, vec![Event::PointerButton { pos: end, button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE }]);
+        assert_eq!(st.value(&param), 30, "60 points up is 10 waves from 20");
     }
 }

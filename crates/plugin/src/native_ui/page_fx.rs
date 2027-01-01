@@ -1,6 +1,7 @@
-//! FX page: MFX, CHORUS and REVERB as three columns. Each has its type name (the MFX name opens the
-//! type picker, the others step with chevrons), an on/off toggle, the level as a big numeral over a
-//! thin bar (drag or scroll), the sends as small rings and the type's parameters as small rings.
+//! FX page: MFX, CHORUS and REVERB as three columns. Each has its type name (a click opens the type's
+//! list, a double-click types the name; chevrons step through the types), an on/off toggle, the level as
+//! a big numeral over a thin bar (drag or scroll), the sends as small rings and the type's parameters as
+//! small rings.
 //!
 //! Addresses and `SysEx` are those of the old FX rack: switches at `0x10 0x00 0x00 {1D,1E,1F}`,
 //! types at `…02 00` (MFX), `…04 00` (chorus), `…06 00` (reverb), levels at `…01`, sends and
@@ -268,7 +269,7 @@ fn draw_column(ui: &mut egui::Ui, x: f32, w: f32, top: f32, fx: Fx, state: &mut 
             apply(state, actions, fx, Field::Type, next as i32);
         }
     }
-    // The name takes a typed type name for all three effects; the MFX name's list opens too.
+    // The name takes a typed type name, and a click opens the effect's type list.
     let name_rect = Rect::from_min_max(Pos2::new(x + CHEVRON_HIT.x, name_y - NAME_H * 0.5), Pos2::new(x + w - CHEVRON_HIT.x, name_y + NAME_H * 0.5));
     let name_resp = ui.interact(name_rect, ui.scope_id().with(("fx_name", tag)), Sense::click());
     let name = col.names.get(idx).copied().unwrap_or("Off");
@@ -278,12 +279,16 @@ fn draw_column(ui: &mut egui::Ui, x: f32, w: f32, top: f32, fx: Fx, state: &mut 
     let names = col.names;
     let label = |v: i32| names.get(v as usize).copied().unwrap_or("").to_owned();
     let read = |t: &str| typed::read(t, 0, names.len() as i32 - 1, &label);
-    let entry = typed::name_entry(ui, &name_resp, at, name, &read, fx == Fx::Mfx);
+    let entry = typed::name_entry(ui, &name_resp, at, name, &read, true);
     if let Some(v) = entry.value {
         apply(state, actions, fx, Field::Type, v);
     }
     if entry.list_opens {
-        state.open_picker(ActivePicker::MfxType);
+        state.open_picker(match fx {
+            Fx::Mfx => ActivePicker::MfxType,
+            Fx::Chorus => ActivePicker::ChorusType,
+            Fx::Reverb => ActivePicker::ReverbType,
+        });
     }
     let name_color = if name_resp.hovered() { theme::INK_SEC } else { theme::INK };
     if !entry.editing {

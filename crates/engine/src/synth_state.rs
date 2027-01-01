@@ -239,6 +239,8 @@ pub struct SynthCatalog {
     pub patches: Vec<PatchEntry>,
     /// Factory/user PCM waveforms from `xt_ram` wave table (`index = 1..`).
     pub waves: Vec<WaveEntry>,
+    /// On the VC-1, the names of its 128 PCM waves, in the order of the PCM wave byte (`0..=127`).
+    pub vc1_waves: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1660,12 +1662,12 @@ pub fn read_catalog(m: &Machine) -> SynthCatalog {
             .collect(),
         None => m.board.nand.as_ref().map_or_else(Vec::new, |n| scan_nand_patches(n.raw())),
     };
-    let waves = if is_vsynth_os_active(m) {
-        merge_user_waves(scan_xt_waves(&m.board.xt_ram), &user_samples(&m.board.sdram))
+    let (waves, vc1_waves) = if is_vsynth_os_active(m) {
+        (merge_user_waves(scan_xt_waves(&m.board.xt_ram), &user_samples(&m.board.sdram)), Vec::new())
     } else {
-        Vec::new()
+        (Vec::new(), crate::card_tables::vc1_wave_names(&m.board.xt_ram))
     };
-    SynthCatalog { patches, waves }
+    SynthCatalog { patches, waves, vc1_waves }
 }
 
 /// Add every user sample whose wave number the preset table `waves` does not already list, and

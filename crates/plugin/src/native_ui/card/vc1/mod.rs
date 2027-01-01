@@ -23,6 +23,9 @@ use crate::native_ui::NativeAction;
 /// The pages, in navigation order.
 pub const PAGES: [&str; 9] = ["HOME", "PATCHES", "TONE", "WG", "TVF", "TVA", "COMMON", "XMOD", "ANALYZER"];
 
+/// The index of the WG page in [`PAGES`].
+const WG_PAGE: usize = 3;
+
 /// The editor's page and selections, kept while the editor is closed.
 #[derive(Default)]
 pub struct View {
@@ -34,6 +37,8 @@ pub struct View {
     pub partial: usize,
     /// The TONE page's sub-page: 0 P-ENV, 1 LFO, 2 EQ and CHORUS.
     pub tone_sub: usize,
+    /// The WG page's PCM wave list while it is open: the text in its search field.
+    pub pcm_list: Option<String>,
     /// The program, 0..=63 (D-50 numbering: bank * 10 + number, 11 for 0 and 88 for 63).
     pub program: u8,
 }
@@ -51,6 +56,9 @@ pub fn program_label(p: u8) -> String {
 pub fn draw(ui: &mut egui::Ui, screen: Rect, st: &mut CardUiState, actions: &mut Vec<NativeAction>, setup: bool) {
     let (status, content, nav) = super::frame(screen);
     draw_status(ui, status, st, actions);
+    if setup || st.vc1.page != WG_PAGE {
+        st.vc1.pcm_list = None;
+    }
     if !setup {
         match st.vc1.page {
             1 => {
@@ -61,7 +69,10 @@ pub fn draw(ui: &mut egui::Ui, screen: Rect, st: &mut CardUiState, actions: &mut
                 }
             }
             2 => page_tone::draw(ui, content, st, actions),
-            3 => page_wg::draw(ui, content, st, actions),
+            WG_PAGE => {
+                page_wg::draw(ui, content, st, actions);
+                page_wg::draw_pcm_list(ui, Rect::from_min_max(status.left_bottom(), nav.right_top()), st, actions);
+            }
             4 => page_env::draw(ui, content, st, actions, page_env::Stage::Tvf),
             5 => page_env::draw(ui, content, st, actions, page_env::Stage::Tva),
             6 => page_patch::draw(ui, content, st, actions),
@@ -208,7 +219,7 @@ mod tests {
         let mut st = sample();
         st.names = Some(sample_names(Model::Vc1));
         // (file name, page, tone, partial, structure raw for the upper and lower tones)
-        let cases: [(&str, usize, usize, usize, Option<u8>); 10] = [
+        let cases: [(&str, usize, usize, usize, Option<u8>); 11] = [
             ("vc1_home.png", 0, 0, 0, None),
             ("vc1_patches.png", 1, 0, 0, None),
             ("vc1_tone_penv.png", 2, 0, 0, None),
@@ -216,6 +227,7 @@ mod tests {
             ("vc1_tone_eq.png", 2, 0, 0, None),
             ("vc1_wg_synth.png", 3, 0, 1, Some(1)),
             ("vc1_wg_pcm.png", 3, 0, 0, Some(2)),
+            ("vc1_wg_pcm_list.png", 3, 0, 0, Some(2)),
             ("vc1_tvf.png", 4, 0, 1, None),
             ("vc1_tva_lower.png", 5, 1, 1, None),
             ("vc1_common.png", 6, 0, 0, None),
@@ -228,6 +240,8 @@ mod tests {
             if let Some(s) = structure {
                 st.local[128 + 0x0A] = s;
             }
+            st.catalog = Some(page_wg::sample_waves());
+            st.vc1.pcm_list = file.contains("list").then(String::new);
             let rgba = crate::native_ui::tests::render_screen(&ctx, &mut atlas, &mut |ui, screen| {
                 let _ = super::super::draw(ui, screen, &mut st, true, false);
             });

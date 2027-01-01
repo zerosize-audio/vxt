@@ -585,8 +585,9 @@ fn draw_osc(ui: &mut egui::Ui, rect: Rect, state: &mut NativeUiState, catalog: O
         }
     }
 
-    // Name row: the wave, big, with chevrons (analog and PCM) and scroll. PCM's name also opens the
-    // picker. The name and the caption's number take a typed value (not EXT IN).
+    // Name row: the wave, big, with chevrons (analog and PCM) and scroll. A click on the name opens the
+    // wave's list (analog or PCM), a double-click types it. The name and the caption's number take a
+    // typed value (not EXT IN).
     let (name, number) = match o.osc_type {
         0 => {
             let idx = usize::from(o.ana_wave);
@@ -596,7 +597,7 @@ fn draw_osc(ui: &mut egui::Ui, rect: Rect, state: &mut NativeUiState, catalog: O
         _ => ("EXTERNAL INPUT".to_owned(), String::new()),
     };
     let caption_text = wave_caption(o.osc_type, o.ana_wave, o.wave_num);
-    let pickable = o.osc_type == 1;
+    let pickable = o.osc_type != 2;
     let mut step = 0;
     if o.osc_type != 2 {
         let prev = Rect::from_center_size(Pos2::new(left + 12.0, top + NAME_Y), Vec2::new(24.0, 32.0));
@@ -617,24 +618,26 @@ fn draw_osc(ui: &mut egui::Ui, rect: Rect, state: &mut NativeUiState, catalog: O
     let number_at = text_box(&painter, Pos2::new(left + NAME_X, top + CAPTION_Y), Align2::LEFT_CENTER, &number, zerosize_ui::Type::CAPTION);
     let caption_resp = ui.interact(number_at, ui.scope_id().with(("osc_caption", osc2)), Sense::click());
 
-    // Typed values: the analog wave by name (`SAW`) or number (`WAVE 05`), the PCM wave by name or
-    // number (`WAVE 005`). Both take the value read back, and the name's list opens when due.
+    // The analog wave is typed by name (`SAW`) or number (`WAVE 05`), and its list opens on a single
+    // click once no second one follows. The PCM wave is only chosen: its list opens at once.
     let analog = o.osc_type == 0;
-    let (lo, hi) = if analog { (0, ANALOG_WAVES.len() as i32 - 1) } else { (0, 511) };
-    let name_label = |v: i32| if analog { ANALOG_WAVES.get(v as usize).copied().unwrap_or("").to_owned() } else { pcm_name(v as u16, catalog) };
-    let number_label = |v: i32| if analog { format!("WAVE {:02}", v + 1) } else { format!("WAVE {v:03}") };
-    let read_name = |t: &str| typed::read(t, lo, hi, &name_label);
-    let read_number = |t: &str| typed::read(t, lo, hi, &number_label);
     let (mut picked, mut name_editing, mut number_editing) = (None, false, false);
-    if o.osc_type != 2 {
-        let by_name = typed::name_entry(ui, &name_resp, name_at, &name, &read_name, pickable);
+    if analog {
+        let hi = ANALOG_WAVES.len() as i32 - 1;
+        let name_label = |v: i32| ANALOG_WAVES.get(v as usize).copied().unwrap_or("").to_owned();
+        let number_label = |v: i32| format!("WAVE {:02}", v + 1);
+        let read_name = |t: &str| typed::read(t, 0, hi, &name_label);
+        let read_number = |t: &str| typed::read(t, 0, hi, &number_label);
+        let by_name = typed::name_entry(ui, &name_resp, name_at, &name, &read_name, true);
         let by_number = typed::name_entry(ui, &caption_resp, number_at, &number, &read_number, false);
         picked = by_name.value.or(by_number.value);
         name_editing = by_name.editing;
         number_editing = by_number.editing;
         if by_name.list_opens {
-            state.open_picker(ActivePicker::PcmWave { osc2 });
+            state.open_picker(ActivePicker::AnalogWave { osc2 });
         }
+    } else if o.osc_type == 1 && name_resp.clicked() && !typed::alt_clicked(ui, &name_resp) {
+        state.open_picker(ActivePicker::PcmWave { osc2 });
     }
     if o.osc_type != 2 && name_resp.hovered() && !name_editing {
         let scroll = crate::native_ui::kit::wheel(ui);
@@ -646,7 +649,7 @@ fn draw_osc(ui: &mut egui::Ui, rect: Rect, state: &mut NativeUiState, catalog: O
         state.emit(actions, bytes);
     }
     if let Some(v) = picked {
-        let bytes = if analog { ana_wave_write(state, osc2, v as u8) } else { pcm_wave_write(state, osc2, v as u16) };
+        let bytes = ana_wave_write(state, osc2, v as u8);
         state.emit(actions, bytes);
     }
     let color = if pickable && name_resp.hovered() { theme::INK_SEC } else { theme::INK };
@@ -891,8 +894,8 @@ fn mod_ring(ui: &mut egui::Ui, state: &mut NativeUiState, actions: &mut Vec<Nati
 /// has no wave.
 fn wave_caption(osc_type: u8, ana_wave: u8, wave_num: u16) -> String {
     match osc_type {
-        0 => format!("WAVE {:02} OF {}  •  DOUBLE-CLICK TO TYPE", usize::from(ana_wave) + 1, ANALOG_WAVES.len()),
-        1 => format!("WAVE {wave_num:03}  •  CLICK TO CHOOSE · DOUBLE-CLICK TO TYPE"),
+        0 => format!("WAVE {:02} OF {}  •  CLICK TO CHOOSE · DOUBLE-CLICK TO TYPE", usize::from(ana_wave) + 1, ANALOG_WAVES.len()),
+        1 => format!("WAVE {wave_num:03}  •  CLICK TO CHOOSE"),
         _ => "LIVE DAW STEREO AUDIO".to_owned(),
     }
 }
@@ -906,8 +909,8 @@ fn pcm_name(wave_num: u16, catalog: Option<&SynthCatalog>) -> String {
         .map_or_else(|| format!("WAVE {wave_num:03}"), |w| w.name.clone())
 }
 
-/// Draw the hero: a dotted grid with the oscillator's wave as a white line.
-fn draw_hero(painter: &egui::Painter, rect: Rect, o: &OscState) {
+/// The dotted grid behind a drawn wave.
+pub(super) fn draw_grid(painter: &egui::Painter, rect: Rect) {
     let cols = 37.0_f32;
     let rows = 5.0_f32;
     for i in 0..=cols as i32 {
@@ -916,6 +919,11 @@ fn draw_hero(painter: &egui::Painter, rect: Rect, o: &OscState) {
             painter.circle_filled(p, 0.8, theme::GRID);
         }
     }
+}
+
+/// Draw the hero: a dotted grid with the oscillator's wave as a white line.
+fn draw_hero(painter: &egui::Painter, rect: Rect, o: &OscState) {
+    draw_grid(painter, rect);
     let center = rect.center().y;
     match o.osc_type {
         0 => {
@@ -980,7 +988,7 @@ fn analog_sample(name: &str, p: f32, duty: f32, spread: f32) -> f32 {
 
 /// PCM wave as a symmetric, stylised audio waveform: vertical strokes about the centre line. The
 /// shape is derived from the wave number only, so a wave always looks the same.
-fn pcm_hero(painter: &egui::Painter, rect: Rect, wave_num: u16) {
+pub(super) fn pcm_hero(painter: &egui::Painter, rect: Rect, wave_num: u16) {
     let seed = u32::from(wave_num).wrapping_mul(2_654_435_761).wrapping_add(0x9E37_79B9);
     let r = |k: u32| hash01(seed.wrapping_add(k.wrapping_mul(0x85EB_CA6B)));
     let (f1, f2, f3) = (1.0 + 6.0 * r(1), 3.0 + 11.0 * r(2), 7.0 + 17.0 * r(3));
@@ -1034,26 +1042,28 @@ mod tests {
         st
     }
 
-    /// The caption says what a click and a double-click do: the PCM list, and typing the wave.
+    /// The caption says what a click and a double-click do: the wave's list, and typing the wave.
     #[test]
     fn the_wave_captions_say_double_click_types() {
-        assert_eq!(wave_caption(0, 0, 0), format!("WAVE 01 OF {}  •  DOUBLE-CLICK TO TYPE", ANALOG_WAVES.len()));
-        assert_eq!(wave_caption(1, 0, 117), "WAVE 117  •  CLICK TO CHOOSE · DOUBLE-CLICK TO TYPE");
+        assert_eq!(wave_caption(0, 0, 0), format!("WAVE 01 OF {}  •  CLICK TO CHOOSE · DOUBLE-CLICK TO TYPE", ANALOG_WAVES.len()));
+        assert_eq!(wave_caption(1, 0, 117), "WAVE 117  •  CLICK TO CHOOSE");
     }
 
-    /// The longest PCM caption, with its hints, fits the name row beside the chevrons' margin.
+    /// The longest analog and PCM captions, with their hints, fit the name row beside the chevrons' margin.
     #[test]
-    fn the_pcm_caption_with_its_hints_fits_the_name_row() {
+    fn the_wave_captions_with_their_hints_fit_the_name_row() {
         use crate::native_ui::typed::harness::Screen;
         use nih_plug_egui::egui::Modifiers;
-        let caption_text = wave_caption(1, 0, 511);
-        let mut s = Screen::new();
-        let mut width = 0.0;
-        s.frame(vec![], Modifiers::NONE, |ui| {
-            width = zerosize_ui::tracked_width(ui.painter(), zerosize_ui::Type::CAPTION, &caption_text);
-        });
-        let room = 1200.0 - NAME_X;
-        assert!(width <= room, "{caption_text:?} is {width} pt, the row has {room} pt");
+        let longest_analog = wave_caption(0, (ANALOG_WAVES.len() - 1) as u8, 0);
+        for caption_text in [longest_analog, wave_caption(1, 0, 511)] {
+            let mut s = Screen::new();
+            let mut width = 0.0;
+            s.frame(vec![], Modifiers::NONE, |ui| {
+                width = zerosize_ui::tracked_width(ui.painter(), zerosize_ui::Type::CAPTION, &caption_text);
+            });
+            let room = 1200.0 - NAME_X;
+            assert!(width <= room, "{caption_text:?} is {width} pt, the row has {room} pt");
+        }
     }
 
     /// The OSC parameters send the same `SysEx` as the old `draw_osc` edits (same address, encoding).

@@ -1,8 +1,8 @@
-//! FILTER page: COSM 1 or COSM 2 with its type name big. Filter types (TVF, dynamic TVF, TB filter,
-//! dual filter) show a frequency-response curve that is dragged directly: left/right sets the
-//! cutoff, up/down the resonance. Other types show their two main parameters as large rings. The
-//! remaining parameters are small rings, the COSM envelope a small line graph, the LFO its wave and
-//! rate.
+//! FILTER page: COSM 1 or COSM 2 with its type name big, whose click opens the type list. Filter types
+//! (TVF, dynamic TVF, TB filter, dual filter) show their cutoff and resonance as two large rings at the
+//! left, beside a frequency-response curve that is dragged directly: left/right sets the cutoff, up/down
+//! the resonance. Other types show their two main parameters as large rings. The remaining parameters
+//! are small rings, the COSM envelope a small line graph, the LFO its wave, rate, delay and key sync.
 //!
 //! Parameter addresses, ranges and `SysEx` are those of the old COSM knobs (`0x02 + 4 × index` for
 //! the parameter, `0x00` switch, `0x01` type; envelopes and LFOs as in [`super::page_amp`]).
@@ -16,12 +16,12 @@
 )]
 
 use nih_plug_egui::egui::{self, Align2, Pos2, Rect, Sense, Shape, Stroke, Vec2};
-use vxt_engine::synth_state::{COSM_TYPES, CosmState, SynthCatalog, TVF_MODES, addr_cosm, dt1_nib4_biased, dt1_u7};
+use vxt_engine::synth_state::{COSM_TYPES, CosmState, SynthCatalog, TVF_MODES, addr_cosm, dt1_nib4_biased, dt1_u7, sysex_dt1};
 
 use super::kit::{self, RingSize, RingSpec};
 use super::page_amp::{self, EnvSrc, LfoField, LfoSrc};
 use super::theme;
-use super::{CosmSel, NativeAction, NativeUiState, typed};
+use super::{ActivePicker, CosmSel, NativeAction, NativeUiState, typed};
 
 /// Filter-type layout: which parameters form the curve and whether the mode is a named segment.
 struct FilterMap {
@@ -35,9 +35,10 @@ struct FilterMap {
 
 fn filter_map(cosm_type: u8) -> Option<FilterMap> {
     match cosm_type {
-        10 | 11 => Some(FilterMap { cutoff: 4, reso: 1, mode: Some(0), named_modes: true }),
-        16 => Some(FilterMap { cutoff: 0, reso: 1, mode: None, named_modes: false }),
-        9 => Some(FilterMap { cutoff: 1, reso: 2, mode: Some(0), named_modes: false }),
+        10 => Some(FilterMap { cutoff: 4, reso: 1, mode: Some(0), named_modes: true }),
+        11 => Some(FilterMap { cutoff: 5, reso: 1, mode: Some(0), named_modes: true }),
+        16 => Some(FilterMap { cutoff: 0, reso: 4, mode: None, named_modes: false }),
+        9 => Some(FilterMap { cutoff: 1, reso: 3, mode: None, named_modes: false }),
         _ => None,
     }
 }
@@ -49,77 +50,192 @@ pub(crate) const TB_RESONANCE_DEFAULT: i32 = 20;
 /// Favourite COSM types of the type bar: label and COSM type index.
 const FAVOURITES: [(&str, u8); 7] = [("TVF", 10), ("DUAL", 9), ("TB", 16), ("OD/DS", 1), ("SBF", 6), ("COMP", 12), ("LO-FI", 15)];
 
-/// `(parameter index, label, min, max, default)` of each COSM parameter, per type (as the old
-/// COSM page laid them out).
-pub(super) fn cosm_param_specs(cosm_type: u8) -> [(usize, &'static str, i32, i32, i32); 8] {
+/// One COSM parameter: its index, label, lowest and highest value, and the value a newly picked type
+/// starts from.
+pub(super) type CosmSpec = (usize, &'static str, i32, i32, i32);
+
+/// The COSM parameters the page shows for a type, at most eight, the two main ones of a type without a
+/// response curve first. The indices and the values that silence a type (a level or a width of 0) are
+/// measured on the V-Synth OS; a slot whose meaning is not established is called `PARAM n`.
+pub(super) fn cosm_param_specs(cosm_type: u8) -> &'static [CosmSpec] {
     match cosm_type {
-        // TVF (10) / Dynamic TVF (11)
-        10 | 11 => [
+        // Overdrive / Distortion
+        1 => &[
+            (2, "DRIVE", 0, 127, 64),
+            (5, "TONE", 0, 127, 100),
+            (0, "DRIVE TYPE", 0, 1, 0),
+            (3, "DRIVE LFO", -63, 63, 0),
+            (4, "DRIVE ENV", -63, 63, 0),
+            (8, "TONE ENV", -63, 63, 0),
+            (1, "LEVEL", 0, 127, 127),
+        ],
+        // Wave Shape
+        2 => &[
+            (2, "DRIVE", 0, 127, 64),
+            (5, "TONE", 0, 127, 100),
+            (0, "SHAPE TYPE", 0, 5, 0),
+            (3, "DRIVE LFO", -63, 63, 0),
+            (4, "DRIVE ENV", -63, 63, 0),
+            (8, "TONE ENV", -63, 63, 0),
+            (1, "LEVEL", 0, 127, 127),
+        ],
+        // Amp Simulator
+        3 => &[
+            (5, "GAIN", 0, 127, 64),
+            (1, "BASS", 0, 127, 64),
+            (2, "MIDDLE", 0, 127, 64),
+            (3, "TREBLE", 0, 127, 64),
+            (0, "AMP TYPE", 0, 2, 0),
+            (4, "LEVEL", 0, 127, 127),
+        ],
+        // Speaker Simulator
+        4 => &[(0, "SPEAKER TYPE", 0, 11, 0)],
+        // Resonator
+        5 => &[
+            (1, "SIZE", 0, 127, 64),
+            (5, "BALANCE", 0, 100, 50),
+            (0, "FILTER TYPE", 0, 2, 0),
+            (3, "SIZE LFO", -63, 63, 0),
+            (4, "SIZE ENV", -63, 63, 0),
+        ],
+        // 1st SideBandFilter
+        6 => &[
+            (9, "WIDTH", 0, 127, 64),
+            (1, "LPF", 0, 127, 127),
+            (0, "HPF", 0, 127, 0),
+            (2, "LPF KEY", -20, 20, 0),
+            (4, "OCTAVE", 0, 2, 1),
+            (3, "PARAM 4", -63, 63, 0),
+            (5, "PARAM 6", -63, 63, 0),
+        ],
+        // 2nd SideBandFilter
+        7 => &[
+            (8, "WIDTH", 0, 127, 64),
+            (1, "LPF", 0, 127, 127),
+            (0, "Q", 0, 127, 64),
+            (2, "LPF KEY", -20, 20, 0),
+            (3, "OCTAVE", 0, 2, 1),
+            (4, "PARAM 5", -63, 63, 0),
+            (5, "PARAM 6", -63, 63, 0),
+        ],
+        // Comb Filter
+        8 => &[
+            (4, "TONE", 0, 127, 0),
+            (0, "OCTAVE", 0, 4, 3),
+            (1, "PARAM 2", 0, 127, 0),
+            (2, "PARAM 3", -63, 63, 0),
+            (5, "PARAM 6", -63, 63, 0),
+            (6, "PARAM 7", -63, 63, 0),
+            (7, "PARAM 8", -63, 63, 0),
+        ],
+        // Dual Filter
+        9 => &[
+            (0, "FILTER TYPE", 0, 2, 0),
+            (1, "FLT1 CUT", 0, 127, 80),
+            (3, "FLT1 RESO", 0, 127, 0),
+            (4, "FLT1 LFO", -63, 63, 0),
+            (5, "FLT1 ENV", -63, 63, 0),
+            (6, "FLT2 CUT", 0, 127, 100),
+            (8, "FLT2 RESO", 0, 127, 0),
+            (10, "FLT2 ENV", -63, 63, 0),
+        ],
+        // TVF
+        10 => &[
             (0, "MODE", 0, 5, 0),
             (4, "CUTOFF", 0, 127, 64),
             (1, "RESONANCE", 0, 127, 0),
-            (5, "KEY FOLLOW", -100, 100, 0),
+            (5, "KEY FOLLOW", -20, 20, 0),
             (7, "ENV DEPTH", -63, 63, 0),
             (6, "LFO DEPTH", -63, 63, 0),
             (2, "RESO LFO", -63, 63, 0),
             (3, "RESO ENV", -63, 63, 0),
         ],
-        // TB Filter (16)
-        16 => [
-            (0, "CUTOFF", 0, 127, 64),
-            (1, "RESONANCE", 0, 127, TB_RESONANCE_DEFAULT),
-            (2, "ENV MOD", -63, 63, 0),
-            (3, "DECAY", 0, 127, 40),
-            (4, "ACCENT", 0, 127, 0),
-            (5, "KEY FOLLOW", -100, 100, 0),
-            (6, "LFO DEPTH", -63, 63, 0),
-            (7, "LEVEL", 0, 127, 127),
+        // Dynamic TVF
+        11 => &[
+            (0, "MODE", 0, 5, 0),
+            (5, "CUTOFF", 0, 127, 64),
+            (1, "RESONANCE", 0, 127, 0),
+            (6, "KEY FOLLOW", -20, 20, 0),
+            (9, "ENV DEPTH", -63, 63, 0),
+            (8, "DYN ENV", -63, 63, 0),
+            (7, "LFO DEPTH", -63, 63, 0),
+            (4, "RESO ENV", -63, 63, 0),
         ],
-        // Dual Filter (9)
-        9 => [
-            (0, "FLT1 MODE", 0, 5, 0),
-            (1, "FLT1 CUT", 0, 127, 64),
-            (2, "FLT1 RESO", 0, 127, 0),
-            (3, "FLT1 ENV", -63, 63, 0),
-            (4, "FLT2 MODE", 0, 5, 0),
-            (5, "FLT2 CUT", 0, 127, 64),
-            (6, "FLT2 RESO", 0, 127, 0),
-            (7, "BALANCE", -63, 63, 0),
+        // Compressor
+        12 => &[(0, "ATTACK", 0, 127, 64), (1, "SUSTAIN", 0, 127, 64), (2, "LEVEL", 0, 127, 115)],
+        // Limiter
+        13 => &[
+            (0, "THRESHOLD", 0, 127, 64),
+            (3, "RELEASE", 0, 127, 64),
+            (1, "RATIO", 0, 3, 1),
+            (2, "ATTACK", 0, 127, 64),
+            (4, "LEVEL", 0, 127, 115),
         ],
-        // Overdrive / Distortion (1)
-        1 => [
-            (0, "DRIVE", 0, 127, 40),
-            (1, "TONE", 0, 127, 64),
-            (2, "AMP TYPE", 0, 3, 0),
-            (3, "LEVEL", 0, 127, 100),
-            (4, "PARAM 5", 0, 127, 0),
-            (5, "PARAM 6", 0, 127, 0),
-            (6, "PARAM 7", 0, 127, 0),
-            (7, "PARAM 8", 0, 127, 0),
+        // Frequency Shifter
+        14 => &[
+            (0, "EFFECT", 0, 127, 64),
+            (4, "BALANCE", 0, 100, 100),
+            (2, "EFFECT LFO", -63, 63, 0),
+            (3, "EFFECT ENV", -63, 63, 0),
         ],
-        // Compressor (12) / Limiter (13)
-        12 | 13 => [
-            (0, "ATTACK", 0, 127, 20),
-            (1, "SUSTAIN", 0, 127, 64),
-            (2, "POST GAIN", 0, 127, 64),
-            (3, "LEVEL", 0, 127, 127),
-            (4, "PARAM 5", 0, 127, 0),
-            (5, "PARAM 6", 0, 127, 0),
-            (6, "PARAM 7", 0, 127, 0),
-            (7, "PARAM 8", 0, 127, 0),
+        // Lo-Fi Processor
+        15 => &[
+            (2, "FILTER", 0, 127, 100),
+            (6, "BALANCE", 0, 100, 100),
+            (0, "BIT DOWN", 0, 14, 8),
+            (1, "RATE DOWN", 0, 5, 3),
+            (4, "FILTER LFO", -63, 63, 0),
+            (5, "FILTER ENV", -63, 63, 0),
         ],
-        // Generic 8-param bank for all other COSM models
-        _ => [
-            (0, "PARAM 1", 0, 127, 64),
-            (1, "PARAM 2", 0, 127, 64),
-            (2, "PARAM 3", 0, 127, 64),
-            (3, "PARAM 4", 0, 127, 64),
-            (4, "PARAM 5", 0, 127, 64),
-            (5, "PARAM 6", 0, 127, 64),
-            (6, "PARAM 7", 0, 127, 64),
-            (7, "PARAM 8", 0, 127, 64),
+        // TB Filter: a low-pass filter, then a high-pass filter
+        16 => &[
+            (0, "CUTOFF", 0, 127, 90),
+            (4, "RESONANCE", 0, 127, TB_RESONANCE_DEFAULT),
+            (1, "KEY FOLLOW", -20, 20, 0),
+            (3, "ENV DEPTH", -63, 63, 0),
+            (2, "LFO DEPTH", -63, 63, 0),
+            (6, "HPF", 0, 127, 0),
+            (9, "HPF ENV", -63, 63, 0),
+            (10, "LEVEL", 0, 127, 127),
         ],
+        // Through
+        _ => &[],
     }
+}
+
+/// Whether a parameter that lets the sound through, a level or a width, is at 0 in `params`.
+fn is_silent(cosm_type: u8, params: &[i16; 16]) -> bool {
+    cosm_param_specs(cosm_type).iter().any(|&(pidx, label, ..)| is_gate(label) && params[pidx] <= 0)
+}
+
+/// Whether the parameter called `label` silences its type at 0.
+fn is_gate(label: &str) -> bool {
+    matches!(label, "LEVEL" | "WIDTH")
+}
+
+/// Give the COSM the parameters its type starts from: the loaded patch's own when the patch was loaded
+/// with that type and lets sound through, else the type's start values. Another type's leftovers can
+/// silence it, also when a project was saved with them. `Through` has no parameters and keeps what is
+/// there.
+pub(super) fn load_start_values(state: &mut NativeUiState, cosm2: bool) {
+    let zone = usize::from(state.active_zone);
+    let t = cosm_of(state, cosm2).cosm_type;
+    let specs = cosm_param_specs(t);
+    if specs.is_empty() {
+        return;
+    }
+    let loaded = state.known_reference().map(|st| if cosm2 { st.zones[zone].cosm2 } else { st.zones[zone].cosm1 });
+    let params = match loaded {
+        Some(c) if c.cosm_type == t && !is_silent(t, &c.params) => c.params,
+        _ => {
+            let mut params = [0; 16];
+            for &(pidx, _, _, _, start) in specs {
+                params[pidx] = start as i16;
+            }
+            params
+        }
+    };
+    cosm_mut(state, cosm2).params = params;
 }
 
 fn cosm_of(state: &NativeUiState, cosm2: bool) -> CosmState {
@@ -162,11 +278,37 @@ pub(super) fn write_cosm_param(state: &mut NativeUiState, cosm2: bool, pidx: usi
     dt1_nib4_biased(addr_cosm(z, cosm2, 0x02 + (pidx as u8) * 4), v)
 }
 
-/// Write a COSM type (`0x01`) and return its `SysEx` bytes.
-pub(super) fn write_cosm_type(state: &mut NativeUiState, cosm2: bool, t: u8) -> Vec<u8> {
+/// Write a COSM type alone (`0x01`), its parameters untouched, and return its `SysEx` bytes.
+pub(super) fn write_cosm_type_only(state: &mut NativeUiState, cosm2: bool, t: u8) -> Vec<u8> {
     let z = state.active_zone;
     cosm_mut(state, cosm2).cosm_type = t;
     dt1_u7(addr_cosm(z, cosm2, 0x01), t)
+}
+
+/// Pick a COSM type: a new type comes with the parameters it starts from ([`load_start_values`]), in
+/// one message (`0x01` and the 16 parameters after it). Picking the current type keeps the edits, and
+/// turns a level or a width that is at 0 back up.
+pub(super) fn write_cosm_type(state: &mut NativeUiState, cosm2: bool, t: u8) -> Vec<u8> {
+    let before = cosm_of(state, cosm2);
+    let type_only = write_cosm_type_only(state, cosm2, t);
+    if before.cosm_type != t {
+        load_start_values(state, cosm2);
+    } else if is_silent(t, &before.params) {
+        for &(pidx, label, _, _, start) in cosm_param_specs(t) {
+            if is_gate(label) {
+                cosm_mut(state, cosm2).params[pidx] = start as i16;
+            }
+        }
+    }
+    if cosm_of(state, cosm2).params == before.params {
+        return type_only;
+    }
+    let mut data = vec![t];
+    for v in cosm_of(state, cosm2).params {
+        let raw = (i32::from(v) + 0x8000) as u16;
+        data.extend([12, 8, 4, 0].map(|shift| (raw >> shift & 0x0F) as u8));
+    }
+    sysex_dt1(addr_cosm(state.active_zone, cosm2, 0x01), &data)
 }
 
 /// Write the COSM switch (`0x00`) and return its `SysEx` bytes.
@@ -229,8 +371,8 @@ fn response_curve(
         changed = Some(curve_values(plot, p));
     }
 
-    let cut_now = i32::from(cosm.params[map.cutoff]);
-    let reso_now = i32::from(cosm.params[map.reso]);
+    // The curve shows the values it is being dragged to, in the frame of the drag.
+    let (cut_now, reso_now) = changed.unwrap_or((i32::from(cosm.params[map.cutoff]), i32::from(cosm.params[map.reso])));
     let mode = map.mode.map_or(0, |m| usize::from(cosm.params[m].clamp(0, 5) as u8));
     let (xc, q) = (cut_now.clamp(0, 127) as f32 / 127.0, quality(reso_now));
 
@@ -263,11 +405,17 @@ fn response_curve(
     changed
 }
 
+/// Left edge of the response curve, right of the cutoff and resonance rings.
+const CURVE_X: f32 = 440.0;
+/// Width of one large ring slot of a filter type's cutoff or resonance.
+const RING_W: f32 = 200.0;
+
 /// Draw the FILTER page inside `rect` (1200 × 780 content area, below the page top padding).
 ///
 /// Rhythm, relative to the top: the selector row (0–48) with the COSM switch, the type name (96), the
-/// favourites (136), the readouts (172), the hero (190–350), the small rings (368–480), then the COSM
-/// envelope and LFO band (520–660).
+/// favourites (136), the mode segment of a filter type (172), the hero (190–350: for a filter type the
+/// cutoff and resonance rings at the left and the curve beside them, otherwise two large rings), the
+/// small rings (368–480), then the COSM envelope and LFO band (520–660).
 #[allow(clippy::too_many_lines, reason = "one screen: header, curve or rings, envelope and LFO laid out in order")]
 pub fn draw(ui: &mut egui::Ui, rect: Rect, state: &mut NativeUiState, _catalog: Option<&SynthCatalog>, actions: &mut Vec<NativeAction>) {
     let (row, _body) = super::selector_row(rect);
@@ -298,17 +446,21 @@ pub fn draw(ui: &mut egui::Ui, rect: Rect, state: &mut NativeUiState, _catalog: 
     let painter = ui.painter().clone();
     let (shown, style) = page_amp::name_fit(&painter, cname, right - left - 200.0);
     let name_at = page_amp::text_box(&painter, Pos2::new(left, name_y), Align2::LEFT_CENTER, &shown, style);
-    // The type name types in by double-click, like the chorus and reverb names; Enter sets the type.
+    // A click opens the type list; a double-click types the name, and Enter sets the type.
     let name_resp = ui.interact(name_at, ui.scope_id().with(("filter_name", cosm2)), Sense::click());
     let type_label = |v: i32| COSM_TYPES.get(v as usize).copied().unwrap_or("").to_owned();
     let read_type = |t: &str| typed::read(t, 0, count as i32 - 1, &type_label);
-    let type_entry = typed::name_entry(ui, &name_resp, name_at, cname, &read_type, false);
+    let type_entry = typed::name_entry(ui, &name_resp, name_at, cname, &read_type, true);
     if let Some(v) = type_entry.value {
         let bytes = write_cosm_type(state, cosm2, v as u8);
         state.emit(actions, bytes);
     }
+    if type_entry.list_opens {
+        state.open_picker(ActivePicker::CosmType { cosm2 });
+    }
     if !type_entry.editing {
-        zerosize_ui::paint_tracked(&painter, Pos2::new(left, name_y), Align2::LEFT_CENTER, &shown, style, theme::INK);
+        let color = if name_resp.hovered() { theme::INK_SEC } else { theme::INK };
+        zerosize_ui::paint_tracked(&painter, Pos2::new(left, name_y), Align2::LEFT_CENTER, &shown, style, color);
     }
     for (id, dir, c_x, next) in [
         ("filter_prev", -1i8, right - 64.0, if type_idx == 0 { count - 1 } else { type_idx - 1 }),
@@ -338,8 +490,8 @@ pub fn draw(ui: &mut egui::Ui, rect: Rect, state: &mut NativeUiState, _catalog: 
     let map = filter_map(cosm.cosm_type);
     let mut hidden: Vec<usize> = Vec::new();
     if let Some(m) = &map {
-        let hero = Rect::from_min_max(Pos2::new(left, top + 190.0), Pos2::new(right, top + 350.0));
-        let plot = Rect::from_min_max(Pos2::new(left, top + 200.0), Pos2::new(right, top + 350.0));
+        let hero = Rect::from_min_max(Pos2::new(left + CURVE_X, top + 190.0), Pos2::new(right, top + 350.0));
+        let plot = Rect::from_min_max(Pos2::new(left + CURVE_X, top + 200.0), Pos2::new(right, top + 350.0));
         if let Some((cut, reso)) = response_curve(ui, hero, plot, &cosm, m) {
             for (pidx, v, cur) in [(m.cutoff, cut, cosm.params[m.cutoff]), (m.reso, reso, cosm.params[m.reso])] {
                 if i32::from(cur) != v {
@@ -348,40 +500,22 @@ pub fn draw(ui: &mut egui::Ui, rect: Rect, state: &mut NativeUiState, _catalog: 
                 }
             }
         }
-        let cut = i32::from(cosm.params[m.cutoff]);
-        let reso = i32::from(cosm.params[m.reso]);
-        // `CUTOFF n    RESO n`: each number types in by double-click; Alt-click returns it to the loaded value.
-        let line_y = top + 172.0;
-        let painter = ui.painter().clone();
-        let mut x = left;
-        for (label, pidx, value) in [("CUTOFF", m.cutoff, cut), ("RESO", m.reso, reso)] {
-            let label_at = page_amp::caption(&painter, Pos2::new(x, line_y), Align2::LEFT_CENTER, label, theme::INK_SEC);
-            x = label_at.right() + 14.0;
-            let shown = value.to_string();
-            let at = page_amp::text_box(&painter, Pos2::new(x, line_y), Align2::LEFT_CENTER, &shown, zerosize_ui::Type::READOUT);
-            let spec_default = specs.iter().find(|spec| spec.0 == pidx).map_or(0, |spec| spec.4);
+        // The cutoff and resonance rings take the values after the drag, so they are read again here.
+        let cosm = cosm_of(state, cosm2);
+        for (i, (pidx, id)) in [(m.cutoff, "filter_cut"), (m.reso, "filter_reso")].into_iter().enumerate() {
+            let Some(&(_, label, min, max, spec_default)) = specs.iter().find(|spec| spec.0 == pidx) else { continue };
+            let slot = Rect::from_min_size(Pos2::new(left + RING_W * i as f32, top + 196.0), Vec2::new(RING_W, RingSize::Large.slot_height()));
             let default = cosm_default(&loaded, &cosm, pidx, spec_default);
-            let num_resp = ui.interact(at, ui.scope_id().with(("filter_num", cosm2, pidx)), Sense::click());
-            let read = |t: &str| typed::read(t, 0, 127, &|v: i32| v.to_string());
-            let entry = typed::name_entry(ui, &num_resp, at, &shown, &read, false);
-            let next = if let Some(v) = entry.value {
-                Some(v)
-            } else if typed::alt_clicked(ui, &num_resp) {
-                Some(default)
-            } else {
-                None
-            };
-            if let Some(v) = next.filter(|&v| v != value) {
+            let spec = RingSpec { label, value: i32::from(cosm.params[pidx]), min, max, default, signed: min < 0, entry_at: None };
+            if let Some(v) = kit::value_ring(ui, &format!("{id}_{cosm2}"), slot, RingSize::Large, &spec) {
                 let bytes = write_cosm_param(state, cosm2, pidx, v);
                 state.emit(actions, bytes);
             }
-            if !entry.editing {
-                zerosize_ui::paint_tracked(&painter, Pos2::new(x, line_y), Align2::LEFT_CENTER, &shown, zerosize_ui::Type::READOUT, theme::INK_SEC);
-            }
-            x = at.right() + 48.0;
         }
         hidden.push(m.cutoff);
         hidden.push(m.reso);
+        // The mode segment sits at the right of the row above the curve.
+        let line_y = top + 172.0;
         if m.named_modes {
             let seg_w = kit::segment_width(ui.painter(), TVF_MODES, zerosize_ui::Type::SEGMENT);
             let mode_pidx = m.mode.unwrap_or(0);
@@ -395,7 +529,7 @@ pub fn draw(ui: &mut egui::Ui, rect: Rect, state: &mut NativeUiState, _catalog: 
     } else {
         // Two main parameters as large rings, centred in the hero
         let ring_w = 200.0;
-        let first = left + (rect.width() - 2.0 * ring_w) * 0.5;
+        let first = left + (rect.width() - specs.len().min(2) as f32 * ring_w) * 0.5;
         for (i, &(pidx, label, min, max, spec_default)) in specs.iter().take(2).enumerate() {
             let slot = Rect::from_min_size(Pos2::new(first + ring_w * i as f32, top + 196.0), Vec2::new(ring_w, RingSize::Large.slot_height()));
             let default = cosm_default(&loaded, &cosm, pidx, spec_default);
@@ -405,12 +539,11 @@ pub fn draw(ui: &mut egui::Ui, rect: Rect, state: &mut NativeUiState, _catalog: 
                 state.emit(actions, bytes);
             }
         }
-        hidden.push(specs[0].0);
-        hidden.push(specs[1].0);
+        hidden.extend(specs.iter().take(2).map(|spec| spec.0));
     }
 
     // Remaining parameters as small rings, six to a row
-    let others: Vec<(usize, &str, i32, i32, i32)> = specs
+    let others: Vec<CosmSpec> = specs
         .iter()
         .copied()
         .filter(|s| !hidden.contains(&s.0))
@@ -427,7 +560,7 @@ pub fn draw(ui: &mut egui::Ui, rect: Rect, state: &mut NativeUiState, _catalog: 
         }
     }
 
-    // Bottom: COSM envelope graph on the left, LFO wave and rate on the right
+    // Bottom: COSM envelope graph on the left, LFO on the right: wave, rate, delay and key sync
     let _ = page_amp::caption(ui.painter(), Pos2::new(left, top + 520.0), Align2::LEFT_CENTER, "COSM ENVELOPE", theme::INK_SEC);
     let env_well = Rect::from_min_max(Pos2::new(left, top + 540.0), Pos2::new(left + 600.0, top + 660.0));
     page_amp::env_well(ui, if cosm2 { "filter_env2" } else { "filter_env1" }, env_well, state, actions, EnvSrc::Cosm { cosm2 });
@@ -437,19 +570,36 @@ pub fn draw(ui: &mut egui::Ui, rect: Rect, state: &mut NativeUiState, _catalog: 
     let _ = page_amp::caption(ui.painter(), Pos2::new(lfo_x, top + 520.0), Align2::LEFT_CENTER, "COSM LFO", theme::INK_SEC);
     page_amp::lfo_wave_row(ui, if cosm2 { "filter_lfo_w2" } else { "filter_lfo_w1" }, Pos2::new(lfo_x, top + 552.0), zerosize_ui::Type::SEGMENT, state, actions, lfo_src);
     let lfo = page_amp::lfo_snapshot(state, lfo_src);
-    if let Some(v) = page_amp::readout(
-        ui,
-        if cosm2 { "filter_lfo_rate2" } else { "filter_lfo_rate1" },
-        Pos2::new(lfo_x, top + 592.0),
-        "RATE",
-        i32::from(lfo.rate),
-        (0, 127),
-        i32::from(loaded.lfo.rate),
-        false,
-    ) {
-        let bytes = page_amp::write_lfo(state, lfo_src, LfoField::Rate, v);
+    let suffix = if cosm2 { 2 } else { 1 };
+    for (i, (id, label, field, value, default)) in [
+        ("rate", "RATE", LfoField::Rate, lfo.rate, loaded.lfo.rate),
+        ("delay", "DELAY", LfoField::Delay, lfo.delay, loaded.lfo.delay),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let slot = lfo_ring_slot(lfo_x, top, i);
+        let spec = RingSpec { label, value: i32::from(value), min: 0, max: 127, default: i32::from(default), signed: false, entry_at: None };
+        if let Some(v) = kit::value_ring(ui, &format!("filter_lfo_{id}{suffix}"), slot, RingSize::Small, &spec) {
+            let bytes = page_amp::write_lfo(state, lfo_src, field, v);
+            state.emit(actions, bytes);
+        }
+    }
+    // The switch sits beside the rings, level with their centres.
+    let ring_centre = lfo_ring_slot(lfo_x, top, 0).top() + RingSize::Small.diameter() * 0.5;
+    let sync = Rect::from_min_size(Pos2::new(lfo_x + 2.0 * LFO_RING_W + 40.0, ring_centre - 18.0), Vec2::new(168.0, 36.0));
+    if kit::toggle(ui, &format!("filter_lfo_sync{suffix}"), sync, "KEY SYNC", lfo.key_sync) {
+        let bytes = page_amp::write_lfo(state, lfo_src, LfoField::KeySync, i32::from(!lfo.key_sync));
         state.emit(actions, bytes);
     }
+}
+
+/// Width of one COSM LFO ring's slot.
+const LFO_RING_W: f32 = 140.0;
+
+/// The slot of COSM LFO ring `i`, under the row of waves that starts at `x`.
+fn lfo_ring_slot(x: f32, top: f32, i: usize) -> Rect {
+    Rect::from_min_size(Pos2::new(x + LFO_RING_W * i as f32, top + 580.0), Vec2::new(LFO_RING_W, RingSize::Small.slot_height()))
 }
 
 #[cfg(test)]
@@ -487,13 +637,17 @@ mod tests {
         assert_eq!(curve_values(pl, Pos2::new(5000.0, -1000.0)), (127, 127));
     }
 
-    /// Filter-type layouts point at the parameters the old COSM page called cutoff and resonance.
+    /// Filter-type layouts point at each type's cutoff and resonance, as measured on the OS.
     #[test]
-    fn filter_maps_match_the_old_cutoff_and_resonance_params() {
+    fn filter_maps_point_at_cutoff_and_resonance() {
         let tvf = filter_map(10).expect("TVF is a filter");
         assert_eq!((tvf.cutoff, tvf.reso), (4, 1));
         let tb = filter_map(16).expect("TB filter is a filter");
-        assert_eq!((tb.cutoff, tb.reso), (0, 1));
+        assert_eq!((tb.cutoff, tb.reso), (0, 4));
+        let dynamic = filter_map(11).expect("the dynamic TVF is a filter");
+        assert_eq!((dynamic.cutoff, dynamic.reso), (5, 1));
+        let dual = filter_map(9).expect("the dual filter is a filter");
+        assert_eq!((dual.cutoff, dual.reso), (1, 3));
         assert!(filter_map(1).is_none(), "overdrive is not a filter");
     }
 
@@ -530,5 +684,78 @@ mod tests {
         let peaky = response(0.5, 0.5, quality(127), 0);
         assert!(peaky > flat * 4.0);
         assert!(height_of(peaky) > height_of(flat));
+    }
+
+    /// Every parameter is a slot of its own within the 16, its start value is in range, and the page
+    /// has room for all of them: two large rings and a row of six.
+    #[test]
+    fn the_parameter_tables_are_well_formed() {
+        for t in 0..COSM_TYPES.len() as u8 {
+            let specs = cosm_param_specs(t);
+            assert!(specs.len() <= 8, "type {t}: {} parameters", specs.len());
+            let mut seen = [false; 16];
+            for &(pidx, label, lo, hi, start) in specs {
+                assert!(!std::mem::replace(&mut seen[pidx], true), "type {t}: {label} shares slot {pidx}");
+                assert!((lo..=hi).contains(&start), "type {t}: {label} starts at {start}");
+            }
+        }
+    }
+
+    /// Picking the TB filter over another type's leftovers turns its output level up, in one message.
+    #[test]
+    fn picking_a_type_brings_its_start_values() {
+        let mut st = NativeUiState::default();
+        st.reference = crate::native_ui::Reference::Following(Some(st.local.clone()));
+        st.local.zones[0].cosm1.params = [-63; 16];
+        let bytes = write_cosm_type(&mut st, false, 16);
+        let params = st.local.zones[0].cosm1.params;
+        assert_eq!((params[0], params[3], params[10]), (90, 0, 127), "cutoff, envelope, level");
+        assert_eq!(bytes.len(), 12 + 65, "the type and all 16 parameters");
+        assert_eq!(bytes[6..11], [0x10, 0x00, 0x50, 0x01, 16]);
+        assert_eq!(bytes[11 + 40..11 + 44], [8, 0, 7, 15], "level 127");
+    }
+
+    /// Picking the type that is already set keeps the edits, and the loaded type comes back as loaded.
+    #[test]
+    fn the_loaded_type_comes_back_with_its_loaded_values() {
+        let mut st = NativeUiState::default();
+        st.local.zones[0].cosm1 = CosmState { cosm_type: 16, params: [33; 16], ..CosmState::default() };
+        st.reference = crate::native_ui::Reference::Following(Some(st.local.clone()));
+        st.local.zones[0].cosm1.params[0] = 50;
+        write_cosm_type(&mut st, false, 16);
+        assert_eq!(st.local.zones[0].cosm1.params[0], 50, "the same type keeps the edit");
+        write_cosm_type(&mut st, false, 10);
+        assert_ne!(st.local.zones[0].cosm1.params, [33; 16]);
+        write_cosm_type(&mut st, false, 16);
+        assert_eq!(st.local.zones[0].cosm1.params, [33; 16], "the loaded values are back");
+    }
+
+    /// A project saved on a TB filter whose level is 0: the type picked again, from another type or
+    /// over itself, has its level up.
+    #[test]
+    fn a_silent_saved_type_is_not_brought_back_silent() {
+        let mut st = NativeUiState::default();
+        let mut saved = CosmState { cosm_type: 16, ..CosmState::default() };
+        saved.params[0] = 79;
+        saved.params[3] = 63;
+        st.local.zones[0].cosm1 = saved;
+        st.reference = crate::native_ui::Reference::Frozen(Some(st.local.clone()));
+        write_cosm_type(&mut st, false, 16);
+        let params = st.local.zones[0].cosm1.params;
+        assert_eq!((params[0], params[3], params[10]), (79, 63, 127), "the same type: only the level changes");
+        st.local.zones[0].cosm1 = saved;
+        write_cosm_type(&mut st, false, 10);
+        write_cosm_type(&mut st, false, 16);
+        assert_eq!(st.local.zones[0].cosm1.params[10], 127, "back from the TVF");
+    }
+
+    /// Without a loaded patch to compare with (a roll), another type's leftovers do not stay.
+    #[test]
+    fn leftovers_go_when_no_patch_is_loaded() {
+        let mut st = NativeUiState::default();
+        st.local.zones[0].cosm1.params = [-63; 16];
+        write_cosm_type_only(&mut st, false, 16);
+        load_start_values(&mut st, false);
+        assert_eq!(st.local.zones[0].cosm1.params[10], 127);
     }
 }

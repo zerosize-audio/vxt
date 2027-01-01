@@ -94,8 +94,20 @@ fn hero(ui: &mut egui::Ui, content: Rect, st: &mut CardUiState, actions: &mut Ve
     painter.text(Pos2::new(left + 800.0, at_row), Align2::LEFT_CENTER, rev_text, font_mono(&painter, 18.0), theme::INK);
 }
 
+/// Whether partial `k` (0 or 1) of `tone` sounds: its bit in the common block's partial mute.
+pub(super) fn partial_sounds(st: &CardUiState, tone: usize, k: usize) -> bool {
+    st.get(p::common_base(tone) + 0x2E) & (1 << k) != 0
+}
+
+/// Flips partial `k` of `tone` in the common block's partial mute, and sends the `DT1`.
+pub(super) fn toggle_partial(st: &mut CardUiState, actions: &mut Vec<NativeAction>, tone: usize, k: usize) {
+    let offset = p::common_base(tone) + 0x2E;
+    let mute = st.get(offset);
+    st.set(actions, offset, mute ^ (1 << k));
+}
+
 /// Structure glyph and mute toggles for one tone. Partial circles: click toggles the partial's
-/// bit in the common block's partial mute (bit set means the partial sounds).
+/// bit in the common block's partial mute (see [`toggle_partial`]).
 fn lane(ui: &mut egui::Ui, content: Rect, st: &mut CardUiState, actions: &mut Vec<NativeAction>, tone: usize, label: &str, top: f32) {
     let painter = ui.painter().clone();
     let left = content.left();
@@ -108,13 +120,12 @@ fn lane(ui: &mut egui::Ui, content: Rect, st: &mut CardUiState, actions: &mut Ve
 
     let s = usize::from(st.value(&p::C_STRUCTURE.at(common)).min(6));
     let x0 = left + 480.0;
-    let mute = st.get(common + 0x2E);
     for (k, pcm) in [P1_PCM[s], P2_PCM[s]].into_iter().enumerate() {
         let c = Pos2::new(x0 + 112.0 * k as f32, cy);
-        let sounds = mute & (1 << k) != 0;
+        let sounds = partial_sounds(st, tone, k);
         let resp = ui.interact(Rect::from_center_size(c, Vec2::splat(44.0)), ui.scope_id().with(("vc1_mute", tone, k)), Sense::click());
         if resp.clicked() {
-            st.set(actions, common + 0x2E, mute ^ (1 << k));
+            toggle_partial(st, actions, tone, k);
         }
         let ring = if resp.hovered() {
             theme::INK_SEC
