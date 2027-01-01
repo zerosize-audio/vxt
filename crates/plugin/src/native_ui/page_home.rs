@@ -386,7 +386,7 @@ const NAME_X: f32 = 376.0;
 const NODE_R: f32 = 28.0;
 
 /// Name of the oscillator's current source: the analog wave, the PCM wave or "EXT IN".
-fn osc_type_name(osc: &OscState, catalog: Option<&SynthCatalog>) -> String {
+pub(crate) fn osc_type_name(osc: &OscState, catalog: Option<&SynthCatalog>) -> String {
     match osc.osc_type {
         0 => ANALOG_WAVES.get(usize::from(osc.ana_wave)).copied().unwrap_or("SAW").to_owned(),
         1 if osc.wave_num == 0 => "OFF".to_owned(),

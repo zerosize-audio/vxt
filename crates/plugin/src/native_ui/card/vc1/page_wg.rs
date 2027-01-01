@@ -199,6 +199,7 @@ pub(super) fn draw_pcm_list(ui: &mut egui::Ui, body: Rect, st: &mut CardUiState,
         salt: egui::IdSalt::new("vc1_pcm_list"),
         title: &format!("SELECT {} PARTIAL {} PCM WAVE", if st.vc1.tone == 0 { "UPPER" } else { "LOWER" }, st.vc1.partial + 1),
         current: st.value(&param).into(),
+        jumps: false,
         rows: &|q| picker::pair_rows(picker::numbered(names, 1, q)),
     };
     match picker::draw_list(ui, body, &list, &mut search) {

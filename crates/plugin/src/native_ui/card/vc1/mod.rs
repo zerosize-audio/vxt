@@ -23,6 +23,8 @@ use crate::native_ui::NativeAction;
 /// The pages, in navigation order.
 pub const PAGES: [&str; 9] = ["HOME", "PATCHES", "TONE", "WG", "TVF", "TVA", "COMMON", "XMOD", "ANALYZER"];
 
+/// The index of the PATCHES page in [`PAGES`].
+pub const PATCHES_PAGE: usize = 1;
 /// The index of the WG page in [`PAGES`].
 const WG_PAGE: usize = 3;
 
@@ -61,8 +63,9 @@ pub fn draw(ui: &mut egui::Ui, screen: Rect, st: &mut CardUiState, actions: &mut
     }
     if !setup {
         match st.vc1.page {
-            1 => {
-                if let Some(p) = super::patches_page(ui, "vc1_patches", content, st, program_label, st.vc1.program)
+            PATCHES_PAGE => {
+                let program = st.vc1.program;
+                if let Some(p) = super::patches_page(ui, "vc1_patches", content, st, program_label, program, actions)
                     && st.program_change(actions, None, p)
                 {
                     st.vc1.program = p;
@@ -142,6 +145,7 @@ mod tests {
     use crate::native_ui::card::{sample_names, sample_state, Show};
     use vxt_engine::card_sysex::{d50_name_codes, Model};
     use vxt_engine::card_sysex;
+    use vxt_engine::patch_save::VC1_NAME_LEN;
 
     /// Every page draws without panicking and produces shapes, for both tones and both partials.
     #[test]
@@ -215,6 +219,7 @@ mod tests {
         std::fs::create_dir_all(&dir).expect("create preview directory");
         let ctx = egui::Context::default();
         ctx.set_fonts(crate::skin::fonts());
+        crate::native_ui::theme::SKIN.install(&ctx);
         let mut atlas = crate::native_ui::tests::Atlas::default();
         let mut st = sample();
         st.names = Some(sample_names(Model::Vc1));
@@ -250,6 +255,18 @@ mod tests {
                 st.local[128 + 0x0A] = 2;
             }
         }
+        // The PATCHES page's save screen: the name of the sound being edited, and a slot picked in the list.
+        let mut st = sample();
+        st.names = Some(sample_names(Model::Vc1));
+        st.vc1.page = 1;
+        st.vc1.program = 3;
+        st.save.open(3, "Synth Bass", crate::native_ui::save_patch::Charset::D50, VC1_NAME_LEN);
+        st.save.target = 9;
+        let rgba = crate::native_ui::tests::render_screen(&ctx, &mut atlas, &mut |ui, screen| {
+            let _ = super::super::draw(ui, screen, &mut st, true, false);
+        });
+        crate::native_ui::tests::write_png(&dir.join("vc1_patches_save.png"), 1280, 960, &rgba);
+
         for (file, kind, share) in [
             ("vc1_home_rolling.png", crate::native_ui::random_run::RunKind::Roll, 0.41_f32),
             ("vc1_home_undoing.png", crate::native_ui::random_run::RunKind::Undo, 0.5_f32),

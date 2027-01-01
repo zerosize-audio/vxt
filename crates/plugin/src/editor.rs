@@ -251,6 +251,14 @@ fn sync_from_engine(ctx: &egui::Context, state: &mut State) {
     let incoming = state.hub.synth_state(state.native_ui.engine_generation);
     let pointer_down = ctx.input(|i| i.pointer.any_down());
     state.native_ui.sync_from_engine(incoming, pointer_down);
+    // The answer to a save from the PATCHES page, for the screen that is of the loaded card.
+    if let Some(result) = state.hub.take_patch_save() {
+        if state.card == CardMode::VSynth {
+            state.native_ui.patch_save_result(result, Instant::now());
+        } else {
+            native_ui::card::patch_save_result(&mut state.card_ui, result, Instant::now());
+        }
+    }
     state.native_ui.audio_muted = state.hub.mute_acknowledged();
     state.native_ui.sysex_queued = state.hub.sysex_queued();
     // The notes and controllers the host played since the last frame, for the ARP page's recording.
@@ -263,6 +271,7 @@ fn sync_from_engine(ctx: &egui::Context, state: &mut State) {
         state.card_ui.catalog.clone_from(&state.catalog);
         let image = state.hub.card_image(state.card_ui.engine_generation).filter(|image| image.card() == state.card);
         state.card_ui.sync_from_engine(image, pointer_down);
+        state.card_ui.follow_program(state.hub.card_program());
         if let Some(names) = state.hub.card_patch_names(state.card_ui.names_generation).filter(|n| n.card() == state.card) {
             state.card_ui.names_generation = names.generation;
             state.card_ui.names = Some(names);
@@ -574,6 +583,9 @@ pub(crate) fn dispatch(state: &mut State, actions: Vec<NativeAction>) {
         match action {
             NativeAction::MidiRaw(bytes) => {
                 state.hub.send_midi_raw(bytes);
+            }
+            NativeAction::SavePatch(save) => {
+                state.hub.save_patch(save);
             }
             NativeAction::ToggleSetup => toggle_setup(state),
             NativeAction::SetSetup(open) => set_setup_open(state, open),

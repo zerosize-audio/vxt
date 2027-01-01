@@ -15,6 +15,7 @@ use crate::load_mute::LoadMute;
 use crate::disk::{DiskRequest, DiskResult, DiskTarget};
 use crate::flow::{FlowRequest, FlowResult};
 use crate::p00::{PatchFile, PatchLoadResult};
+use crate::patch_save::{PatchSave, PatchSaveResult};
 use crate::pc_card::{CardCommand, CardFileResult, CardStatus};
 use crate::patchbay::PatchSlot;
 use crate::port::AudioPort;
@@ -331,6 +332,9 @@ pub enum PanelInput {
     /// `.p00` patches to write into their user patch slots on the V-Synth, then select the lowest one
     /// so the OS loads it. The outcome is read back with [`EngineHandle::take_patch_load`].
     LoadPatches(Vec<PatchFile>),
+    /// Save the current sound into a patch slot under a name (see [`crate::patch_save`]). The outcome
+    /// is read back with [`EngineHandle::take_patch_save`].
+    SavePatch(PatchSave),
     /// A disk operation on a project folder (see [`crate::disk`]). It runs once the OS leaves the
     /// disk alone, and its outcome is read back with [`EngineHandle::take_disk_result`].
     Disk { target: DiskTarget, request: DiskRequest },
@@ -592,6 +596,25 @@ impl EngineHandle {
     #[must_use]
     pub fn take_patch_load(&self) -> Option<PatchLoadResult> {
         self.shared.patch_load.lock().ok()?.take()
+    }
+
+    /// Save the current sound into a patch slot (see [`PanelInput::SavePatch`]). Returns `false` if
+    /// the worker has stopped.
+    pub fn save_patch(&self, save: PatchSave) -> bool {
+        self.post(PanelInput::SavePatch(save))
+    }
+
+    /// The patch the VC-1 has selected in its memory set (0 to 63), or `None` on another card or before
+    /// it is known. It follows program changes from the host and a restored state.
+    #[must_use]
+    pub fn card_program(&self) -> Option<u8> {
+        u8::try_from(self.shared.card_program.load(Ordering::Relaxed)).ok()
+    }
+
+    /// The outcome of the last [`EngineHandle::save_patch`], or `None` if none is waiting. Taken once.
+    #[must_use]
+    pub fn take_patch_save(&self) -> Option<PatchSaveResult> {
+        self.shared.patch_save.lock().ok()?.take()
     }
 
     /// Queue a disk operation on the internal project (`INTERNAL.PRJ` on the internal disk). Each

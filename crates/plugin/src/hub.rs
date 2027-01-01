@@ -30,6 +30,7 @@ use std::time::{Duration, Instant};
 use vxt_engine::disk::{DiskRequest, DiskResult, DiskTarget};
 use vxt_engine::flow::{FlowRequest, FlowResult};
 use vxt_engine::p00::{PatchFile, PatchLoadResult};
+use vxt_engine::patch_save::{PatchSave, PatchSaveResult};
 use vxt_engine::patchbay::PatchSlot;
 use vxt_engine::{
     AudioPort, CardFileResult, CardMode, CardStatus, Config, Engine, EngineHandle, LoadHold, LoadMute, Options,
@@ -1082,6 +1083,28 @@ impl Hub {
     /// The outcome of the last [`Hub::load_patches`], once. `None` with no engine running or none waiting.
     pub fn take_patch_load(&self) -> Option<PatchLoadResult> {
         self.lock_slot().engine.as_ref()?.take_patch_load()
+    }
+
+    /// Write the sound into a patch slot under a name (see [`vxt_engine::patch_save`]). `false` with no
+    /// engine running. The answer comes back through [`Hub::take_patch_save`].
+    pub fn save_patch(&self, save: PatchSave) -> bool {
+        self.saved.note_change(Change::Patch);
+        self.lock_slot().engine.as_ref().is_some_and(|e| e.save_patch(save))
+    }
+
+    /// The patch the VC-1 has selected (see [`EngineHandle::card_program`]).
+    pub fn card_program(&self) -> Option<u8> {
+        self.lock_slot().engine.as_ref()?.card_program()
+    }
+
+    /// The outcome of the last [`Hub::save_patch`], once. A save that wrote the sound is a change of the
+    /// patches, which the project's saved state notes when the engine says so.
+    pub fn take_patch_save(&self) -> Option<PatchSaveResult> {
+        let result = self.lock_slot().engine.as_ref()?.take_patch_save()?;
+        if matches!(result, PatchSaveResult::Saved { .. }) {
+            self.saved.note_change(Change::Patch);
+        }
+        Some(result)
     }
 
     /// Run a flow through the OS's Disk screens on the project the OS has open (see

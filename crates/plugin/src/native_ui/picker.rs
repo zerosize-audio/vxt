@@ -15,6 +15,7 @@ use vxt_engine::synth_state::{ANALOG_WAVES, CHORUS_TYPES, COSM_TYPES, MFX_TYPES,
 use zerosize_ui::{Icon, Type, metrics};
 
 use super::page_fx::{self, Field, Fx};
+use super::page_patches;
 use super::page_matrix::{self, Section};
 use super::{page_filter, page_osc};
 use super::theme::{self, with_alpha};
@@ -42,12 +43,16 @@ pub fn draw_picker_overlay(
         ActivePicker::ChorusType => u16::from(state.local.cho_type),
         ActivePicker::ReverbType => u16::from(state.local.rev_type),
         ActivePicker::CosmType { cosm2 } => u16::from(if cosm2 { zs.cosm2.cosm_type } else { zs.cosm1.cosm_type }),
+        ActivePicker::SaveCategory => state.save.category.map_or(0, u16::from),
+        ActivePicker::PatchCategory => state.patch_category.map_or(0, |c| u16::from(c) + 1),
         ActivePicker::MatrixSource { slot } => state.local.matrix.get(usize::from(slot)).map_or(0, |m| u16::from(m.source)),
         ActivePicker::MatrixDest { slot, second } => {
             state.local.matrix.get(usize::from(slot)).map_or(0, |m| u16::from(if second { m.dest2 } else { m.dest1 }))
         }
     };
-    let list = List { salt: egui::IdSalt::new(picker), title: &title(picker), current, rows: &|q| picker_rows(picker, catalog, q) };
+    // Over the MAP overlay the list says whose wave it is.
+    let zone = if state.zone_map { format!("ZONE {:02}  •  ", state.active_zone + 1) } else { String::new() };
+    let list = List { salt: egui::IdSalt::new(picker), title: &(zone + &title(picker)), current, jumps: matches!(picker, ActivePicker::PcmWave { .. }), rows: &|q| picker_rows(picker, catalog, q) };
     match draw_list(ui, body_rect, &list, &mut state.picker_search) {
         Some(Picked::Close) => state.picker = None,
         Some(Picked::Value(val)) => commit(state, actions, picker, val),
@@ -64,6 +69,8 @@ fn title(picker: ActivePicker) -> String {
         ActivePicker::ChorusType => "SELECT CHORUS TYPE".to_owned(),
         ActivePicker::ReverbType => "SELECT REVERB TYPE".to_owned(),
         ActivePicker::CosmType { cosm2 } => if cosm2 { "SELECT COSM 2 TYPE" } else { "SELECT COSM 1 TYPE" }.to_owned(),
+        ActivePicker::SaveCategory => "SAVE IN CATEGORY".to_owned(),
+        ActivePicker::PatchCategory => "SELECT CATEGORY".to_owned(),
         ActivePicker::MatrixSource { slot } => format!("SELECT SOURCE · CONTROL {}", slot + 1),
         ActivePicker::MatrixDest { slot, second } => format!("SELECT DESTINATION {} · CONTROL {}", if second { 2 } else { 1 }, slot + 1),
     }
@@ -76,6 +83,8 @@ pub(super) struct List<'a> {
     pub title: &'a str,
     /// The value the control has now, marked in the list.
     pub current: u16,
+    /// Whether the headings also stand over the list as words that scroll to their group.
+    pub jumps: bool,
     /// The rows for a lower-case search query.
     pub rows: &'a dyn Fn(&str) -> Vec<PickerRow>,
 }
@@ -143,15 +152,21 @@ fn list_layer(ui: &mut egui::Ui, body_rect: Rect, list: &List<'_>, search: &mut 
     );
 
     let q = search.trim().to_ascii_lowercase();
-    let list_r = Rect::from_min_max(Pos2::new(modal.left() + PAD, search_r.bottom() + GAP), Pos2::new(modal.right() - PAD, modal.bottom() - PAD));
+    let mut list_r = Rect::from_min_max(Pos2::new(modal.left() + PAD, search_r.bottom() + GAP), Pos2::new(modal.right() - PAD, modal.bottom() - PAD));
+    let rows = (list.rows)(&q);
+    let (words_h, jump) = if list.jumps { jump_words(ui, list_r, &rows) } else { (0.0, None) };
+    list_r.min.y += words_h;
     let mut l_ui = ui.new_child(egui::UiBuilder::new().max_rect(list_r));
     l_ui.set_clip_rect(list_r);
 
-    let rows = (list.rows)(&q);
     let mut chosen = None;
     let row_h = ROW_H;
     let col_w = (list_r.width() - metrics::SPACE_4) * 0.5;
-    egui::ScrollArea::vertical().id_salt(("vxt_picker_scroll", list.salt)).max_height(list_r.height()).show_rows(&mut l_ui, row_h, rows.len(), |ui, range| {
+    let mut scroll = egui::ScrollArea::vertical().id_salt(("vxt_picker_scroll", list.salt)).max_height(list_r.height());
+    if let Some(row) = jump {
+        scroll = scroll.vertical_scroll_offset(row as f32 * (row_h + l_ui.spacing().item_spacing.y));
+    }
+    scroll.show_rows(&mut l_ui, row_h, rows.len(), |ui, range| {
         for r in range {
             let (rr, _) = ui.allocate_exact_size(Vec2::new(list_r.width() - metrics::SPACE_3, row_h), Sense::hover());
             match &rows[r] {
@@ -191,10 +206,13 @@ const CLOSE_W: f32 = 40.0;
 const ROW_H: f32 = 44.0;
 const CELL_PAD: f32 = metrics::SPACE_3;
 const CELL_GAP: f32 = metrics::SPACE_2;
+/// The line height of the group words over the list, and the space between two.
+const JUMP_H: f32 = 28.0;
+const JUMP_GAP: f32 = metrics::SPACE_4;
 
 /// One row of a picker's list: a heading over a group, or up to two entries side by side.
 pub(super) enum PickerRow {
-    Heading(&'static str),
+    Heading(String),
     Pair([Option<(u16, String)>; 2]),
 }
 
@@ -203,12 +221,14 @@ fn picker_rows(picker: ActivePicker, catalog: Option<&SynthCatalog>, q: &str) ->
     match picker {
         ActivePicker::MatrixSource { .. } => section_rows(page_matrix::source_sections(q)),
         ActivePicker::MatrixDest { .. } => section_rows(page_matrix::dest_sections(q)),
-        ActivePicker::PcmWave { .. }
-        | ActivePicker::AnalogWave { .. }
+        ActivePicker::PcmWave { .. } => wave_rows(picker_items(picker, catalog, q)),
+        ActivePicker::AnalogWave { .. }
         | ActivePicker::MfxType
         | ActivePicker::ChorusType
         | ActivePicker::ReverbType
-        | ActivePicker::CosmType { .. } => pair_rows(picker_items(picker, catalog, q)),
+        | ActivePicker::CosmType { .. }
+        | ActivePicker::SaveCategory
+        | ActivePicker::PatchCategory => pair_rows(picker_items(picker, catalog, q)),
     }
 }
 
@@ -217,11 +237,80 @@ fn section_rows(sections: Vec<Section>) -> Vec<PickerRow> {
     let mut rows = Vec::new();
     for section in sections {
         if let Some(heading) = section.heading {
-            rows.push(PickerRow::Heading(heading));
+            rows.push(PickerRow::Heading(heading.to_owned()));
         }
         rows.extend(pair_rows(section.items));
     }
     rows
+}
+
+/// The heading over the waves whose names start with no group.
+const UNGROUPED: &str = "OTHER";
+
+/// The group a wave's name starts with, as the synth names its own waves: two to four capital letters
+/// before a hyphen.
+fn wave_group(name: &str) -> Option<&str> {
+    let (group, rest) = name.split_once('-')?;
+    ((2..=4).contains(&group.len()) && group.bytes().all(|b| b.is_ascii_uppercase()) && !rest.is_empty()).then_some(group)
+}
+
+/// The PCM waves under a heading per group, in the order the groups first appear. OFF comes first,
+/// under no heading, and the waves with no group last. Without any group the list has no headings.
+fn wave_rows(items: Vec<(u16, String)>) -> Vec<PickerRow> {
+    let (off, waves): (Vec<_>, Vec<_>) = items.into_iter().partition(|(value, _)| *value == 0);
+    let mut groups: Vec<(String, Vec<(u16, String)>)> = Vec::new();
+    let mut other = Vec::new();
+    for (value, label) in waves {
+        let Some(group) = label.split_once(": ").and_then(|(_, name)| wave_group(name)) else {
+            other.push((value, label));
+            continue;
+        };
+        match groups.iter_mut().find(|(g, _)| g == group) {
+            Some((_, items)) => items.push((value, label)),
+            None => groups.push((group.to_owned(), vec![(value, label)])),
+        }
+    }
+    let grouped = !groups.is_empty();
+    let mut rows = pair_rows(off);
+    for (group, items) in groups {
+        rows.push(PickerRow::Heading(group));
+        rows.extend(pair_rows(items));
+    }
+    if grouped && !other.is_empty() {
+        rows.push(PickerRow::Heading(UNGROUPED.to_owned()));
+    }
+    rows.extend(pair_rows(other));
+    rows
+}
+
+/// Draw the headings of `rows` as words over the list, wrapped inside `area`. Returns the height they
+/// take and the row of the heading clicked. Nothing is drawn for fewer than two headings.
+fn jump_words(ui: &mut egui::Ui, area: Rect, rows: &[PickerRow]) -> (f32, Option<usize>) {
+    let headings: Vec<(usize, &str)> = rows
+        .iter()
+        .enumerate()
+        .filter_map(|(i, row)| if let PickerRow::Heading(text) = row { Some((i, text.as_str())) } else { None })
+        .collect();
+    if headings.len() < 2 {
+        return (0.0, None);
+    }
+    let mut at = area.min;
+    let mut clicked = None;
+    for (row, text) in headings {
+        let width = zerosize_ui::text::tracked_width(ui.painter(), Type::SEGMENT, text);
+        if at.x + width > area.right() {
+            at = Pos2::new(area.left(), at.y + JUMP_H);
+        }
+        let word = Rect::from_min_size(at, Vec2::new(width, JUMP_H));
+        let resp = ui.interact(word.expand2(Vec2::new(JUMP_GAP / 2.0, 0.0)), ui.scope_id().with(("pick_jump", text)), Sense::click());
+        let color = if resp.hovered() { theme::INK } else { theme::INK_SEC };
+        let _ = zerosize_ui::paint_tracked(ui.painter(), word.left_center(), Align2::LEFT_CENTER, text, Type::SEGMENT, color);
+        if resp.clicked() {
+            clicked = Some(row);
+        }
+        at.x += width + JUMP_GAP;
+    }
+    (at.y + JUMP_H - area.top() + GAP, clicked)
 }
 
 /// The entries two to a row.
@@ -245,6 +334,8 @@ pub(super) fn picker_items(picker: ActivePicker, catalog: Option<&SynthCatalog>,
         ActivePicker::ChorusType => numbered(CHORUS_TYPES, 0, q),
         ActivePicker::ReverbType => numbered(REVERB_TYPES, 0, q),
         ActivePicker::CosmType { .. } => numbered(COSM_TYPES, 0, q),
+        ActivePicker::SaveCategory => page_patches::save_category_items(q),
+        ActivePicker::PatchCategory => page_patches::category_items(catalog, q),
         ActivePicker::PcmWave { .. } => {
             let mut v = vec![(0u16, "000: OFF".to_owned())];
             if let Some(cat) = catalog {
@@ -277,6 +368,17 @@ pub(super) fn numbered<S: std::fmt::Display>(names: &[S], first: usize, q: &str)
 /// Apply a choice made in the picker: the list's value, written by the page's own writer (local copy
 /// and `SysEx`), and the list closes.
 pub(super) fn commit(state: &mut NativeUiState, actions: &mut Vec<NativeAction>, picker: ActivePicker, val: u16) {
+    // The category is the PATCHES list's own filter: nothing is sent to the synth.
+    if picker == ActivePicker::PatchCategory {
+        state.patch_category = val.checked_sub(1).and_then(|c| u8::try_from(c).ok());
+        state.picker = None;
+        return;
+    }
+    if picker == ActivePicker::SaveCategory {
+        state.save.category = u8::try_from(val).ok();
+        state.picker = None;
+        return;
+    }
     let bytes = match picker {
         ActivePicker::PcmWave { osc2 } => page_osc::pcm_wave_write(state, osc2, val),
         ActivePicker::AnalogWave { osc2 } => page_osc::ana_wave_write(state, osc2, val as u8),
@@ -284,6 +386,7 @@ pub(super) fn commit(state: &mut NativeUiState, actions: &mut Vec<NativeAction>,
         ActivePicker::ChorusType => page_fx::write_fx(state, Fx::Chorus, Field::Type, i32::from(val)),
         ActivePicker::ReverbType => page_fx::write_fx(state, Fx::Reverb, Field::Type, i32::from(val)),
         ActivePicker::CosmType { cosm2 } => page_filter::write_cosm_type(state, cosm2, val as u8),
+        ActivePicker::PatchCategory | ActivePicker::SaveCategory => unreachable!("the category is handled above"),
         ActivePicker::MatrixSource { slot } => page_matrix::write(state, usize::from(slot), MatrixField::Source, i32::from(val)),
         ActivePicker::MatrixDest { slot, second } => {
             let field = if second { MatrixField::Dest2 } else { MatrixField::Dest1 };

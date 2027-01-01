@@ -37,7 +37,7 @@ use vxt_engine::{CardImage, PatchNames};
 use crate::analyzer::analysis::Analyzer;
 use super::page_analyzer::PageState;
 
-pub(crate) use page_patches::patches_page;
+pub(crate) use page_patches::{patch_save_result, patches_page};
 
 /// The index of the XMOD page in both cards' navigation: the eighth, after their seven pages. The editor draws it.
 pub(crate) const XMOD_PAGE: usize = 7;
@@ -50,6 +50,7 @@ use super::kit::{self, RingSize, RingSpec};
 use super::{BODY_MARGIN, NAV_H, PAGE_TOP, STATUS_H};
 use super::theme;
 use super::NativeAction;
+use super::save_patch;
 
 /// Gap between status line items.
 pub(crate) const STATUS_GAP: f32 = zerosize_ui::metrics::SPACE_6;
@@ -179,6 +180,10 @@ pub struct CardUiState {
     pub names_generation: u64,
     /// The RANDOM state: the AMOUNT slider, the run in progress and the UNDO snapshot.
     pub random: CardRandom,
+    /// The patch the VC-1 last reported as selected (see [`Self::follow_program`]).
+    reported_program: Option<u8>,
+    /// The PATCHES page's save screen (VC-1 only).
+    pub(crate) save: save_patch::SaveMode,
     /// The HD ANALYZER page's analysis of the output, fed by the editor while the page is live.
     pub(crate) analyzer: Analyzer,
     /// The HD ANALYZER page's own state, shared by both cards.
@@ -204,6 +209,8 @@ impl CardUiState {
         self.names = None;
         self.names_generation = 0;
         self.random.forget();
+        self.save = save_patch::SaveMode::default();
+        self.reported_program = None;
     }
 
     /// The card the image is of, once one is in.
@@ -331,18 +338,53 @@ impl CardUiState {
         if self.is_random_running() {
             return false;
         }
-        self.random.clear_undo();
-        self.following = true;
+        self.adopt_program();
         let mut bytes = Vec::with_capacity(8);
         if let Some((msb, lsb)) = bank {
             bytes.extend_from_slice(&[0xB0, 0x00, msb & 0x7F, 0xB0, 0x20, lsb & 0x7F]);
         }
         bytes.extend_from_slice(&[0xC0, program & 0x7F]);
+        actions.push(NativeAction::MidiRaw(bytes));
+        true
+    }
+
+    /// A new program is loaded, on the card or by the editor's own Program Change: the UNDO snapshot is
+    /// dropped, the edits still waiting for the card are dropped, and the images that follow are the
+    /// program's own.
+    pub(crate) fn adopt_program(&mut self) {
+        self.random.clear_undo();
+        self.following = true;
         self.last_local_edit = None;
         self.unconfirmed.clear();
         self.last_sent.clear();
-        actions.push(NativeAction::MidiRaw(bytes));
-        true
+    }
+
+    /// Follow the patch the VC-1 reports: the host's program changes and a restored project select one
+    /// too. Only a change of the report counts, so a program the editor has just asked for is not taken
+    /// back while the card still loads it.
+    pub(crate) fn follow_program(&mut self, reported: Option<u8>) {
+        if reported == self.reported_program || self.is_random_running() {
+            return;
+        }
+        self.reported_program = reported;
+        if let Some(p) = reported
+            && p != self.vc1.program
+        {
+            self.vc1.program = p;
+            self.adopt_program();
+        }
+    }
+
+    /// Write `bytes` into the local copy at `offset`, without a `DT1`: the card already holds them.
+    pub(crate) fn write_local(&mut self, offset: usize, bytes: &[u8]) {
+        if let Some(dst) = self.local.get_mut(offset..offset + bytes.len()) {
+            dst.copy_from_slice(bytes);
+        }
+    }
+
+    /// The loaded program is the image as it is now: the reference the Alt-click resets to.
+    pub(crate) fn keep_reference(&mut self) {
+        self.reference.clone_from(&self.local);
     }
 }
 
@@ -453,6 +495,14 @@ pub fn draw(ui: &mut egui::Ui, screen: Rect, st: &mut CardUiState, backdrop: boo
     if st.is_random_running() {
         ui.ctx().request_repaint();
     }
+    // Save mode ends when SETUP opens, the PATCHES page is left or the card is not the VC-1's.
+    if setup || st.model != Some(Model::Vc1) || st.vc1.page != vc1::PATCHES_PAGE {
+        st.save.close();
+    }
+    st.save.tick(Instant::now(), u16::from(st.vc1.program), st.is_random_running());
+    if st.save.animating() {
+        ui.ctx().request_repaint_after(Duration::from_millis(100));
+    }
     let mut child = ui.new_child(egui::UiBuilder::new().max_rect(screen));
     child.set_clip_rect(screen);
     if backdrop {
@@ -503,6 +553,24 @@ pub(crate) fn sample_names(model: Model) -> PatchNames {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The patch number follows the card: after a restart and after the host's program changes. A report
+    /// that has not moved does not take back a program the editor has just asked for.
+    #[test]
+    fn the_patch_number_follows_the_cards_report() {
+        let mut st = sample_state(Model::Vc1, |_| 0);
+        st.follow_program(Some(12));
+        assert_eq!(st.vc1.program, 12, "a restored project");
+        st.vc1.program = 20;
+        st.follow_program(Some(12));
+        assert_eq!(st.vc1.program, 20, "the card still loads what the editor asked for");
+        st.follow_program(Some(20));
+        st.follow_program(Some(5));
+        assert_eq!(st.vc1.program, 5, "the host's program change");
+        st.reset();
+        st.follow_program(Some(5));
+        assert_eq!(st.vc1.program, 5);
+    }
 
     #[test]
     fn shows_write_notes_words_and_signs() {

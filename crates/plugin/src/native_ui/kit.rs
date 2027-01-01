@@ -16,7 +16,7 @@
 
 use nih_plug_egui::egui::{
     self, Align, Align2, Color32, CornerRadius, Event, FontId, Layout, MouseWheelUnit, Painter, Pos2, Rect, Sense,
-    TouchPhase, UiBuilder, Vec2,
+    Stroke, StrokeKind, TouchPhase, UiBuilder, Vec2,
 };
 use zerosize_ui::text::tracked_width;
 use zerosize_ui::{Button, Capsule, Icon, Knob, KnobSize, KnobStyle, Mark, NodeGraph, Segment, Spread, TabBar, Type};
@@ -545,9 +545,17 @@ const PATCH_COL_GAP: f32 = 24.0;
 const PATCH_NUM_GAP: f32 = 16.0;
 
 /// A patch list: `entries` (number label, name) in 4 × 16 cells across `grid`, entry `k` in cell
-/// `k`. A `None` name draws a dash. `loaded` is the entry drawn in ACCENT; a hovered cell lights up
-/// with a faint background. Returns the hovered and the clicked entry index.
-pub fn patch_list(ui: &mut egui::Ui, id_salt: &str, grid: Rect, entries: &[(String, Option<String>)], loaded: Option<usize>) -> (Option<usize>, Option<usize>) {
+/// `k`. A `None` name draws a dash. `loaded` is the entry drawn in ACCENT and `target` the entry outlined
+/// in ACCENT; a hovered cell lights up with a faint background. Returns the hovered and the clicked entry
+/// index.
+pub fn patch_list(
+    ui: &mut egui::Ui,
+    id_salt: &str,
+    grid: Rect,
+    entries: &[(String, Option<String>)],
+    loaded: Option<usize>,
+    target: Option<usize>,
+) -> (Option<usize>, Option<usize>) {
     let cell_w = grid.width() / PATCH_COLS as f32;
     let cell_h = grid.height() / PATCH_ROWS as f32;
     let painter = ui.painter().clone();
@@ -564,6 +572,10 @@ pub fn patch_list(ui: &mut egui::Ui, id_salt: &str, grid: Rect, entries: &[(Stri
         if resp.hovered() {
             hovered = Some(k);
             painter.rect_filled(cell, CornerRadius::same(2), theme::with_alpha(theme::INK, 10));
+        }
+        if target == Some(k) {
+            let outline = Rect::from_min_max(cell.min - Vec2::new(8.0, -2.0), cell.max - Vec2::new(12.0, 2.0));
+            painter.rect_stroke(outline, CornerRadius::same(2), Stroke::new(1.0_f32, theme::ACCENT), StrokeKind::Inside);
         }
 
         let number_color = if is_loaded { theme::ACCENT } else { theme::INK_SEC };

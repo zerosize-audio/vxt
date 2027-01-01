@@ -248,6 +248,8 @@ pub struct PatchEntry {
     /// 0-based patch index (`0..=511`, displayed as `001..=512`).
     pub index: u16,
     pub name: String,
+    /// An index into [`CATEGORIES`], or `None` when only the name is known.
+    pub category: Option<u8>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1313,6 +1315,45 @@ fn slot_name(xt_ram: &[u8], slot: usize) -> Option<String> {
     Some(name.trim().to_owned())
 }
 
+/// The category of user patch `slot`, an index into [`CATEGORIES`].
+fn slot_category(xt_ram: &[u8], slot: usize) -> Option<u8> {
+    let start = SLOT_BASE + slot * BODY_LEN;
+    let value = ParamField::from_table(xt_ram, 0x010F)?.read(xt_ram.get(start..start + BODY_LEN)?)?;
+    u8::try_from(value).ok().filter(|&c| usize::from(c) < CATEGORIES.len())
+}
+
+/// Write `name` into the patch body `body` (RAM layout) where the OS's table in `xt_ram` puts the
+/// name's 12 characters: padded with spaces and cut to fit, with a space for a character the synth
+/// cannot show. `false` when the table has no such fields.
+pub(crate) fn write_body_name(xt_ram: &[u8], body: &mut [u8; BODY_LEN], name: &str) -> bool {
+    let mut chars = name.chars().map(|c| if matches!(c, ' '..='~') { c as i32 } else { i32::from(b' ') });
+    (0x0103..0x010F).all(|pid| {
+        let c = chars.next().unwrap_or(i32::from(b' '));
+        ParamField::from_table(xt_ram, pid).is_some_and(|f| f.write(body, c))
+    })
+}
+
+/// Write `category` into the patch body `body`. `false` for one the OS has not, or with no such field.
+pub(crate) fn write_body_category(xt_ram: &[u8], body: &mut [u8; BODY_LEN], category: u8) -> bool {
+    usize::from(category) < CATEGORIES.len()
+        && ParamField::from_table(xt_ram, 0x010F).is_some_and(|f| f.write(body, i32::from(category)))
+}
+
+/// Give the temporary patch the name and category `saved` holds and clear its edited mark, after `saved` was made
+/// from it. The sound parameters are left as they are.
+pub(crate) fn relabel_edit_buffer(xt_ram: &mut [u8], saved: &[u8; BODY_LEN]) -> bool {
+    let Some(mut body) = edit_buffer(xt_ram) else { return false };
+    for pid in 0x0103..=0x010F {
+        let Some(f) = ParamField::from_table(xt_ram, pid) else { return false };
+        if !f.read(saved).is_some_and(|c| f.write(&mut body, c)) {
+            return false;
+        }
+    }
+    body[0] = 0;
+    xt_ram[EDIT_BUFFER..EDIT_BUFFER + BODY_LEN].copy_from_slice(&body);
+    true
+}
+
 /// The names of the 512 user patch slots, in slot order. `None` unless the V-Synth OS is running and
 /// every slot holds a readable name, which also confirms that this OS keeps its patches at `SLOT_BASE`.
 #[must_use]
@@ -1657,7 +1698,7 @@ pub fn read_catalog(m: &Machine) -> SynthCatalog {
             .enumerate()
             .map(|(i, name)| {
                 let name = if name.is_empty() { format!("Patch {:03}", i + 1) } else { name };
-                PatchEntry { index: i as u16, name }
+                PatchEntry { index: i as u16, name, category: slot_category(&m.board.xt_ram, i) }
             })
             .collect(),
         None => m.board.nand.as_ref().map_or_else(Vec::new, |n| scan_nand_patches(n.raw())),
@@ -1800,7 +1841,7 @@ fn scan_nand_patches(raw_nand: &[u8]) -> Vec<PatchEntry> {
     let mut out = Vec::with_capacity(512);
     for (i, slot) in by_idx.into_iter().enumerate() {
         let name = slot.unwrap_or_else(|| format!("Patch {:03}", i + 1));
-        out.push(PatchEntry { index: i as u16, name });
+        out.push(PatchEntry { index: i as u16, name, category: None });
     }
     out
 }

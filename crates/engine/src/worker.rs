@@ -22,6 +22,7 @@ use crate::cache;
 use crate::engine::{CardMode, Config, Options, PanelInput, Status};
 use crate::load_mute::{Load, LoadHold, LoadHolds};
 use crate::p00::{PatchFile, PatchLoadResult};
+use crate::patch_save::{PatchSaveResult, PatchSaves};
 use crate::pc_card::CardSlot;
 use crate::port::TimedMidi;
 use crate::setup;
@@ -1154,6 +1155,7 @@ fn play(
     flows.set_card_model(state.card);
     // `.p00` patches were written and their Program Change has not left the outbox yet.
     let mut patches_pending = false;
+    let mut saves = PatchSaves::default();
     let sleeper = crate::qos::IdleSleeper::new();
     while !stop.load(Ordering::Relaxed) {
         // A state saved on a DISK screen: back to PATCH PLAY first, under the load mute.
@@ -1203,6 +1205,10 @@ fn play(
                     holds.begin(Load::Patches);
                     load_patches(m, card, shared, &patches);
                     patches_pending = true;
+                    continue;
+                }
+                PanelInput::SavePatch(save) => {
+                    saves.submit(m, save);
                     continue;
                 }
                 PanelInput::Disk { target, request } => {
@@ -1292,6 +1298,24 @@ fn play(
             SynthSync::refresh_catalog(m, shared);
         }
         card.pump(m, shared);
+        if state.card == Some(crate::card_sysex::Model::Vc1) {
+            let selected = crate::patch_save::current_slot(m, state.card);
+            shared.card_program.store(selected.map_or(u64::MAX, u64::from), Ordering::Relaxed);
+        }
+        let settled = card.outbox.is_empty() && m.cycles >= card.reply_until;
+        if let Some(result) = saves.poll(m, state.card, settled, flows.is_busy()) {
+            if let PatchSaveResult::Saved { slot, selected } = result {
+                if selected {
+                    card.midi_raw(m, crate::patch_save::select(state.card, slot));
+                }
+                if !card.read_names_again(m.cycles) {
+                    SynthSync::refresh_catalog(m, shared);
+                }
+            }
+            if let Ok(mut done) = shared.patch_save.lock() {
+                *done = Some(result);
+            }
+        }
         // A capture waits until the ring holds what its pause needs, and gives way at `floor`.
         let pull = shared.host_pull.load(Ordering::Relaxed);
         let mut look = CaptureLook::new(m.cycles, captures.expected_pause(), fill.target, fill.margin());
@@ -1367,7 +1391,7 @@ fn play(
             // A flow needs emulated time too: the OS draws and reads its disk only while it runs.
             if prerolled
                 && since.elapsed() >= HOST_IDLE_AFTER
-                && (card.wants_time(m.cycles) || flows.is_busy() || card_slot.wants_time())
+                && (card.wants_time(m.cycles) || saves.is_waiting() || flows.is_busy() || card_slot.wants_time())
             {
                 // The host has stopped pulling audio, so the ring stays full and no audio is
                 // queued. Card work (paced SysEx and its replies) still needs machine cycles, so run
@@ -1525,7 +1549,7 @@ fn apply_panel(m: &mut Machine, input: PanelInput, card: &mut CardSync) {
         PanelInput::SysexFile(messages) => card.load_file(messages),
         PanelInput::CancelSysexFile => card.outbox.clear_file(),
         // Handled in the panel loop, before this is reached.
-        PanelInput::LoadPatches(_) | PanelInput::Disk { .. } | PanelInput::Flow { .. } | PanelInput::PcCard(_) => {}
+        PanelInput::LoadPatches(_) | PanelInput::SavePatch(_) | PanelInput::Disk { .. } | PanelInput::Flow { .. } | PanelInput::PcCard(_) => {}
     }
 }
 

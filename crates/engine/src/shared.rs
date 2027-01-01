@@ -9,6 +9,7 @@ use crate::card_sysex::{CardImage, PatchNames};
 use crate::disk::DiskResult;
 use crate::flow::FlowResult;
 use crate::p00::PatchLoadResult;
+use crate::patch_save::PatchSaveResult;
 use crate::pc_card::{CardFileResult, CardStatus};
 use crate::state::{DeltaThreads, RestoreReport};
 use crate::synth_state::{SynthCatalog, SynthState};
@@ -77,6 +78,8 @@ pub(crate) struct Shared {
     pub card_names: Mutex<Option<PatchNames>>,
     /// Messages waiting in the worker's `SysEx` outbox, as of the worker's last update (Release).
     pub sysex_queued: AtomicU64,
+    /// The VC-1's selected patch in its memory set (0 to 63), `u64::MAX` while none is known.
+    pub card_program: AtomicU64,
     /// Fill (engine frames) the host asks the worker to keep queued. The worker reads it every
     /// iteration, so a change applies without restarting the machine.
     pub fill_setting: AtomicUsize,
@@ -147,6 +150,8 @@ pub(crate) struct Shared {
     pub file_queued: AtomicU64,
     /// Outcome of the last `LoadPatches` input, taken by the handle once it has been read.
     pub patch_load: Mutex<Option<PatchLoadResult>>,
+    /// Outcome of the last `SavePatch` input, taken by the handle once it has been read.
+    pub patch_save: Mutex<Option<PatchSaveResult>>,
     /// Outcomes of finished `Disk` inputs, oldest first, taken by the handle.
     pub disk_results: Mutex<VecDeque<DiskResult>>,
     /// Outcomes of finished `Flow` inputs, oldest first, taken by the handle.
@@ -211,10 +216,12 @@ impl Shared {
             card_image: Mutex::new(None),
             card_names: Mutex::new(None),
             sysex_queued: AtomicU64::new(0),
+            card_program: AtomicU64::new(u64::MAX),
             pending_in: AtomicU64::new(0),
             file_pending_in: AtomicU64::new(0),
             file_queued: AtomicU64::new(0),
             patch_load: Mutex::new(None),
+            patch_save: Mutex::new(None),
             disk_results: Mutex::new(VecDeque::new()),
             flow_results: Mutex::new(VecDeque::new()),
             flow_busy: AtomicBool::new(false),

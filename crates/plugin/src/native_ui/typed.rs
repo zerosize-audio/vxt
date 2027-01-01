@@ -104,6 +104,27 @@ pub(crate) mod harness {
         texts
     }
 
+    /// Every label a frame painted that is inside its clip, with the centre of its text.
+    pub(crate) fn texts_at(out: &egui::FullOutput) -> Vec<(String, Pos2)> {
+        fn walk(shape: &egui::Shape, clip: Rect, texts: &mut Vec<(String, Pos2)>) {
+            match shape {
+                egui::Shape::Text(t) => {
+                    let at = t.visual_bounding_rect().center();
+                    if clip.contains(at) {
+                        texts.push((t.galley.text().to_owned(), at));
+                    }
+                }
+                egui::Shape::Vec(v) => v.iter().for_each(|s| walk(s, clip, texts)),
+                _ => {}
+            }
+        }
+        let mut texts = Vec::new();
+        for shape in &out.shapes {
+            walk(&shape.shape, shape.clip_rect, &mut texts);
+        }
+        texts
+    }
+
     /// Press and release at `pos` with `modifiers` held.
     pub(crate) fn click(pos: Pos2, modifiers: Modifiers) -> Vec<Event> {
         let button = |pressed| Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers };

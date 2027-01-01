@@ -56,7 +56,8 @@ pub fn draw(ui: &mut egui::Ui, screen: Rect, st: &mut CardUiState, actions: &mut
     if !setup {
         match st.vc2.page {
             1 => {
-                if let Some(p) = super::patches_page(ui, "vc2_patches", content, st, three_digits, st.vc2.program)
+                let program = st.vc2.program;
+                if let Some(p) = super::patches_page(ui, "vc2_patches", content, st, three_digits, program, actions)
                     && st.program_change(actions, None, p)
                 {
                     st.vc2.program = p;

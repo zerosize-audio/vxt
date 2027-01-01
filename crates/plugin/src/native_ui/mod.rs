@@ -31,13 +31,16 @@ mod page_patches;
 mod picker;
 mod random;
 mod random_run;
+pub(crate) mod save_patch;
 pub(crate) mod typed;
+mod zone_map;
 
 use std::time::{Duration, Instant};
 
 use nih_plug_egui::egui::{self, Align2, Color32, CornerRadius, Pos2, Rect, Sense, Stroke, StrokeKind, Vec2};
 use zerosize_ui::metrics::{BUTTON_H, SPACE_2, SPACE_3, SPACE_6};
 use zerosize_ui::{KnobStyle, Type, paint_ring, paint_tracked, tracked_width};
+use vxt_engine::patch_save::{PatchSave, PatchSaveResult};
 use vxt_engine::synth_state::{
     SynthCatalog, SynthState, dt1_biased, dt1_nib4_u16, dt1_u7, midi_select_patch,
 };
@@ -133,6 +136,10 @@ pub enum ActivePicker {
     ReverbType,
     /// The type of COSM 1 or COSM 2.
     CosmType { cosm2: bool },
+    /// The PATCHES page's category filter: ALL, or one of the 16 categories.
+    PatchCategory,
+    /// The category the sound is saved in, on the PATCHES page's save screen.
+    SaveCategory,
     /// The source of matrix slot `slot` (`0..MATRIX_SLOTS`).
     MatrixSource { slot: u8 },
     /// The first (`second` false) or second destination of matrix slot `slot`.
@@ -144,6 +151,8 @@ pub enum ActivePicker {
 pub enum NativeAction {
     /// Send raw MIDI / Roland `SysEx` `DT1` bytes to the engine's MIDI RX port.
     MidiRaw(Vec<u8>),
+    /// Write the sound into a patch slot under a name. The answer comes back to the editor.
+    SavePatch(PatchSave),
     /// Open or close SETUP, a page of the screen.
     ToggleSetup,
     /// Open (true) or close (false) SETUP, as a click on the navigation line's SETUP item or on a page
@@ -247,6 +256,9 @@ pub struct NativeUiState {
     pub picker_search: String,
     /// Currently open inline picker overlay, if any.
     pub picker: Option<ActivePicker>,
+    /// Whether the MAP overlay (the 16 zones on one keyboard) is open. Opening it closes a picker, and
+    /// opening a picker closes it, except a wave's list opened from the map: that one shows over it.
+    pub zone_map: bool,
     /// Set by the editor before each frame while SETUP is open: no picker opens, and an open one
     /// closes (see [`NativeUiState::open_picker`]).
     pub overlays_locked: bool,
@@ -266,6 +278,10 @@ pub struct NativeUiState {
     loading_patch: Option<(u16, Instant)>,
     /// The random patch run in progress, and the undo snapshot.
     random: random_run::RandomRun,
+    /// The PATCHES page's save screen.
+    pub(crate) save: save_patch::SaveMode,
+    /// The category the PATCHES list shows, `None` for all patches. Kept while the editor is closed.
+    pub patch_category: Option<u8>,
     /// The HD ANALYZER page's analysis of the output, fed by the editor while the page is live.
     pub(crate) analyzer: Analyzer,
     /// The HD ANALYZER page's own state: its spectrum tab and whether it follows the output.
@@ -319,6 +335,7 @@ impl Default for NativeUiState {
             patch_search: String::new(),
             picker_search: String::new(),
             picker: None,
+            zone_map: false,
             overlays_locked: false,
             last_sent_midi: Vec::new(),
             engine: EngineInfo::default(),
@@ -327,6 +344,8 @@ impl Default for NativeUiState {
             sysex_queued: 0,
             loading_patch: None,
             random: random_run::RandomRun::default(),
+            save: save_patch::SaveMode::default(),
+            patch_category: None,
             analyzer: Analyzer::new(),
             analyzer_page: PageState::default(),
             arp_rec: None,
@@ -373,13 +392,15 @@ impl NativeUiState {
         if self.overlays_locked {
             return;
         }
+        self.zone_map = false;
         self.picker_search.clear();
         self.picker = Some(picker);
     }
 
-    /// Close every overlay of the screen (the open picker).
+    /// Close every overlay of the screen (the open picker and the MAP overlay).
     pub fn close_overlays(&mut self) {
         self.picker = None;
+        self.zone_map = false;
     }
 
     /// Clear cached state when a new engine starts (e.g. package or card switch).
@@ -389,11 +410,13 @@ impl NativeUiState {
         self.engine_generation = 0;
         self.last_local_edit = None;
         self.picker = None;
+        self.zone_map = false;
         self.last_sent_midi.clear();
         self.loading_patch = None;
         // A run or undo snapshot belongs to the engine that is going away: drop both (and release
         // the mute a run was holding).
         self.random.forget();
+        self.save = save_patch::SaveMode::default();
         self.arp_rec = None;
         self.rec_in = RecInput::default();
         self.rec = RecTrack::default();
@@ -495,6 +518,30 @@ impl NativeUiState {
         if bytes != self.last_sent_midi {
             self.last_sent_midi.clone_from(&bytes);
             actions.push(NativeAction::MidiRaw(bytes));
+        }
+    }
+
+    /// The engine's answer to a save. A sound written into another slot is followed there, as a
+    /// selection is (the engine has selected it already); one written into the patch being edited
+    /// becomes the reference the knobs reset to.
+    pub(crate) fn patch_save_result(&mut self, result: PatchSaveResult, now: Instant) {
+        let Some(written) = self.save.answer(result, now) else { return };
+        if let Some(category) = written.category {
+            self.local.category = category;
+        }
+        if written.selected {
+            self.random.forget();
+            if self.local.patch_num != written.slot {
+                self.loading_patch = Some((written.slot, now));
+                self.local.patch_num = written.slot;
+            }
+            self.local.patch_name = written.name;
+            self.follow();
+            self.last_local_edit = None;
+            self.last_sent_midi.clear();
+        } else {
+            self.local.patch_name = written.name;
+            self.reference = Reference::Following(Some(self.local.clone()));
         }
     }
 
@@ -649,6 +696,19 @@ pub fn draw(
         zone_dots(&child, status_r, &progress);
         child.ctx().request_repaint();
     }
+    // While SETUP is open no picker or map opens, and an open one closes.
+    if state.overlays_locked {
+        state.close_overlays();
+    }
+
+    // Save mode ends when SETUP opens, the page is left, a RANDOM run starts or the patch changes.
+    if setup || state.page != Page::Patches {
+        state.save.close();
+    }
+    state.save.tick(Instant::now(), state.local.patch_num, state.is_random_running());
+    if state.save.animating() {
+        child.ctx().request_repaint_after(Duration::from_millis(100));
+    }
 
     if !setup {
         match state.page {
@@ -664,12 +724,11 @@ pub fn draw(
             Page::Analyzer => page_analyzer::draw(&mut child, content, &mut state.analyzer, &mut state.analyzer_page),
         }
 
-        // Inline overlay picker (PCM waveform or MFX list), if open.
-        if state.overlays_locked {
-            state.close_overlays();
-        }
+        // The open picker, or else the MAP overlay: a wave's list opened from the map shows over it.
         if let Some(picker) = state.picker {
             picker::draw_picker_overlay(&mut child, body_r, state, catalog, picker, &mut actions);
+        } else if state.zone_map {
+            zone_map::draw_zone_map(&mut child, body_r, state, catalog);
         }
     }
 
@@ -736,6 +795,14 @@ fn draw_status_line(ui: &mut egui::Ui, rect: Rect, state: &mut NativeUiState, ac
         state.step_zone(z - i32::from(z_idx));
     }
     x = zone.end + STATUS_GAP;
+
+    // MAP: the zone overlay, orange while it is open. Opening it closes a picker.
+    let (map, map_end) = status_switch(ui, "status_map", x, cy, "MAP", state.zone_map);
+    if map && !state.overlays_locked {
+        state.zone_map = !state.zone_map;
+        state.picker = None;
+    }
+    x = map_end + STATUS_GAP;
 
     // Structure: `STRUCT 1 2 3`
     let seg_x = x + status_caption(&painter, Pos2::new(x, cy), "STRUCT", theme::INK_SEC) + CAPTION_GAP;
@@ -1079,6 +1146,7 @@ fn draw_nav(ui: &mut egui::Ui, rect: Rect, state: &mut NativeUiState, setup: boo
     if let Some(i) = nav_line_with_setup(ui, "nav_page", rect, &pages, current, setup, actions) {
         state.page = Page::ALL[i];
         state.picker = None;
+        state.zone_map = false;
     }
 }
 
@@ -1201,6 +1269,11 @@ pub(crate) mod tests {
             patches: (0..512u16)
                 .map(|i| PatchEntry {
                     index: i,
+                    category: match i {
+                        0..=62 => Some(3),
+                        500..=511 => None,
+                        _ => Some((i % 7) as u8 + 7),
+                    },
                     name: match i {
                         0 => "Test Patch".into(),
                         1 => "TEST-PATCH-A".into(),
@@ -1484,6 +1557,37 @@ pub(crate) mod tests {
         assert_eq!(st.picker, Some(ActivePicker::PcmWave { osc2: false }), "SETUP closed: the click opens it again");
     }
 
+    /// Waves named with a group stand under its heading, and a click on the group's word over the list
+    /// scrolls to it.
+    #[test]
+    fn a_wave_group_word_scrolls_the_list_to_its_group() {
+        let (mut st, mut catalog) = sample_state();
+        let wave = |index: u16, name: String| vxt_engine::synth_state::WaveEntry { index, name };
+        catalog.waves = (1..=60).map(|i| wave(i, format!("AAA-One{i}"))).collect();
+        catalog.waves.extend((61..=120).map(|i| wave(i, format!("BB-Two{i}"))));
+        catalog.waves.push(wave(501, "My loop-1".to_owned()));
+        set_view(&mut st, Page::Osc, OscSel::One, CosmSel::One);
+        st.open_picker(ActivePicker::PcmWave { osc2: false });
+        let mut screen = typed::harness::Screen::new();
+        let mut frame = |events| {
+            let out = screen.frame_output(events, egui::Modifiers::NONE, |ui| {
+                let rect = ui.max_rect();
+                let _ = draw(ui, rect, &mut st, Some(&catalog), true, false);
+            });
+            typed::harness::texts_at(&out.1)
+        };
+        let _ = frame(Vec::new());
+        let before = frame(Vec::new());
+        assert!(before.iter().any(|(t, _)| t == "001: AAA-One1") && !before.iter().any(|(t, _)| t == "061: BB-Two61"));
+        let word = before.iter().find(|(t, _)| t == "BB").expect("the group's word").1;
+        for event in typed::harness::click(word, egui::Modifiers::NONE) {
+            let _ = frame(vec![event]);
+        }
+        let after = frame(Vec::new());
+        assert!(after.iter().any(|(t, _)| t == "061: BB-Two61"), "the list shows the group");
+        assert!(before.iter().any(|(t, _)| t == "OTHER"), "a name with no group is listed under OTHER");
+    }
+
     #[test]
     fn the_mouse_wheel_scrolls_the_matrix_source_and_destination_pickers() {
         for source in [true, false] {
@@ -1622,6 +1726,7 @@ pub(crate) mod tests {
 
         let ctx = egui::Context::default();
         ctx.set_fonts(crate::skin::fonts());
+        theme::SKIN.install(&ctx);
         let (mut ui_state, catalog) = sample_state();
         ui_state.engine.light = EngineLight::Ready;
         let mut atlas = Atlas::default();
@@ -1648,6 +1753,40 @@ pub(crate) mod tests {
             let rgba = render_rgba(&ctx, &mut ui_state, &catalog, &mut atlas);
             write_png(&out_dir.join(format!("native_ui_{name}.png")), 1280, 960, &rgba);
         }
+
+        // The PCM wave list in groups.
+        let mut grouped = catalog.clone();
+        let groups = ["DLP", "VLP", "GLP", "SBS", "SYN", "PAD", "NZ", "SFX", "KEY", "ORG", "MLT", "AGT", "FLT", "WND", "BRS", "STR", "VOC", "BD", "SN", "TOM", "CYM", "EPRC", "PRC"];
+        grouped.waves = (1..=224u16)
+            .map(|index| vxt_engine::synth_state::WaveEntry { index, name: format!("{}-Wave {index}", groups[usize::from(index - 1) / 10]) })
+            .collect();
+        set_view(&mut ui_state, Page::Osc, OscSel::One, CosmSel::One);
+        ui_state.open_picker(ActivePicker::PcmWave { osc2: false });
+        let rgba = render_rgba(&ctx, &mut ui_state, &grouped, &mut atlas);
+        write_png(&out_dir.join("native_ui_wave_groups.png"), 1280, 960, &rgba);
+        ui_state.close_overlays();
+
+        // The PATCHES page's save screen: the name being typed, then a replacement asked for, and the
+        // category filter, with and without its list open.
+        set_view(&mut ui_state, Page::Patches, OscSel::One, CosmSel::One);
+        let now = Instant::now();
+        ui_state.save.open(0, "Glass Choir", save_patch::Charset::Ascii, vxt_engine::patch_save::VSYNTH_NAME_LEN);
+        ui_state.save.target = 11;
+        ui_state.save.category = Some(3);
+        let rgba = render_rgba(&ctx, &mut ui_state, &catalog, &mut atlas);
+        write_png(&out_dir.join("native_ui_patches_save.png"), 1280, 960, &rgba);
+        ui_state.save.press(save_patch::Press::Save, now, &mut Vec::new());
+        let rgba = render_rgba(&ctx, &mut ui_state, &catalog, &mut atlas);
+        write_png(&out_dir.join("native_ui_patches_replace.png"), 1280, 960, &rgba);
+        ui_state.save.close();
+        ui_state.patch_category = Some(3);
+        let rgba = render_rgba(&ctx, &mut ui_state, &catalog, &mut atlas);
+        write_png(&out_dir.join("native_ui_patches_category.png"), 1280, 960, &rgba);
+        ui_state.picker = Some(ActivePicker::PatchCategory);
+        let rgba = render_rgba(&ctx, &mut ui_state, &catalog, &mut atlas);
+        write_png(&out_dir.join("native_ui_patches_category_list.png"), 1280, 960, &rgba);
+        ui_state.picker = None;
+        ui_state.patch_category = None;
 
         // The ARP page with line 4's note list open, then with line 6's CC list open.
         set_view(&mut ui_state, Page::Arp, OscSel::One, CosmSel::One);
@@ -1720,6 +1859,49 @@ pub(crate) mod tests {
         finish_run(&mut ui_state);
         ui_state.audio_muted = false;
 
+        // MAP: one zone over the whole keyboard, then three zones, then sixteen zones of eight keys.
+        set_view(&mut ui_state, Page::Home, OscSel::One, CosmSel::One);
+        ui_state.local.zone_splits = [127; 15];
+        ui_state.active_zone = 0;
+        ui_state.zone_map = true;
+        let rgba = render_rgba(&ctx, &mut ui_state, &catalog, &mut atlas);
+        write_png(&out_dir.join("native_ui_zone_map_one_zone.png"), 1280, 960, &rgba);
+
+        let mut three = [127u8; 15];
+        three[0] = 47;
+        three[1] = 95;
+        ui_state.local.zone_splits = three;
+        ui_state.local.zones[1].osc1.sw = true;
+        ui_state.local.zones[1].osc1.osc_type = 0;
+        ui_state.local.zones[1].osc1.ana_wave = 4;
+        ui_state.local.zones[2].osc1.sw = true;
+        ui_state.local.zones[2].osc1.osc_type = 1;
+        ui_state.local.zones[2].osc1.wave_num = 1;
+        ui_state.active_zone = 1;
+        let rgba = render_rgba(&ctx, &mut ui_state, &catalog, &mut atlas);
+        write_png(&out_dir.join("native_ui_zone_map_three_zones.png"), 1280, 960, &rgba);
+
+        let mut sixteen = [0u8; 15];
+        for (i, top) in sixteen.iter_mut().enumerate() {
+            *top = 8 * (i as u8 + 1) - 1;
+        }
+        ui_state.local.zone_splits = sixteen;
+        for (z, zone) in ui_state.local.zones.iter_mut().enumerate() {
+            zone.osc1.sw = true;
+            zone.osc1.osc_type = 0;
+            zone.osc1.ana_wave = z as u8;
+            zone.osc2.sw = z % 2 == 0;
+            zone.osc2.osc_type = 1;
+            zone.osc2.wave_num = 1;
+        }
+        ui_state.active_zone = 9;
+        let rgba = render_rgba(&ctx, &mut ui_state, &catalog, &mut atlas);
+        write_png(&out_dir.join("native_ui_zone_map_16_zones.png"), 1280, 960, &rgba);
+        ui_state.picker = Some(ActivePicker::PcmWave { osc2: true });
+        let rgba = render_rgba(&ctx, &mut ui_state, &catalog, &mut atlas);
+        write_png(&out_dir.join("native_ui_zone_map_waves.png"), 1280, 960, &rgba);
+        ui_state.picker = None;
+        ui_state.zone_map = false;
     }
 
     /// Starts a run (`start`) with the output muted, lets its first tick queue the writes, and sets
@@ -2011,6 +2193,71 @@ pub(crate) mod tests {
         assert!(opened.is_empty(), "the double-click selects nothing yet: {opened:?}");
         type_and_enter(&mut s, &mut st, "3");
         assert_eq!(st.active_zone, 2);
+    }
+
+    /// MAP in the status line opens the zone overlay and closes it again; opening it closes a picker.
+    #[test]
+    fn the_map_toggle_opens_and_closes_the_overlay_and_closes_a_picker() {
+        let mut st = NativeUiState::default();
+        let mut s = Screen::new();
+        let root = laid_out(&mut s, &mut st);
+        let at = centre(&s, root.with("status_map"));
+        status_frame(&mut s, &mut st, click(at, Modifiers::NONE), Modifiers::NONE);
+        assert!(st.zone_map, "MAP opens the overlay");
+        status_frame(&mut s, &mut st, click(at, Modifiers::NONE), Modifiers::NONE);
+        assert!(!st.zone_map, "MAP closes it again");
+        st.picker = Some(ActivePicker::MfxType);
+        status_frame(&mut s, &mut st, click(at, Modifiers::NONE), Modifiers::NONE);
+        assert!(st.zone_map && st.picker.is_none(), "MAP closes a picker");
+    }
+
+    /// With every status item at its longest value and ARP and PORTA on, the flow still ends before the
+    /// IN and OUT rings: the MAP toggle pushes PORTA and the items after it right.
+    #[test]
+    fn the_map_toggle_leaves_room_before_the_level_rings() {
+        let mut st = NativeUiState::default();
+        st.local.tempo_x10 = 2500;
+        st.local.octave_shift = 3;
+        st.local.arp_sw = true;
+        st.local.porta_sw = true;
+        st.active_zone = 15;
+        st.zone_map = true;
+        let mut s = Screen::new();
+        let root = laid_out(&mut s, &mut st);
+        let porta = s.ctx.read_response(root.with("status_porta")).expect("PORTA was laid out").rect;
+        let rings = s.ctx.read_response(root.with("key_in")).expect("IN was laid out").rect;
+        assert!(porta.right() + STATUS_GAP <= rings.left(), "PORTA ends at {} and the IN ring starts at {}", porta.right(), rings.left());
+    }
+
+    /// While the MAP overlay is open, the page under it gets no pointer event: a click where the OSC
+    /// page's wave name is opens no picker, and the overlay stays open.
+    #[test]
+    fn the_map_takes_the_pointer_from_the_page_under_it() {
+        let name = {
+            let (mut st, catalog) = sample_state();
+            set_view(&mut st, Page::Osc, OscSel::One, CosmSel::One);
+            let mut s = Screen::new();
+            let (_, root) = page_frame(&mut s, &mut st, &catalog, page_osc::draw, vec![], Modifiers::NONE);
+            centre(&s, root.with(("osc_name", false)))
+        };
+        let (mut st, catalog) = sample_state();
+        set_view(&mut st, Page::Osc, OscSel::One, CosmSel::One);
+        st.zone_map = true;
+        let mut s = Screen::new();
+        let frame = |s: &mut Screen, st: &mut NativeUiState, events: Vec<Event>| {
+            s.frame(events, Modifiers::NONE, |ui| {
+                let _ = draw(ui, Rect::from_min_size(Pos2::ZERO, CANVAS), st, Some(&catalog), true, false);
+            });
+        };
+        let press = |pressed| Event::PointerButton { pos: name, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+        // A frame to lay the overlay out, so that the pointer meets it first.
+        frame(&mut s, &mut st, vec![]);
+        frame(&mut s, &mut st, vec![Event::PointerMoved(name)]);
+        frame(&mut s, &mut st, vec![press(true)]);
+        frame(&mut s, &mut st, vec![press(false)]);
+        frame(&mut s, &mut st, vec![]);
+        assert_eq!(st.picker, None, "no list opens under the overlay");
+        assert!(st.zone_map, "the click on the page is no close");
     }
 
     #[test]

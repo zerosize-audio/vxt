@@ -15,9 +15,13 @@ Each release's notes. The section of a version also goes into its GitHub release
 - The FILTER page has knobs for cutoff and resonance.
 - The FILTER page's COSM LFO has knobs for rate and delay, and a key sync switch.
 - A click on an analog wave, chorus, reverb or COSM type opens a list to choose from.
+- The PCM wave list is in groups, and a click on a group's word goes to it.
 - D-50: PCM waves show their names, and a click opens a list of all 128.
 - D-50: the WG page draws the PCM wave.
 - D-50: the WG page has switches that turn each partial on and off.
+- MAP in the status line shows all 16 zones on one keyboard; a click selects a zone, and a click on a wave's name opens the list of waves.
+- The PATCHES page saves the patch you are editing into any slot under a name, for the V-Synth and the D-50, and a V-Synth patch into any category.
+- The PATCHES page can show one category at a time.
 
 ### Changed
 

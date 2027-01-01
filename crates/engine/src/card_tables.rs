@@ -275,6 +275,14 @@ pub fn edit_buffer_sysex(xt_ram: &[u8], model: Model) -> Option<Vec<u8>> {
     }
 }
 
+/// Write `bytes` at offset `at` of the VC-1's temporary area. `false`, writing nothing, past its end.
+pub(crate) fn write_vc1_edit_bytes(xt_ram: &mut [u8], at: usize, bytes: &[u8]) -> bool {
+    let Some(area) = xt_ram.get_mut(VC1_EDIT_BUFFER..VC1_EDIT_BUFFER + VC1_ENTRY_LEN) else { return false };
+    let Some(field) = area.get_mut(at..at + bytes.len()) else { return false };
+    field.copy_from_slice(bytes);
+    true
+}
+
 /// The patch a card plays: memory set and patch on the VC-1 (table entry `set * 64 + patch`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Selected {

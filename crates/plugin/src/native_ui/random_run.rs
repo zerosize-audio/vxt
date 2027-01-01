@@ -298,11 +298,17 @@ impl NativeUiState {
 
     /// Step the active zone by `step` (`-1` or `1`), unless a run is in progress.
     pub(crate) fn step_zone(&mut self, step: i32) {
+        let z = (i32::from(self.active_zone) + step).rem_euclid(16);
+        self.select_zone(u8::try_from(z).unwrap_or(0));
+    }
+
+    /// Make zone `zone` (`0..=15`) the active one, unless a run is in progress. The stepper and the
+    /// MAP overlay both select zones this way.
+    pub(crate) fn select_zone(&mut self, zone: u8) {
         if self.is_random_running() {
             return;
         }
-        let z = (i32::from(self.active_zone) + step).rem_euclid(16);
-        self.active_zone = u8::try_from(z).unwrap_or(0);
+        self.active_zone = zone.min(15);
     }
 }
 

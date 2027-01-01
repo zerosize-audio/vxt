@@ -96,6 +96,8 @@ SETUP → SOUNDS loads your own samples, saves and loads presets and projects, a
 - **NEW CARD…** makes a card image file (128 MB to 2 GB, 256 MB by default) that the synth sees in its PC card slot; **CHOOSE…** and **EJECT** swap it. The DAW project only remembers where that file is, so keep it with the project.
 - **RESET TO FACTORY…** puts the instance back to the package's own patches and disk. The card file stays as it is.
 
+**SAVE PATCH** on the PATCHES page writes the sound you are editing into any slot under a name, for the V-Synth and the D-50. Saved patches are kept in the DAW project.
+
 The internal disk has 18.7 MB free on a fresh instance, the same figure the synth's Disk screen shows. Sample memory is 22.9 MB whatever the disk: 272.7 s of mono audio at 44.1 kHz, about half that in stereo. A load that doesn't fit stops with a message and changes nothing.
 
 ## Good to know
