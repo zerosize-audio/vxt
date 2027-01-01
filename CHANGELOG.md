@@ -13,6 +13,7 @@ Each release's notes. The section of a version also goes into its GitHub release
 - While a route moves VXT, it reports a host buffer and 4 ms more latency, so that notes and modulation are on time when the song plays. Without such a route nothing changes.
 - XMOD routes are saved with the DAW project and never change the patch. Modulation of the voices needs OS 2.02.
 - The FILTER page has knobs for cutoff and resonance.
+- The HD editor's header and navigation stand on bands of a slightly different colour.
 - The FILTER page's COSM LFO has knobs for rate and delay, and a key sync switch.
 - A click on an analog wave, chorus, reverb or COSM type opens a list to choose from.
 - The PCM wave list is in groups, and a click on a group's word goes to it.
@@ -38,6 +39,7 @@ Each release's notes. The section of a version also goes into its GitHub release
 
 ### Fixed
 
+- The corner that resizes the editor is as easy to take hold of in a very small window.
 - D-50 and VC-2: a value edited right after a patch change no longer jumps back.
 - Picking a COSM type such as the TB filter or a sideband filter no longer silences the sound.
 - The FILTER page's knobs and names match each COSM type's own parameters.
