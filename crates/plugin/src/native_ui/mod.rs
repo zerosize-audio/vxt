@@ -691,6 +691,7 @@ pub fn draw(
         Pos2::new(body_r.right() - BODY_MARGIN, body_r.bottom()),
     );
 
+    zerosize_ui::bands(&child, screen_rect);
     draw_status_line(&mut child, status_r, state, &mut actions);
     if let Some(progress) = state.progress() {
         zone_dots(&child, status_r, &progress);
@@ -779,7 +780,6 @@ pub(crate) fn selector_row(content: Rect) -> (Rect, Rect) {
 #[allow(clippy::too_many_lines, reason = "one flowing status row: items are laid out in order")]
 fn draw_status_line(ui: &mut egui::Ui, rect: Rect, state: &mut NativeUiState, actions: &mut Vec<NativeAction>) {
     let painter = ui.painter().clone();
-    painter.line_segment([rect.left_bottom(), rect.right_bottom()], Stroke::new(1.0_f32, theme::HAIRLINE));
     let cy = rect.center().y;
     let z_idx = state.active_zone;
     let zi = usize::from(z_idx);
