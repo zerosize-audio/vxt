@@ -15,7 +15,7 @@ use nih_plug_egui::egui::{Align, Layout, Rect, Ui, UiBuilder, vec2};
 use vxt_engine::ENGINE_RATE;
 use vxt_engine::patchbay::{Fast, Heard, Listen, Offsets, PatchSlot, Patchbay, max_frames};
 use zerosize_ui::metrics::{BUTTON_H, SPACE_3, SPACE_10};
-use zerosize_xmod::{Clock, DestInfo, Engine, Format, ModBlock, Modulate, Note, Panel, Ports, Share, SourceInfo, Studio, SynthInfo};
+use zerosize_xmod::{Clock, DestInfo, Engine, Format, ModBlock, Modulate, Note, Panel, Ports, Share, SourceInfo, Studio, SynthInfo, Wait};
 use zerosize_xmod_ui::Xmod;
 
 pub use ports::{Dest, Source};
@@ -141,26 +141,30 @@ pub struct Moment {
     playing: bool,
     tempo: f64,
     macros: [f32; 4],
+    /// The host bounces: then it waits for everybody.
+    offline: bool,
 }
 
 impl Default for Moment {
     fn default() -> Self {
-        Self { frame: 0, song: 0.0, playing: false, tempo: 120.0, macros: [0.0; 4] }
+        Self { frame: 0, song: 0.0, playing: false, tempo: 120.0, macros: [0.0; 4], offline: false }
     }
 }
 
 impl Moment {
-    /// `frame` is what the engine renders for the start of this buffer.
+    /// `frame` is what the engine renders for the start of this buffer. It plays what the host sent `wait` host
+    /// frames ago.
     #[allow(clippy::cast_precision_loss, reason = "a song is far below 2^52 frames")]
     #[must_use]
-    pub fn new(frame: u64, transport: &Transport, macros: [f32; 4]) -> Self {
+    pub fn new(frame: u64, transport: &Transport, wait: u32, macros: [f32; 4], offline: bool) -> Self {
         let song = transport.pos_samples().filter(|_| transport.playing);
         Self {
             frame,
-            song: song.unwrap_or(0) as f64,
+            song: song.map_or(0.0, |song| song as f64 - f64::from(wait)),
             playing: song.is_some(),
             tempo: transport.tempo.unwrap_or(120.0),
             macros,
+            offline,
         }
     }
 
@@ -260,6 +264,7 @@ impl Patchbay for Cables {
         // The synth has both for the time of this call.
         std::mem::swap(&mut self.synth.heard, heard);
         std::mem::swap(&mut self.synth.offsets, offsets);
+        engine.set_offline(self.moment.offline);
         engine.render(&mut self.synth, clock, &self.notes, self.moment.macros, [left, right]);
         std::mem::swap(&mut self.synth.heard, heard);
         std::mem::swap(&mut self.synth.offsets, offsets);
@@ -312,7 +317,9 @@ impl Seat {
 
     /// Takes the synth's place in the studio, or goes back to the one that a project remembers. Both may come after the
     /// host has started the plugin, or never.
-    pub fn prepare(&self, studio: impl FnOnce() -> Studio, format: Format) {
+    ///
+    /// Returns how long the plugin has to delay its input, so that its routes arrive on time.
+    pub fn prepare(&self, studio: impl FnOnce() -> Studio, format: Format) -> Wait {
         let mut state = self.state();
         let loaded = state.loaded.take();
         let stays =
@@ -328,6 +335,8 @@ impl Seat {
             self.wire([Wiring::Join(Box::new(engine))]);
         }
         self.wire([Wiring::Format(format)]);
+        let panel = state.joined.as_ref().map(|(panel, _)| panel);
+        panel.map(|panel| panel.wait(&format)).unwrap_or_default()
     }
 
     /// Tells the worker where the song is (audio thread).

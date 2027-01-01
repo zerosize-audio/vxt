@@ -21,6 +21,7 @@ mod helpers;
 mod hub;
 mod input;
 mod kind;
+mod late;
 mod midi;
 mod mute;
 pub mod panels;
@@ -146,6 +147,10 @@ pub struct Vxt<K: Kind> {
     sample_rate: f64,
     /// The fill (engine frames) last reported to the host as latency.
     reported_fill: usize,
+    /// The wait last reported to the host, as part of the latency.
+    reported_wait: u32,
+    /// What waits while an XMOD route moves the synth.
+    late: late::Late,
     /// The largest block the host has sent to this instance (clamped to the current maximum block);
     /// the BUFFER floor follows it. Kept across `initialize` (see `start_floor`).
     largest_block: usize,
@@ -309,6 +314,8 @@ impl<K: Kind> Vxt<K> {
             output_level: state::OutputLevel::new(48_000.0),
             sample_rate: ENGINE_RATE,
             reported_fill: 0,
+            reported_wait: 0,
+            late: late::Late::default(),
             largest_block: 0,
             max_block: 0,
             block_since_init: false,
@@ -402,14 +409,13 @@ impl<K: Kind> Vxt<K> {
         }
     }
 
-    /// Queue the clock messages from index `from` on that are due at or before block frame `until`.
+    /// Take the clock messages from index `from` on that are due at or before block frame `until`.
     /// Returns the index of the first one left.
-    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "offsets are non-negative frames")]
-    fn relay_clock(&mut self, from: usize, until: u32, to_engine: f64) -> usize {
+    fn relay_clock(&mut self, from: usize, until: u32) -> usize {
         let due = self.clock_block.as_slice();
         let mut i = from;
         while let Some(m) = due.get(i).filter(|m| m.offset <= until) {
-            self.relay.push((f64::from(m.offset) * to_engine) as u64, m.bytes, usize::from(m.len));
+            self.late.push(m.offset, m.bytes, usize::from(m.len), &mut self.relay);
             i += 1;
         }
         i
@@ -574,7 +580,9 @@ impl<K: Kind> Plugin for Vxt<K> {
         {
             port.set_host_pull(pull);
         }
-        self.params.xmod.prepare(zerosize_xmod_link::studio, xmod::Seat::format(self.sample_rate, max_block));
+        let format = xmod::Seat::format(self.sample_rate, max_block);
+        self.late.wait = self.params.xmod.prepare(zerosize_xmod_link::studio, format);
+        self.late.follow();
         self.start_engine();
         self.hub.start_refresher();
         #[cfg(feature = "profiling")]
@@ -607,11 +615,13 @@ impl<K: Kind> Plugin for Vxt<K> {
             audio.set_offline(offline);
         }
 
+        self.late.follow();
         self.apply_buffer(buffer.samples(), context);
         #[cfg(feature = "profiling")]
         let t_exchange = t0.elapsed();
         // PANIC from the editor releases every note before this block's events are queued.
         if self.hub.take_all_notes_off() {
+            self.late.release_all(&mut self.relay);
             self.relay.all_notes_off();
             self.hub.saved.clear_held();
         }
@@ -642,10 +652,9 @@ impl<K: Kind> Plugin for Vxt<K> {
             }
             // Clock bytes due at or before this event go first, so the two stay in time order. They
             // are not state changes: nothing is logged for them.
-            clock_sent = self.relay_clock(clock_sent, event.timing(), to_engine);
+            clock_sent = self.relay_clock(clock_sent, event.timing());
             if let Some((bytes, len)) = midi::encode(&event) {
-                let offset = (f64::from(event.timing()) * to_engine) as u64;
-                self.relay.push(offset, bytes, len);
+                self.late.push(event.timing(), bytes, len, &mut self.relay);
                 if self.hub.record.armed() {
                     let beat = crate::record_feed::event_beat(pos_beats, tempo, event.timing(), self.sample_rate);
                     self.hub.record.push(beat, bytes);
@@ -658,15 +667,16 @@ impl<K: Kind> Plugin for Vxt<K> {
                 self.hub.saved.note_choke(channel, note);
             }
         }
-        self.relay_clock(clock_sent, u32::MAX, to_engine);
+        self.relay_clock(clock_sent, u32::MAX);
         // The controller values follow the host's automation, as CCs after this block's MIDI. Only the
         // V-Synth OS has them assigned (`controllers_assigned`), so a card OS gets none, and a V-Synth OS
         // that starts again gets all five values once its assignments are back.
         let assigned = self.audio.as_ref().is_some_and(AudioPort::controllers_assigned);
         let values = Controller::ALL.map(|c| u8::try_from(controller::param(&self.params, c).value()).unwrap_or(0));
         for bytes in self.controller_sender.follow(assigned, values) {
-            self.relay.push(0, bytes, 3);
+            self.late.push(0, bytes, 3, &mut self.relay);
         }
+        self.late.release(buffer.samples(), to_engine, &mut self.relay);
         if let Some(a) = self.audio.as_mut() {
             // A note while a state capture's pre-buffer is queued, or a held pre-buffer (see above): the
             // engine drops the pre-buffer now, so the note is stamped at the normal fill and heard on time.
@@ -682,7 +692,9 @@ impl<K: Kind> Plugin for Vxt<K> {
             let frame = a.consumed() + a.target_fill() as u64 + lead;
             let macros = [Controller::C1, Controller::C2, Controller::PadX, Controller::PadY];
             let macros = macros.map(|c| controller::param(&self.params, c).modulated_normalized_value());
-            self.params.xmod.send(xmod::Moment::new(frame, context.transport(), macros));
+            let macros = self.late.macros(macros);
+            let moment = xmod::Moment::new(frame, context.transport(), self.late.frames(), macros, offline);
+            self.params.xmod.send(moment);
         }
 
         #[cfg(feature = "profiling")]
@@ -701,6 +713,12 @@ impl<K: Kind> Plugin for Vxt<K> {
         let peak = input::fill_input(&mut self.in_scratch[..n], main, side, || {
             gain::to_gain(self.params.input_gain.smoothed.next())
         });
+        if peak.is_some() {
+            for frame in &mut self.in_scratch[..n] {
+                *frame = self.late.input.next(*frame, self.late.frames());
+            }
+        }
+        self.late.advance(samples);
         if let (true, Some(peak), Some(a)) = (ready, peak, self.audio.as_mut()) {
             // The loudest level fed, for a capture's pre-buffer: input in use holds it back (see
             // `SavedState::boost_hold`). A NaN counts as in use.
