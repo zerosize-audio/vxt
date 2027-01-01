@@ -121,9 +121,12 @@ fn an_open_field_gets_the_keys_and_the_host_gets_them_back() {
 
     shared.field_open.set(true);
     host.run(|| unsafe { GetFocus() } != host.0);
-    press(0x31, 0x02);
-    press(VK_RETURN, 0x1C);
-    assert_eq!(host.run(|| shared.keys.borrow().len() >= 2), 0, "the host sees no key of the field");
+    // One after the other: a posted key comes before the character of the key posted ahead of it, which
+    // a key from the keyboard never does.
+    for (typed, (vk, scan_code)) in [(0x31, 0x02), (VK_RETURN, 0x1C)].into_iter().enumerate() {
+        press(vk, scan_code);
+        assert_eq!(host.run(|| shared.keys.borrow().len() > typed), 0, "the host sees no key of the field");
+    }
     assert_eq!(*shared.keys.borrow(), ["1", "Enter"]);
 
     shared.field_open.set(false);
