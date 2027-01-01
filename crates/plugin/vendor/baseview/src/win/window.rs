@@ -50,6 +50,7 @@ use keyboard_types::Modifiers;
 use super::cursor::cursor_to_lpcwstr;
 use super::drop_target::DropTarget;
 use super::keyboard::KeyboardState;
+use super::typing;
 
 #[cfg(feature = "opengl")]
 use crate::gl::GlContext;
@@ -181,6 +182,7 @@ unsafe extern "system" fn wnd_proc(
 
         // NOTE: This is not handled in `wnd_proc_inner` because of the deferred task loop above
         if msg == WM_NCDESTROY {
+            typing::stop(hwnd);
             RevokeDragDrop(hwnd);
             unregister_wnd_class((*window_state_ptr).window_class);
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
@@ -884,6 +886,16 @@ impl Window<'_> {
         unsafe {
             SetFocus(self.state.hwnd);
         }
+    }
+
+    /// vxt-plugin (issue #15), see `super::typing`.
+    pub fn begin_typing(&mut self) {
+        unsafe { typing::begin(self.state.hwnd) }
+    }
+
+    /// vxt-plugin (issue #15), see `super::typing`.
+    pub fn end_typing(&mut self) {
+        unsafe { typing::end(self.state.hwnd) }
     }
 
     pub fn resize(&mut self, size: Size) {
