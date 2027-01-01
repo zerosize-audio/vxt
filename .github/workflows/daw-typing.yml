@@ -56,8 +56,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { format: VST3, reaper: "786", major: 7 }
-          - { format: CLAP, reaper: "786", major: 7 }
+          - { format: VST3, reaper: "786", major: 7, options: "--option=-newinst" }
+          - { format: CLAP, reaper: "786", major: 7, options: "--option=-newinst" }
           - { format: VST3, reaper: "599", major: 5 }
     runs-on: windows-latest
     timeout-minutes: 60
@@ -97,4 +97,4 @@ jobs:
           PYTHONUTF8: "1"
         run: |
           python .github/daw/typing_test.py --reaper "C:/Program Files/REAPER (x64)/reaper.exe" --package "$RUNNER_TEMP/VSYNTHXTv202.zip" \
-            --work "$RUNNER_TEMP/typing" --format ${{ matrix.format }} released=base new=new
+            --work "$RUNNER_TEMP/typing" --format ${{ matrix.format }} ${{ matrix.options }} released=base new=new

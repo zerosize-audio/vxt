@@ -107,7 +107,7 @@ class Session:
         home.mkdir()
         env = os.environ | {"VXT_DAW_JOB": str(job), "VXT_PACKAGE": str(args.package.resolve()), "APPDATA": str(home)}
         self.process = subprocess.Popen(
-            [args.reaper, "-newinst", "-nosplash", "-ignoreerrors", "-cfgfile", str(self.dir / "reaper/reaper.ini"), "-new", str(HERE / "typing.lua")], env=env)
+            [args.reaper, *args.option, "-nosplash", "-ignoreerrors", "-cfgfile", str(self.dir / "reaper/reaper.ini"), "-new", str(HERE / "typing.lua")], env=env)
 
     def events(self):
         path = self.dir / "events.txt"
@@ -122,6 +122,8 @@ class Session:
                 raise RuntimeError(events[-1])
             if len([e for e in events if e[0] == event]) >= count:
                 return
+            if not events and time.monotonic() > stop - seconds + 120:
+                raise RuntimeError("REAPER does not run the script")
             if self.process.poll() is not None:
                 raise RuntimeError(f"REAPER ended with {self.process.returncode}")
             self.dialogs()
@@ -192,7 +194,7 @@ class Session:
         return base64.b64decode(found[1]) if found else None
 
     def run(self):
-        self.wait("ready", 1100)
+        self.wait("ready", 800)
         time.sleep(2)
         for window in self.own():
             editors = [c for c in windows(user.EnumChildWindows, window) if class_of(c).startswith("Baseview")]
@@ -263,6 +265,7 @@ def main():
     parser.add_argument("--package", type=pathlib.Path, required=True)
     parser.add_argument("--work", type=pathlib.Path, required=True)
     parser.add_argument("--format", required=True)
+    parser.add_argument("--option", action="append", default=[], help="one more option for REAPER")
     parser.add_argument("versions", nargs="+")
     args = parser.parse_args()
     failed = False
@@ -273,7 +276,7 @@ def main():
             session.run()
         except Exception as error:  # pylint: disable=broad-except
             session.check("the session ran to its end", False, str(error))
-            print("  windows:", [(class_of(h), title_of(h)[:60]) for h in session.own()], [e for e in session.events() if e[0] != "state"][-5:])
+            print("  windows:", [(class_of(h), title_of(h)[:60], [title_of(c)[:300] for c in windows(user.EnumChildWindows, h)][:6]) for h in session.own()], [e for e in session.events() if e[0] != "state"][-5:])
         finally:
             session.process.kill()
             session.process.wait()

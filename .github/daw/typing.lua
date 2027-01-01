@@ -36,10 +36,16 @@ local function session()
   end
   if not output then error("no Output parameter") end
 
-  r.Main_OnCommand(1007, 0)
-  local start = r.time_precise()
+  wait(3) -- REAPER is still starting when it runs this
+  local start, told = r.time_precise(), 0
   while r.Track_GetPeakInfo(track, 0) < 0.03 do
-    if r.time_precise() - start > 900 then error("no sound after 900 s") end
+    local waited = r.time_precise() - start
+    if waited > 600 then error("no sound after 600 s") end
+    if playing() == 0 then r.Main_OnCommand(1007, 0) end
+    if waited > told then
+      log("waiting", playing() .. " at " .. r.GetPlayPosition() .. ", peak " .. r.Track_GetPeakInfo(track, 0))
+      told = told + 30
+    end
     coroutine.yield()
   end
   log("sound", r.time_precise() - start)
