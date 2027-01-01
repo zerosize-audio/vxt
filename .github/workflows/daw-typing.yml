@@ -21,6 +21,8 @@ defaults:
 env:
   BASE_TAG: v0.3.1
   OS_URL: https://static.roland.com/assets/media/zip/VSYNTHXTv202.zip
+  MESA_URL: https://github.com/pal1000/mesa-dist-win/releases/download/26.3.3/mesa3d-26.3.3-release-msvc.7z
+  MESA_SHA256: 13e1eac06eae95235d9fc539479e76249aae620073db2a9f3724c25a4d92f48c
   OS_SHA256: e994487fb12c5f96bce1eede9a545c9ff1702727d7eb70c0db94aa845baba32c
 
 jobs:
@@ -50,15 +52,17 @@ jobs:
           retention-days: 3
 
   typing:
-    name: ${{ matrix.format }} in REAPER ${{ matrix.reaper }}
+    name: ${{ matrix.format }} in REAPER ${{ matrix.reaper }}, graphics ${{ matrix.graphics }}
     needs: build
     strategy:
       fail-fast: false
       matrix:
         include:
-          - { format: VST3, reaper: "786", major: 7, options: "--option=-newinst" }
-          - { format: CLAP, reaper: "786", major: 7, options: "--option=-newinst" }
-          - { format: VST3, reaper: "599", major: 5 }
+          - { format: VST3, reaper: "786", major: 7, graphics: software }
+          - { format: CLAP, reaper: "786", major: 7, graphics: software }
+          - { format: VST3, reaper: "599", major: 5, graphics: software, options: --startup-script }
+          # No OpenGL driver, as a virtual machine or a remote desktop can have.
+          - { format: VST3, reaper: "786", major: 7, graphics: none }
     runs-on: windows-latest
     timeout-minutes: 60
     steps:
@@ -92,6 +96,16 @@ jobs:
           curl.exe -fsSL --retry 3 -o "$env:RUNNER_TEMP\reaper.exe" "https://www.reaper.fm/files/${{ matrix.major }}.x/reaper${{ matrix.reaper }}_x64-install.exe"
           Start-Process -Wait "$env:RUNNER_TEMP\reaper.exe" -ArgumentList '/S'
           Test-Path "C:/Program Files/REAPER (x64)/reaper.exe"
+      # The machine has no graphics card, so REAPER gets Mesa's software OpenGL.
+      - name: Software OpenGL
+        if: matrix.graphics == 'software'
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          curl -fsSL --retry 3 -o mesa.7z "$MESA_URL"
+          echo "$MESA_SHA256 *mesa.7z" | sha256sum -c --quiet
+          7z x -y -omesa mesa.7z x64 > /dev/null
+          cp mesa/x64/opengl32.dll mesa/x64/libgallium_wgl.dll "C:/Program Files/REAPER (x64)/"
       - name: Type
         env:
           PYTHONUTF8: "1"

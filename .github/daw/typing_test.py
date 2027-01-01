@@ -14,6 +14,7 @@ import json
 import os
 import pathlib
 import re
+import shutil
 import subprocess
 import sys
 import time
@@ -74,8 +75,8 @@ def class_of(hwnd):
 
 
 def title_of(hwnd):
-    text = ctypes.create_unicode_buffer(200)
-    user.GetWindowTextW(hwnd, text, 200)
+    text = ctypes.create_unicode_buffer(4000)
+    user.SendMessageTimeoutW(hwnd, 0x000D, 4000, text, 2, 500, None)
     return text.value
 
 
@@ -105,9 +106,14 @@ class Session:
         job.write_text(f"return {{ out = {json.dumps(self.dir.as_posix())}, fx = {json.dumps(name)} }}\n", encoding="utf-8")
         home = self.dir / "home"
         home.mkdir()
-        env = os.environ | {"VXT_DAW_JOB": str(job), "VXT_PACKAGE": str(args.package.resolve()), "APPDATA": str(home)}
+        env = os.environ | {"VXT_DAW_JOB": str(job), "VXT_PACKAGE": str(args.package.resolve()), "APPDATA": str(home), "NIH_LOG": str(self.dir / "plugin.log")}
+        script = ["-newinst", "-ignoreerrors", str(HERE / "typing.lua")]
+        if args.startup_script:
+            (self.dir / "reaper/Scripts").mkdir()
+            shutil.copy(HERE / "typing.lua", self.dir / "reaper/Scripts/__startup.lua")
+            script = []
         self.process = subprocess.Popen(
-            [args.reaper, *args.option, "-nosplash", "-ignoreerrors", "-cfgfile", str(self.dir / "reaper/reaper.ini"), "-new", str(HERE / "typing.lua")], env=env)
+            [args.reaper, "-nosplash", "-cfgfile", str(self.dir / "reaper/reaper.ini"), "-new", *script], env=env)
 
     def events(self):
         path = self.dir / "events.txt"
@@ -265,7 +271,7 @@ def main():
     parser.add_argument("--package", type=pathlib.Path, required=True)
     parser.add_argument("--work", type=pathlib.Path, required=True)
     parser.add_argument("--format", required=True)
-    parser.add_argument("--option", action="append", default=[], help="one more option for REAPER")
+    parser.add_argument("--startup-script", action="store_true", help="for REAPER 5, which takes no script on its command line")
     parser.add_argument("versions", nargs="+")
     args = parser.parse_args()
     failed = False
@@ -276,7 +282,11 @@ def main():
             session.run()
         except Exception as error:  # pylint: disable=broad-except
             session.check("the session ran to its end", False, str(error))
-            print("  windows:", [(class_of(h), title_of(h)[:60], [title_of(c)[:300] for c in windows(user.EnumChildWindows, h)][:6]) for h in session.own()], [e for e in session.events() if e[0] != "state"][-5:])
+            print("  windows:", [(class_of(h), title_of(h)[:60], [title_of(c) for c in windows(user.EnumChildWindows, h)][:6]) for h in session.own()], [e for e in session.events() if e[0] != "state"][-5:])
+            log = session.dir / "plugin.log"
+            for line in log.read_text(errors="replace").splitlines() if log.exists() else []:
+                if "panicked" in line:
+                    print("  plugin:", line[:300])
         finally:
             session.process.kill()
             session.process.wait()
