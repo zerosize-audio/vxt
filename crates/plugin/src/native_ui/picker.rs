@@ -14,6 +14,7 @@ use nih_plug_egui::egui::{self, Align2, CornerRadius, Pos2, Rect, Sense, Stroke,
 use vxt_engine::synth_state::{ANALOG_WAVES, CHORUS_TYPES, COSM_TYPES, MFX_TYPES, MatrixField, REVERB_TYPES, SynthCatalog};
 use zerosize_ui::{Icon, Type, metrics};
 
+use super::kit;
 use super::page_fx::{self, Field, Fx};
 use super::page_patches;
 use super::page_matrix::{self, Section};
@@ -141,15 +142,7 @@ fn list_layer(ui: &mut egui::Ui, body_rect: Rect, list: &List<'_>, search: &mut 
     let search_r = Rect::from_min_size(Pos2::new(modal.left() + PAD, hdr.bottom() + GAP), Vec2::new(modal.width() - 2.0 * PAD, metrics::FIELD_H));
     ui.painter().rect_filled(search_r, CornerRadius::same(2), theme::TELEMETRY);
     ui.painter().rect_stroke(search_r, CornerRadius::same(2), Stroke::new(1.0_f32, theme::HAIRLINE), StrokeKind::Inside);
-    let mut s_ui = ui.new_child(egui::UiBuilder::new().max_rect(search_r.shrink2(Vec2::new(PAD, metrics::SPACE_2))));
-    s_ui.add(
-        egui::TextEdit::singleline(search)
-            .frame(egui::Frame::NONE)
-            .font(Type::VALUE_SM.font())
-            .hint_text("Filter…")
-            .text_color(theme::INK)
-            .desired_width(search_r.width() - 2.0 * PAD),
-    );
+    kit::search_text(ui, search_r.shrink2(Vec2::new(PAD, 0.0)), search, "Filter…");
 
     let q = search.trim().to_ascii_lowercase();
     let mut list_r = Rect::from_min_max(Pos2::new(modal.left() + PAD, search_r.bottom() + GAP), Pos2::new(modal.right() - PAD, modal.bottom() - PAD));

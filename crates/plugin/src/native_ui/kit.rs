@@ -637,9 +637,26 @@ pub fn fit_name(painter: &Painter, text: &str, max_w: f32, max: f32, min: f32) -
     (shown, size)
 }
 
+/// The text of a search field, centred vertically in `r`, with `hint` while it is empty. The caller draws
+/// the box around it.
+pub(super) fn search_text(ui: &mut egui::Ui, r: Rect, text: &mut String, hint: &str) {
+    let mut field = ui.new_child(egui::UiBuilder::new().max_rect(r));
+    field.add(
+        egui::TextEdit::singleline(text)
+            .frame(egui::Frame::NONE)
+            .font(Type::VALUE_SM.font())
+            .hint_text(hint)
+            .text_color(theme::INK)
+            .align(Align2::LEFT_CENTER)
+            .min_size(r.size())
+            .desired_width(r.width()),
+    );
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::native_ui::typed::harness::{self, texts_at};
     use nih_plug_egui::egui::{CentralPanel, Key, Modifiers, PointerButton, RawInput};
 
     fn env(a: u8, d: u8, s: u8, r: u8) -> EnvState {
@@ -952,5 +969,18 @@ mod tests {
                 assert_eq!(nav_line(ui, "test_nav", rect, &["HOME", "PATCHES", "OSC"], 0), None);
             });
         }).drop_without_applying_deltas();
+    }
+
+    /// The hint and the typed text both sit at the middle of a search field.
+    #[test]
+    fn a_search_fields_text_is_centred_vertically() {
+        let r = Rect::from_min_size(Pos2::new(20.0, 20.0), Vec2::new(300.0, 40.0));
+        for (typed, shown) in [("", "SEARCH PATCHES"), ("BASS 1", "BASS 1")] {
+            let mut s = harness::Screen::new();
+            let mut text = typed.to_owned();
+            let ((), out) = s.frame_output(Vec::new(), Modifiers::NONE, |ui| search_text(ui, r, &mut text, "SEARCH PATCHES"));
+            let at = texts_at(&out).into_iter().find(|(t, _)| t == shown).expect("the field's text").1;
+            assert!((at.y - r.center().y).abs() <= 1.0, "{shown} is centred at {}, the field at {}", at.y, r.center().y);
+        }
     }
 }

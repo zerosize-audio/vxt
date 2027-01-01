@@ -258,15 +258,8 @@ fn matches_query(catalog: Option<&SynthCatalog>, patch: u16, query: &str) -> boo
 fn draw_search(ui: &mut egui::Ui, r: Rect, state: &mut NativeUiState) {
     ui.painter().rect_stroke(r, CornerRadius::same(2), Stroke::new(1.0_f32, theme::HAIRLINE_HI), StrokeKind::Inside);
     let clear_w = if state.patch_search.is_empty() { 0.0 } else { BUTTON_H * 0.6 };
-    let mut field = ui.new_child(egui::UiBuilder::new().max_rect(r.shrink2(Vec2::new(SPACE_4 * 0.75, SPACE_4 * 0.5))));
-    field.add(
-        egui::TextEdit::singleline(&mut state.patch_search)
-            .frame(egui::Frame::NONE)
-            .font(Type::VALUE_SM.font())
-            .hint_text("SEARCH PATCHES")
-            .text_color(theme::INK)
-            .desired_width(r.width() - SPACE_4 * 1.5 - clear_w),
-    );
+    let text = Rect::from_min_max(Pos2::new(r.left() + SPACE_4 * 0.75, r.top()), Pos2::new(r.right() - SPACE_4 * 0.75 - clear_w, r.bottom()));
+    kit::search_text(ui, text, &mut state.patch_search, "SEARCH PATCHES");
     if !state.patch_search.is_empty() {
         let clear = Rect::from_min_max(Pos2::new(r.right() - BUTTON_H * 0.6, r.top()), r.max);
         let resp = ui.interact(clear, ui.scope_id().with("patch_clear"), Sense::click());
