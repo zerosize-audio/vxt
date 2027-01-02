@@ -589,9 +589,9 @@ const PAGE_TOP: f32 = zerosize_ui::metrics::SPACE_10;
 /// Height of the sub-selector row above OSC and FILTER pages.
 const SELECTOR_H: f32 = 48.0;
 /// Gap between status line items: the kit's `SPACE_6`.
-const STATUS_GAP: f32 = SPACE_6;
+pub(crate) const STATUS_GAP: f32 = SPACE_6;
 /// Gap between a status-line caption and the value or control after it.
-const CAPTION_GAP: f32 = SPACE_3;
+pub(crate) const CAPTION_GAP: f32 = SPACE_3;
 /// Height of a status-line value's box, for the typed field and the hover.
 const STATUS_TEXT_H: f32 = 24.0;
 /// Width of a stepper's chevron hit area.

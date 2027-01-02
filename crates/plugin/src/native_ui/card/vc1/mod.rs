@@ -1,8 +1,8 @@
 //! The VC-1 (D-50) card's native HD editor.
 //!
 //! Pages: HOME, PATCHES (the card's 64 stored names; a click loads one), TONE (the common block of
-//! the selected tone), WG (the selected partial's wave), TVF, TVA and COMMON (the patch-level
-//! parameters). The status line selects the tone and partial the pages edit. Parameters are
+//! the selected tone), WG (its partials' waves), TVF, TVA and COMMON (the patch-level parameters).
+//! The status line selects the tone the pages edit; WG, TVF and TVA show both its partials. Parameters are
 //! described once in [`params`]; the pages only place them.
 
 mod page_env;
@@ -35,7 +35,7 @@ pub struct View {
     pub page: usize,
     /// The tone the TONE, WG, TVF and TVA pages edit: 0 upper, 1 lower.
     pub tone: usize,
-    /// The partial the WG page edits: 0 partial 1, 1 partial 2.
+    /// The partial the WG page's PCM wave list is open for: 0 partial 1, 1 partial 2.
     pub partial: usize,
     /// The TONE page's sub-page: 0 P-ENV, 1 LFO, 2 EQ and CHORUS.
     pub tone_sub: usize,
@@ -89,10 +89,9 @@ pub fn draw(ui: &mut egui::Ui, screen: Rect, st: &mut CardUiState, actions: &mut
     }
 }
 
-/// Status line: `TONE U L`, `PARTIAL 1 2`, the key mode as a readout and the system keys at the right end.
+/// Status line: `TONE U L`, the key mode as a readout and the system keys at the right end.
 fn draw_status(ui: &mut egui::Ui, rect: Rect, st: &mut CardUiState, actions: &mut Vec<NativeAction>) {
     let painter = ui.painter().clone();
-    painter.line_segment([rect.left_bottom(), rect.right_bottom()], Stroke::new(1.0_f32, theme::HAIRLINE));
     let cy = rect.center().y;
     let mut x = rect.left() + super::BODY_MARGIN;
 
@@ -102,15 +101,7 @@ fn draw_status(ui: &mut egui::Ui, rect: Rect, st: &mut CardUiState, actions: &mu
     if let Some(i) = kit::segment(ui, "vc1_tone", Pos2::new(seg_x, cy), &opts, st.vc1.tone, zerosize_ui::Type::SEGMENT) {
         st.vc1.tone = i;
     }
-    x = seg_x + kit::segment_width(&painter, &opts, zerosize_ui::Type::SEGMENT) + super::STATUS_GAP * 2.0;
-
-    let cap = super::caption_at(&painter, Pos2::new(x, cy), Align2::LEFT_CENTER, "PARTIAL", theme::INK_SEC);
-    let opts = ["1", "2"];
-    let seg_x = x + cap + super::CAPTION_GAP;
-    if let Some(i) = kit::segment(ui, "vc1_partial", Pos2::new(seg_x, cy), &opts, st.vc1.partial, zerosize_ui::Type::SEGMENT) {
-        st.vc1.partial = i;
-    }
-    x = seg_x + kit::segment_width(&painter, &opts, zerosize_ui::Type::SEGMENT) + super::STATUS_GAP * 2.0;
+    x = seg_x + kit::segment_width(&painter, &opts, zerosize_ui::Type::SEGMENT) + super::STATUS_GAP;
 
     let key = usize::from(st.value(&params::K_KEY_MODE.at(params::PATCH_BASE)));
     let cap = super::caption_at(&painter, Pos2::new(x, cy), Align2::LEFT_CENTER, "KEY", theme::INK_SEC);
@@ -120,10 +111,46 @@ fn draw_status(ui: &mut egui::Ui, rect: Rect, st: &mut CardUiState, actions: &mu
     super::system_keys(ui, rect, st, actions);
 }
 
-/// The partial base of the selected tone and partial.
-#[must_use]
-pub(crate) fn selected_partial(st: &CardUiState) -> usize {
-    params::partial_base(st.vc1.tone, st.vc1.partial)
+/// Space between the two partials' halves of a page.
+const HALVES_GAP: f32 = 56.0;
+/// Height of a half's header (the PARTIAL switch and the space below it).
+const HALF_HEADER: f32 = 52.0;
+/// Width and height of the PARTIAL switch.
+const SWITCH: Vec2 = Vec2::new(148.0, 36.0);
+
+/// The half of `content` that partial `k` of the selected tone is edited in: partial 1 left, 2 right.
+pub(crate) fn half(content: Rect, k: usize) -> Rect {
+    let w = (content.width() - HALVES_GAP) / 2.0;
+    Rect::from_min_size(Pos2::new(content.left() + (w + HALVES_GAP) * k as f32, content.top()), Vec2::new(w, content.height()))
+}
+
+/// The rect of partial `k`'s switch, at the top left of its half.
+pub(crate) fn switch_rect(content: Rect, k: usize) -> Rect {
+    Rect::from_min_size(half(content, k).min, SWITCH)
+}
+
+/// Both partials of the selected tone side by side: in each half the PARTIAL switch, lit while that partial
+/// sounds, and under it what `draw` puts there for the partial at the base it is given.
+pub(crate) fn both_partials(
+    ui: &mut egui::Ui,
+    content: Rect,
+    st: &mut CardUiState,
+    actions: &mut Vec<NativeAction>,
+    mut draw: impl FnMut(&mut egui::Ui, Rect, &mut CardUiState, &mut Vec<NativeAction>, usize),
+) {
+    let x = content.center().x;
+    ui.painter().line_segment([Pos2::new(x, content.top()), Pos2::new(x, content.bottom() - 24.0)], Stroke::new(1.0_f32, theme::HAIRLINE));
+    let tone = st.vc1.tone;
+    for (k, label) in ["PARTIAL 1", "PARTIAL 2"].into_iter().enumerate() {
+        ui.push_id(("vc1_partial", k), |ui| {
+            if kit::toggle(ui, "vc1_sounds", switch_rect(content, k), label, page_home::partial_sounds(st, tone, k)) {
+                page_home::toggle_partial(st, actions, tone, k);
+            }
+            let mut rect = half(content, k);
+            rect.min.y += HALF_HEADER;
+            draw(ui, rect, st, actions, k);
+        });
+    }
 }
 
 /// A caption on a page, left-aligned on `at`.
@@ -204,6 +231,24 @@ mod tests {
         st.local[384 + 0x1E] = 4;
         st.local[128 + 0x2E] = 3;
         st.local[320 + 0x2E] = 3;
+        // The partials differ: wave, pitch, pulse width and the envelopes.
+        for (k, v) in [(0usize, [36u8, 50, 11, 1, 0, 2, 1, 40, 62, 9, 0, 24, 7]), (1, [48, 56, 11, 1, 1, 2, 0, 75, 35, 7, 2, 40, 10])] {
+            let b = params::partial_base(0, k);
+            st.local[b..b + 13].copy_from_slice(&v);
+        }
+        for (k, cut, res, t, l) in [(0usize, 64u8, 12u8, [8u8, 30, 45, 50, 60], [100u8, 72, 55, 48]), (1, 82, 4, [55, 20, 35, 40, 75], [70, 100, 64, 60])] {
+            let b = params::partial_base(0, k);
+            st.local[b + 0x0D] = cut;
+            st.local[b + 0x0E] = res;
+            st.local[b + 0x0F..b + 0x16].copy_from_slice(&[9, 24, 7, 62, 35, 1, 2]);
+            st.local[b + 0x20..b + 0x27].copy_from_slice(&[0, 12, 9, cut + 8, 70, 30, 6]);
+            st.local[b + 0x31..b + 0x36].copy_from_slice(&[2, 1, 2, 8, 7]);
+            for at in [0x16, 0x27] {
+                st.local[b + at..b + at + 5].copy_from_slice(&t);
+                st.local[b + at + 5..b + at + 9].copy_from_slice(&l);
+                st.local[b + at + 9] = 0;
+            }
+        }
         st
     }
 
@@ -224,17 +269,18 @@ mod tests {
         let mut st = sample();
         st.names = Some(sample_names(Model::Vc1));
         // (file name, page, tone, partial, structure raw for the upper and lower tones)
-        let cases: [(&str, usize, usize, usize, Option<u8>); 11] = [
+        let cases: [(&str, usize, usize, usize, Option<u8>); 12] = [
             ("vc1_home.png", 0, 0, 0, None),
             ("vc1_patches.png", 1, 0, 0, None),
             ("vc1_tone_penv.png", 2, 0, 0, None),
             ("vc1_tone_lfo.png", 2, 0, 0, None),
             ("vc1_tone_eq.png", 2, 0, 0, None),
             ("vc1_wg_synth.png", 3, 0, 1, Some(1)),
+            ("vc1_wg_both_pcm.png", 3, 0, 0, Some(5)),
             ("vc1_wg_pcm.png", 3, 0, 0, Some(2)),
             ("vc1_wg_pcm_list.png", 3, 0, 0, Some(2)),
             ("vc1_tvf.png", 4, 0, 1, None),
-            ("vc1_tva_lower.png", 5, 1, 1, None),
+            ("vc1_tva.png", 5, 0, 1, None),
             ("vc1_common.png", 6, 0, 0, None),
         ];
         for (file, page, tone, partial, structure) in cases {

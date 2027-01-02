@@ -19,7 +19,7 @@ Each release's notes. The section of a version also goes into its GitHub release
 - The PCM wave list is in groups, and a click on a group's word goes to it.
 - D-50: PCM waves show their names, and a click opens a list of all 128.
 - D-50: the WG page draws the PCM wave.
-- D-50: the WG page has switches that turn each partial on and off.
+- D-50: the WG, TVF and TVA pages show both partials of a tone side by side, each with a switch that turns it on and off.
 - MAP in the status line shows all 16 zones on one keyboard; a click selects a zone, and a click on a wave's name opens the list of waves.
 - The PATCHES page saves the patch you are editing into any slot under a name, for the V-Synth and the D-50, and a V-Synth patch into any category.
 - The PATCHES page can show one category at a time.
