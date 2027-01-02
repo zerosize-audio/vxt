@@ -290,11 +290,10 @@ pub struct Wrapper<P: ClapPlugin> {
     /// [`on_main_thread()`][Self::on_main_thread()] on the main thread, and then continue to pop
     /// tasks off this queue there until it is empty.
     tasks: ArrayQueue<Task<P>>,
-    /// The ID of the main thread. In practice this is the ID of the thread that created this
-    /// object. If the host supports the thread check extension (and
-    /// [`host_thread_check`][Self::host_thread_check] thus contains a value), then that extension
-    /// is used instead.
-    main_thread_id: ThreadId,
+    /// The ID of the main thread: the one that created this object, and then the one that opened the
+    /// editor last. Patched as in the UI kit: it counts also if the host supports the thread
+    /// check extension, see [`is_main_thread()`][EventLoop::is_main_thread()].
+    main_thread_id: AtomicCell<ThreadId>,
     /// A background thread for running tasks independently from the host'main GUI thread. Useful
     /// for longer, blocking tasks. Initialized later as it needs a reference to the wrapper.
     background_thread: AtomicRefCell<Option<BackgroundThread<Task<P>, Self>>>,
@@ -387,15 +386,20 @@ impl<P: ClapPlugin> EventLoop<Task<P>, Wrapper<P>> for Wrapper<P> {
     }
 
     fn is_main_thread(&self) -> bool {
-        // If the host supports the thread check interface then we'll use that, otherwise we'll
-        // check if this is the same thread as the one that created the plugin instance.
+        // Patched as in the UI kit: a host may call any thread the main one, for instance while
+        // it loads a project on another. The editor panics on a thread that is not its own, and that
+        // ends the host. So the host can only say no here. What does not run at once waits for
+        // `on_main_thread()`.
+        // FIXME: `thread::current()` may allocate the first time it's called, is there a safe
+        //        non-allocating version of this without using huge OS-specific libraries?
+        if permit_alloc(|| thread::current().id()) != self.main_thread_id.load() {
+            return false;
+        }
         match &*self.host_thread_check.borrow() {
             Some(thread_check) => {
                 unsafe_clap_call! { thread_check=>is_main_thread(&*self.host_callback) }
             }
-            // FIXME: `thread::current()` may allocate the first time it's called, is there a safe
-            //        non-allocating version of this without using huge OS-specific libraries?
-            None => permit_alloc(|| thread::current().id() == self.main_thread_id),
+            None => true,
         }
     }
 }
@@ -766,7 +770,7 @@ impl<P: ClapPlugin> Wrapper<P> {
             ),
 
             tasks: ArrayQueue::new(TASK_QUEUE_CAPACITY),
-            main_thread_id: thread::current().id(),
+            main_thread_id: AtomicCell::new(thread::current().id()),
             // Initialized later as it needs a reference to the wrapper for the executor
             background_thread: AtomicRefCell::new(None),
         };
@@ -2699,6 +2703,9 @@ impl<P: ClapPlugin> Wrapper<P> {
 
         let result = {
             if wrapper.editor_window.borrow().is_none() {
+                // Patched as in the UI kit: the editor can only be used on this thread.
+                wrapper.main_thread_id.store(thread::current().id());
+
                 use std::error::Error;
 
                 use nice_plug_core::editor::{

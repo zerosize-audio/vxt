@@ -234,3 +234,6 @@ Changed for VXT:
   gone. That panicked, which ended the host. A window that fails while it gets its parent is no longer reported as
   closed too: the host has the answer already.
 - `IPlugView::onKeyDown()` and `onKeyUp()` offer each key with its character to `EditorHandle::on_key_from_host()` first.
+- In CLAP, what concerns the editor only runs at once on the editor's own thread, and otherwise waits for
+  `on_main_thread()`. A host that loaded a state on another thread, and called that the main one, ended when the editor
+  was open. As in the `nice-plug/` of the UI kit.
