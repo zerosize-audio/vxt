@@ -414,6 +414,16 @@ impl<K: Kind> Vxt<K> {
         }
     }
 
+    /// Lock once, off the audio thread, each mutex that the audio thread tries: on macOS a mutex
+    /// allocates on its first use, which must not happen in a block.
+    fn warm_locks(&mut self) {
+        if let Ok(setting) = self.params.daw_sync.lock() {
+            self.daw_sync = setting.as_str() != "off";
+        }
+        self.hub.warm_handoff();
+        self.params.xmod.warm();
+    }
+
     /// Take the clock messages from index `from` on that are due at or before block frame `until`.
     /// Returns the index of the first one left.
     fn relay_clock(&mut self, from: usize, until: u32) -> usize {
@@ -586,6 +596,7 @@ impl<K: Kind> Plugin for Vxt<K> {
         let format = xmod::Seat::format(self.sample_rate, max_block);
         self.late.wait = self.params.xmod.prepare(zerosize_xmod_link::studio, format);
         self.late.follow();
+        self.warm_locks();
         self.start_engine();
         self.hub.start_refresher();
         #[cfg(feature = "profiling")]
@@ -830,6 +841,21 @@ mod tests {
     use super::*;
     use nice_plug::params::persist::PersistentField;
     use std::sync::atomic::Ordering;
+
+    /// The locks a block takes are warm by then, so taking them allocates nothing.
+    #[test]
+    fn the_first_block_takes_its_locks_without_allocating() {
+        let mut plugin = VxtEmulator::default();
+        plugin.warm_locks();
+        let transport = Transport::new(48_000.0);
+        let at = std::time::Instant::now();
+        let moment = xmod::Moment::new(0, &transport, 512, [0.0; 4], false);
+        nice_assert_no_alloc::assert_no_alloc(|| {
+            plugin.take_new_port();
+            plugin.prepare_clock(&transport, 512, at);
+            plugin.params.xmod.send(moment);
+        });
+    }
 
     /// A block skips the boost when a note-on came in it or the pre-buffer is held back.
     #[test]

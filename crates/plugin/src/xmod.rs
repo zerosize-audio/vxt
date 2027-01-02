@@ -339,6 +339,11 @@ impl Seat {
         panel.map(|panel| panel.wait(&format)).unwrap_or_default()
     }
 
+    /// Lock the block's position once before the audio thread does (see `Vxt::warm_locks`).
+    pub(crate) fn warm(&self) {
+        drop(self.0.moment.lock());
+    }
+
     /// Tells the worker where the song is (audio thread).
     pub fn send(&self, moment: Moment) {
         // The next buffer brings another one.

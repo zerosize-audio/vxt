@@ -1336,6 +1336,11 @@ impl Hub {
         self.slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
+    /// Lock the handoff once before the audio thread does (see `Vxt::warm_locks`).
+    pub(crate) fn warm_handoff(&self) {
+        drop(self.lock_handoff());
+    }
+
     fn lock_handoff(&self) -> MutexGuard<'_, Handoff> {
         self.handoff.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
     }
