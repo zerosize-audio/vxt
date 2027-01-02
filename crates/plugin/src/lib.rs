@@ -45,7 +45,7 @@ mod card_work;
 mod clap_bus_tests;
 pub mod window_scale;
 #[cfg(all(test, windows))]
-mod windows_typing_tests;
+mod windows_window_tests;
 
 use std::marker::PhantomData;
 use std::sync::atomic::AtomicBool;

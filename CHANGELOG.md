@@ -47,6 +47,7 @@ Each release's notes. The section of a version also goes into its GitHub release
 - An export started while a project loads waits for the synth.
 - Linux: the editor takes the keyboard when a text field opens.
 - Windows: typing a value, a name or a search works in the DAW, and its shortcuts work again when the field closes.
+- Windows: on a computer without an OpenGL 3.2 graphics driver, the editor's window says so and the DAW no longer crashes.
 - Linux: a plain click is no longer taken for an Alt-click.
 
 ## 0.3.1
