@@ -37,7 +37,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-use nih_plug::params::persist::PersistentField;
+use nice_plug::params::persist::PersistentField;
 use vxt_engine::card_sysex::Model;
 use vxt_engine::card_tables;
 use vxt_engine::disk::DiskError;
@@ -1678,7 +1678,7 @@ mod firmware {
     use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
 
-    use nih_plug::params::persist::PersistentField;
+    use nice_plug::params::persist::PersistentField;
     use vxt_engine::card_sysex::{self as cs, Model};
     use vxt_engine::card_tables::{Selected, sysex_patch_entry};
     use vxt_engine::disk::AudioFile;

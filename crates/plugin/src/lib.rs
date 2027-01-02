@@ -43,7 +43,14 @@ pub mod xmod;
 mod card_work;
 #[cfg(test)]
 mod clap_bus_tests;
+#[cfg(test)]
+mod clap_gui_tests;
 pub mod window_scale;
+mod editor_state;
+mod host_keys;
+mod host_window;
+#[cfg(windows)]
+mod no_opengl;
 #[cfg(all(test, windows))]
 mod windows_window_tests;
 
@@ -51,8 +58,8 @@ use std::marker::PhantomData;
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 
-use nih_plug::prelude::*;
-use nih_plug_egui::{create_egui_editor, EguiState};
+use nice_plug::prelude::*;
+use crate::editor_state::EditorState;
 use vxt_engine::controllers::Controller;
 use vxt_engine::{AudioPort, CardMode, HostResampler, InputResampler, ENGINE_RATE};
 
@@ -81,16 +88,14 @@ pub fn default_editor_size() -> (u32, u32) {
 /// Keep the editor's saved size when it is the design's shape at a scale in range, and set it to
 /// the design at `fallback_scale` otherwise: a size of another shape (an older build's) must not
 /// reach the host or the window. Never blocks, and runs off the audio thread.
-pub fn pin_editor_size(state: &Arc<EguiState>, fallback_scale: f32) {
+pub fn pin_editor_size(state: &Arc<EditorState>, fallback_scale: f32) {
     let design = editor_size();
     let scale = window_scale::scale_of(state.size(), design).unwrap_or(fallback_scale);
     let (width, height) = window_scale::scaled_size(design, scale);
     if state.size() == (width, height) {
         return;
     }
-    if let Some(fixed) = Arc::into_inner(EguiState::from_size(width, height)) {
-        <Arc<EguiState> as nih_plug::params::persist::PersistentField<'_, EguiState>>::set(state, fixed);
-    }
+    state.set_size((width, height));
 }
 
 /// [`pin_editor_size`] for `params`, with the global scale this instance started from (see
@@ -212,7 +217,7 @@ pub struct VxtParams {
     /// builds (760 x 700, 760 x 600) and is no longer read. The size is pinned to the editor's
     /// design shape whatever is loaded (see [`pin_editor_size`] and [`editor_size`]).
     #[persist = "editor-state-v2"]
-    pub editor_state: Arc<EguiState>,
+    pub editor_state: Arc<EditorState>,
     /// The emulator's state as a delta against the cached boot snapshot (base64). See `state`.
     #[persist = "machine-state"]
     pub machine_state: state::MachineState,
@@ -240,7 +245,7 @@ pub struct VxtParams {
 /// and which stalls the engine thread.
 ///
 /// A release build logs nothing at all, and no environment variable turns it on: the level is off,
-/// which also silences nih-plug's logger and the vendored UI's `log` calls.
+/// and nice-plug's logger is not set up (see `Plugin::setup_logger`).
 fn quiet_logging() {
     if !cfg!(any(debug_assertions, feature = "profiling")) {
         log::set_max_level(log::LevelFilter::Off);
@@ -286,7 +291,7 @@ impl<K: Kind> Vxt<K> {
                 pc_card: state::PcCardField::new(Arc::clone(&hub)),
                 editor_state: {
                     let (width, height) = window_scale::scaled_size(editor_size(), start.scale);
-                    EguiState::from_size(width, height)
+                    EditorState::from_size(width, height)
                 },
                 machine_state: state::MachineState::new(Arc::clone(&hub)),
                 preset: preset::PresetField::new(Arc::clone(&hub)),
@@ -411,6 +416,16 @@ impl<K: Kind> Vxt<K> {
         }
     }
 
+    /// Lock once, off the audio thread, each mutex that the audio thread tries: on macOS a mutex
+    /// allocates on its first use, which must not happen in a block.
+    fn warm_locks(&mut self) {
+        if let Ok(setting) = self.params.daw_sync.lock() {
+            self.daw_sync = setting.as_str() != "off";
+        }
+        self.hub.warm_handoff();
+        self.params.xmod.warm();
+    }
+
     /// Take the clock messages from index `from` on that are due at or before block frame `until`.
     /// Returns the index of the first one left.
     fn relay_clock(&mut self, from: usize, until: u32) -> usize {
@@ -443,7 +458,7 @@ impl<K: Kind> Vxt<K> {
             Some(package) => self.hub.ensure_package_and_card(&package, card),
             None => {
                 if cfg!(any(debug_assertions, feature = "profiling")) {
-                    nih_log!("VXT Emulator: no package configured (set {} or config.txt)", config::PACKAGE_ENV);
+                    nice_log!("VXT Emulator: no package configured (set {} or config.txt)", config::PACKAGE_ENV);
                 }
             }
         }
@@ -492,21 +507,19 @@ impl<K: Kind> Plugin for Vxt<K> {
 
     type SysExMessage = ();
     type BackgroundTask = ();
+    type Editor = host_window::HostWindow;
 
     fn params(&self) -> Arc<dyn Params> {
         self.params.clone()
     }
 
-    fn editor(&mut self, _async_executor: AsyncExecutor<Self>) -> Option<Box<dyn Editor>> {
-        pin_persisted_editor_size(&self.params);
-        let state = editor::State::new(Arc::clone(&self.hub), Arc::clone(&self.params));
-        let inner = create_egui_editor(
-            Arc::clone(&self.params.editor_state),
-            state,
-            editor::build,
-            editor::update,
-        )?;
-        Some(Box::new(editor::Monitor::new(inner, Arc::clone(&self.hub), Arc::clone(&self.params))))
+    /// Release builds log nothing. The others log warnings, as [`quiet_logging`] has it.
+    fn setup_logger() -> Option<bool> {
+        (!cfg!(any(debug_assertions, feature = "profiling"))).then_some(false)
+    }
+
+    fn editor(&mut self, _async_executor: AsyncExecutor<Self>) -> Option<Self::Editor> {
+        Some(host_window::HostWindow::new(Arc::clone(&self.hub), Arc::clone(&self.params)))
     }
 
     /// The host moved the transport without playing it (or restarted processing): the next playing
@@ -532,11 +545,11 @@ impl<K: Kind> Plugin for Vxt<K> {
         clippy::cast_precision_loss,
         reason = "frame counts and latencies are a few thousand frames"
     )]
-    fn initialize(
+    fn activate(
         &mut self,
         audio_io_layout: &AudioIOLayout,
         buffer_config: &BufferConfig,
-        context: &mut impl InitContext<Self>,
+        context: &mut impl ActivateContext<Self>,
     ) -> bool {
         self.has_main_input = audio_io_layout.main_input_channels.is_some();
         self.sample_rate = f64::from(buffer_config.sample_rate);
@@ -553,7 +566,7 @@ impl<K: Kind> Plugin for Vxt<K> {
                 Ok(r) => Some(r),
                 Err(e) => {
                     if cfg!(any(debug_assertions, feature = "profiling")) {
-                        nih_error!("VXT Emulator: cannot build the sample-rate converter: {e}");
+                        nice_error!("VXT Emulator: cannot build the sample-rate converter: {e}");
                     }
                     return false;
                 }
@@ -566,7 +579,7 @@ impl<K: Kind> Plugin for Vxt<K> {
                 Ok(r) => Some(r),
                 Err(e) => {
                     if cfg!(any(debug_assertions, feature = "profiling")) {
-                        nih_error!("VXT Emulator: cannot build the input sample-rate converter: {e}");
+                        nice_error!("VXT Emulator: cannot build the input sample-rate converter: {e}");
                     }
                     return false;
                 }
@@ -585,6 +598,7 @@ impl<K: Kind> Plugin for Vxt<K> {
         let format = xmod::Seat::format(self.sample_rate, max_block);
         self.late.wait = self.params.xmod.prepare(zerosize_xmod_link::studio, format);
         self.late.follow();
+        self.warm_locks();
         self.start_engine();
         self.hub.start_refresher();
         #[cfg(feature = "profiling")]
@@ -798,20 +812,8 @@ pub type VxtEmulator = Vxt<Instrument>;
 /// The audio effect: the same emulator on an audio track, starting on the VC-2.
 pub type VxtEmulatorFx = Vxt<Effect>;
 
-nih_export_clap!(VxtEmulator, VxtEmulatorFx);
-/// The VST3 entry points. vst3-sys's `vtable!` macro, which `nih_export_vst3!` expands, ends an expression
-/// with a semicolon. A lint attribute on the macro call itself is ignored, so the module carries it. Rust
-/// 1.97 reports it under the first lint, later versions under the second, which 1.97 does not know.
-#[allow(
-    unknown_lints,
-    semicolon_in_expressions_from_macros,
-    semicolon_in_expressions_from_non_local_macros,
-    reason = "the trailing semicolon is in vst3-sys's vtable! macro, not in this crate"
-)]
-mod vst3_entry {
-    use super::{VxtEmulator, VxtEmulatorFx};
-    nih_plug::nih_export_vst3!(VxtEmulator, VxtEmulatorFx);
-}
+nice_export_clap!(VxtEmulator, VxtEmulatorFx);
+nice_export_vst3!(VxtEmulator, VxtEmulatorFx);
 #[cfg(target_os = "macos")]
 clap_wrapper::export_auv2!();
 
@@ -839,8 +841,23 @@ fn wants_skip(note_on: bool, held: bool) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use nih_plug::params::persist::PersistentField;
+    use nice_plug::params::persist::PersistentField;
     use std::sync::atomic::Ordering;
+
+    /// The locks a block takes are warm by then, so taking them allocates nothing.
+    #[test]
+    fn the_first_block_takes_its_locks_without_allocating() {
+        let mut plugin = VxtEmulator::default();
+        plugin.warm_locks();
+        let transport = Transport::new(48_000.0);
+        let at = std::time::Instant::now();
+        let moment = xmod::Moment::new(0, &transport, 512, [0.0; 4], false);
+        nice_assert_no_alloc::assert_no_alloc(|| {
+            plugin.take_new_port();
+            plugin.prepare_clock(&transport, 512, at);
+            plugin.params.xmod.send(moment);
+        });
+    }
 
     /// A block skips the boost when a note-on came in it or the pre-buffer is held back.
     #[test]
@@ -856,15 +873,15 @@ mod tests {
     #[test]
     fn a_stale_persisted_editor_size_is_pinned_to_the_panel_size() {
         let params = VxtEmulator::default().params.clone();
-        let stale = Arc::into_inner(EguiState::from_size(760, 700)).expect("unshared");
-        <Arc<EguiState> as PersistentField<'_, EguiState>>::set(&params.editor_state, stale);
+        let stale = Arc::into_inner(EditorState::from_size(760, 700)).expect("unshared");
+        <Arc<EditorState> as PersistentField<'_, EditorState>>::set(&params.editor_state, stale);
         assert_eq!(params.editor_state.size(), (760, 700), "the stale size was loaded");
 
         pin_editor_size(&params.editor_state, window_scale::default_scale());
         assert_eq!(params.editor_state.size(), default_editor_size());
 
-        let framed = Arc::into_inner(EguiState::from_size(720, 606)).expect("unshared");
-        <Arc<EguiState> as PersistentField<'_, EguiState>>::set(&params.editor_state, framed);
+        let framed = Arc::into_inner(EditorState::from_size(720, 606)).expect("unshared");
+        <Arc<EditorState> as PersistentField<'_, EditorState>>::set(&params.editor_state, framed);
         pin_editor_size(&params.editor_state, window_scale::default_scale());
         assert_eq!(params.editor_state.size(), default_editor_size());
     }
@@ -875,8 +892,8 @@ mod tests {
     fn a_scaled_editor_size_is_kept() {
         let params = VxtEmulator::default().params.clone();
         let scaled = window_scale::scaled_size(EDITOR_SIZE, 0.75);
-        let saved = Arc::into_inner(EguiState::from_size(scaled.0, scaled.1)).expect("unshared");
-        <Arc<EguiState> as PersistentField<'_, EguiState>>::set(&params.editor_state, saved);
+        let saved = Arc::into_inner(EditorState::from_size(scaled.0, scaled.1)).expect("unshared");
+        <Arc<EditorState> as PersistentField<'_, EditorState>>::set(&params.editor_state, saved);
         pin_editor_size(&params.editor_state, window_scale::default_scale());
         assert_eq!(params.editor_state.size(), scaled);
     }
@@ -1039,9 +1056,9 @@ mod tests {
         assert_eq!(params.editor_state.size(), default_editor_size(), "the project's size");
 
         let mut state = editor::State::new(Arc::clone(&plugin.hub), Arc::clone(&plugin.params));
-        let ctx = nih_plug_egui::egui::Context::default();
-        ctx.run_ui(nih_plug_egui::egui::RawInput::default(), |_| editor::build(&ctx, &mut state)).drop_without_applying_deltas();
-        ctx.run_ui(nih_plug_egui::egui::RawInput::default(), |ui| editor::draw(ui, &mut state)).drop_without_applying_deltas();
+        let ctx = egui::Context::default();
+        ctx.run_ui(egui::RawInput::default(), |_| editor::build(&ctx, &mut state)).drop_without_applying_deltas();
+        ctx.run_ui(egui::RawInput::default(), |ui| editor::draw(ui, &mut state)).drop_without_applying_deltas();
         assert_eq!(std::fs::read(dir.file()).expect("file"), before, "the globals are unchanged");
         assert_eq!(std::fs::read_dir(&dir.0).expect("folder").count(), 1, "nothing else was written");
     }
@@ -1070,9 +1087,9 @@ mod tests {
         std::fs::write(dir.file(), "scale-hd = 1.5\n").expect("written");
         let plugin = plugin_with_globals(&dir);
         let mut project = VxtEmulator::with_settings(settings::Global::default()).params.serialize_fields();
-        let lcd_panel = Arc::into_inner(EguiState::from_size(1040, 381)).expect("unshared");
+        let lcd_panel = Arc::into_inner(EditorState::from_size(1040, 381)).expect("unshared");
         let sized = VxtEmulator::default();
-        <Arc<EguiState> as PersistentField<'_, EguiState>>::set(&sized.params.editor_state, lcd_panel);
+        <Arc<EditorState> as PersistentField<'_, EditorState>>::set(&sized.params.editor_state, lcd_panel);
         project.insert("editor-state-v2".into(), sized.params.serialize_fields()["editor-state-v2"].clone());
         project.insert("skin".into(), "\"lcd\"".into());
         project.insert("backlight".into(), "\"green\"".into());
@@ -1082,9 +1099,9 @@ mod tests {
         pin_persisted_editor_size(&plugin.params);
         assert_eq!(plugin.params.editor_state.size(), window_scale::scaled_size(editor_size(), 0.75), "the global HD scale");
         let mut state = editor::State::new(Arc::clone(&plugin.hub), Arc::clone(&plugin.params));
-        let ctx = nih_plug_egui::egui::Context::default();
-        ctx.run_ui(nih_plug_egui::egui::RawInput::default(), |_| editor::build(&ctx, &mut state)).drop_without_applying_deltas();
-        ctx.run_ui(nih_plug_egui::egui::RawInput::default(), |ui| editor::draw(ui, &mut state)).drop_without_applying_deltas();
+        let ctx = egui::Context::default();
+        ctx.run_ui(egui::RawInput::default(), |_| editor::build(&ctx, &mut state)).drop_without_applying_deltas();
+        ctx.run_ui(egui::RawInput::default(), |ui| editor::draw(ui, &mut state)).drop_without_applying_deltas();
         assert_eq!(plugin.params.editor_state.size(), window_scale::scaled_size(editor_size(), 0.75));
     }
 
@@ -1095,9 +1112,9 @@ mod tests {
         let plugin = plugin_with_globals(&dir);
         let kept = window_scale::scaled_size(EDITOR_SIZE, 1.1);
         let mut project = VxtEmulator::with_settings(settings::Global::default()).params.serialize_fields();
-        let saved = Arc::into_inner(EguiState::from_size(kept.0, kept.1)).expect("unshared");
+        let saved = Arc::into_inner(EditorState::from_size(kept.0, kept.1)).expect("unshared");
         let sized = VxtEmulator::default();
-        <Arc<EguiState> as PersistentField<'_, EguiState>>::set(&sized.params.editor_state, saved);
+        <Arc<EditorState> as PersistentField<'_, EditorState>>::set(&sized.params.editor_state, saved);
         project.insert("editor-state-v2".into(), sized.params.serialize_fields()["editor-state-v2"].clone());
         plugin.params.deserialize_fields(&project);
         pin_persisted_editor_size(&plugin.params);

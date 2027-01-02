@@ -1,8 +1,7 @@
 //! The editor window's scale. The editor is laid out at a fixed design size (see
 //! [`crate::editor_size`]); the window may be any multiple of it, kept at the design's aspect ratio,
-//! and the whole UI is zoomed to fill it. Hosts cannot resize the window themselves (nih-plug
-//! reports it as fixed), so a grip in the window's bottom-right corner asks the host for a new
-//! size. The window's size is part of the saved plugin state, so the scale is too; the scale a drag
+//! and the whole UI is zoomed to fill it. A grip in the window's bottom-right
+//! corner asks the host for a new size, and hosts that resize plugin windows can do so too. The window's size is part of the saved plugin state, so the scale is too; the scale a drag
 //! settles on is also kept for new instances (see `crate::settings`).
 
 #![allow(
@@ -14,8 +13,8 @@
 
 use std::sync::Arc;
 
-use nih_plug_egui::egui::{self, Ui};
-use nih_plug_egui::EguiState;
+use egui::{Ui};
+use crate::editor_state::EditorState;
 use zerosize_ui::window::{self, ScaleLimits};
 
 pub use zerosize_ui::window::{fit_scale, panel_rect};
@@ -59,7 +58,7 @@ pub fn scale_of(window: (u32, u32), design: (u32, u32)) -> Option<f32> {
 /// The scale shown for the editor's current window: the window's scale over the design size, or
 /// the scale that fits the design in it when the window is another shape.
 #[must_use]
-pub fn current_scale(state: &EguiState) -> f32 {
+pub fn current_scale(state: &EditorState) -> f32 {
     let design = crate::editor_size();
     scale_limits().current_scale(state.size(), design)
 }
@@ -67,7 +66,7 @@ pub fn current_scale(state: &EguiState) -> f32 {
 /// Zoom the UI so the design size fills the window. Called first in every pass. The kit
 /// lays a pass that changed the zoom or the window out again, and also turns off egui's keyboard
 /// zoom, which would zoom the UI without resizing the window.
-pub fn apply_zoom(ctx: &egui::Context, state: &EguiState) {
+pub fn apply_zoom(ctx: &egui::Context, state: &EditorState) {
     let design = crate::editor_size();
     window::apply_zoom_within(ctx, state.size(), design, scale_limits());
 }
@@ -77,7 +76,7 @@ pub fn apply_zoom(ctx: &egui::Context, state: &EguiState) {
 ///
 /// Returns the scale the user settled on: at the end of a drag (not on every frame of it) or on a
 /// double-click, and `None` otherwise.
-pub fn resize_grip(ui: &mut Ui, editor_state: &Arc<EguiState>) -> Option<f32> {
+pub fn resize_grip(ui: &mut Ui, editor_state: &Arc<EditorState>) -> Option<f32> {
     let design = crate::editor_size();
     let grip = window::resize_grip_within(ui, editor_state.size(), design, default_scale(), scale_limits());
     if let Some(size) = grip.request {
@@ -88,7 +87,7 @@ pub fn resize_grip(ui: &mut Ui, editor_state: &Arc<EguiState>) -> Option<f32> {
 
 #[cfg(test)]
 mod tests {
-    use nih_plug_egui::egui::{Pos2, Rect, Vec2};
+    use egui::{Pos2, Rect, Vec2};
 
     use super::*;
 
@@ -151,7 +150,7 @@ mod tests {
     fn the_grip_settles_on_a_scale_when_the_drag_ends() {
         use egui::{Event, PointerButton, RawInput};
         let ctx = egui::Context::default();
-        let state = EguiState::from_size(DESIGN.0, DESIGN.1);
+        let state = EditorState::from_size(DESIGN.0, DESIGN.1);
         let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(DESIGN.0 as f32, DESIGN.1 as f32));
         let button = |pos: Pos2, pressed: bool| Event::PointerButton {
             pos,
@@ -194,7 +193,7 @@ mod tests {
             let before = Vec2::new(size.0 as f32, size.1 as f32);
             let resized = size != scaled_size(DESIGN, scale);
             size = scaled_size(DESIGN, scale);
-            let state = EguiState::from_size(size.0, size.1);
+            let state = EditorState::from_size(size.0, size.1);
             let input = egui::RawInput {
                 screen_rect: Some(Rect::from_min_size(Pos2::ZERO, before / ctx.zoom_factor())),
                 ..egui::RawInput::default()
@@ -203,7 +202,7 @@ mod tests {
             let mut first = true;
             let mut output = ctx.run_ui(input, |ui| {
                 laid_out = ui.ctx().content_rect();
-                // As nih_plug_egui's editor does with a granted request, before the update.
+                // A window resized before the update.
                 if std::mem::take(&mut first) && resized {
                     let asked = Vec2::new(size.0 as f32, size.1 as f32) / ui.ctx().zoom_factor();
                     ui.ctx().send_viewport_cmd(egui::ViewportCommand::InnerSize(asked));
@@ -236,7 +235,7 @@ mod tests {
         use egui::{Event, PointerButton, RawInput};
         let ctx = egui::Context::default();
         let size = scaled_size(DESIGN, default_scale());
-        let state = EguiState::from_size(size.0, size.1);
+        let state = EditorState::from_size(size.0, size.1);
         let frame = |events: Vec<Event>| {
             let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(DESIGN.0 as f32, DESIGN.1 as f32));
             let input = RawInput { screen_rect: Some(screen), events, ..RawInput::default() };
@@ -272,12 +271,12 @@ mod tests {
     #[test]
     fn the_ui_is_zoomed_to_the_window_scale() {
         let ctx = egui::Context::default();
-        let state = EguiState::from_size(scaled_size(DESIGN, 0.75).0, scaled_size(DESIGN, 0.75).1);
+        let state = EditorState::from_size(scaled_size(DESIGN, 0.75).0, scaled_size(DESIGN, 0.75).1);
         // The zoom is set at once, within the pass that asked for it, and that pass is laid out
         // again (`Context::run` runs a second pass) at the new zoom.
         let passes = std::cell::Cell::new(0_u32);
         let first_zoom = std::cell::Cell::new(0.0_f32);
-        let run = |state: &EguiState| {
+        let run = |state: &EditorState| {
             ctx.run_ui(egui::RawInput::default(), |_| {
                 apply_zoom(&ctx, state);
                 if passes.get() == 0 {
@@ -291,11 +290,11 @@ mod tests {
         assert_eq!(passes.get(), 2, "the pass that changed the zoom is discarded and run again");
         assert!((first_zoom.get() - 0.75).abs() < 0.005, "the new zoom applies in the same pass");
         // A window of another shape: the design is fitted inside it.
-        run(&EguiState::from_size(1560, 572));
+        run(&EditorState::from_size(1560, 572));
         assert!((ctx.zoom_factor() - 572.0 / DESIGN.1 as f32).abs() < 1e-4);
         // A window already at the zoom needs no second pass.
         passes.set(0);
-        run(&EguiState::from_size(1560, 572));
+        run(&EditorState::from_size(1560, 572));
         assert_eq!(passes.get(), 1);
     }
 }

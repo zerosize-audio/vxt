@@ -17,7 +17,7 @@
     reason = "pattern indices and 0..=127 values are small"
 )]
 
-use nih_plug_egui::egui::{self, Align2, Id, Pos2, Rect, Sense, Vec2};
+use egui::{Align2, Id, Pos2, Rect, Sense, Vec2};
 use vxt_engine::synth_state::{
     ARP_LINES, ARP_STEPS, ArpStep, SynthCatalog, addr_arp_common, addr_arp_line, addr_arp_step, dt1_biased, dt1_nib2, dt1_u7, sysex_dt1,
 };

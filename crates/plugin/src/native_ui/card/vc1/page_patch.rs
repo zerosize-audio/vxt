@@ -2,7 +2,7 @@
 //! the marker), the key shifts, bender and aftertouch, portamento, hold, output, reverb, volume and
 //! the chase, as rings and small segments.
 
-use nih_plug_egui::egui::{self, Align2, Pos2, Rect, Sense, Shape, Stroke, Vec2};
+use egui::{Align2, Pos2, Rect, Sense, Shape, Stroke, Vec2};
 
 use super::params::{self as p, PATCH_BASE};
 use super::{band, caption, ROW_RING};

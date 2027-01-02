@@ -5,7 +5,7 @@
 
 use std::num::NonZeroU32;
 
-use nih_plug::prelude::{AudioIOLayout, ClapFeature, PortNames, Vst3SubCategory, new_nonzero_u32};
+use nice_plug::prelude::{AudioIOLayout, ClapFeature, PortNames, Vst3SubCategory, new_nonzero_u32};
 use vxt_engine::CardMode;
 
 /// What sets one exported plugin apart from the other.
@@ -36,9 +36,9 @@ impl Kind for Instrument {
         &[ClapFeature::Instrument, ClapFeature::Synthesizer, ClapFeature::Stereo];
     const VST3_CLASS_ID: [u8; 16] = *b"VXTEmulatorXT001";
     const VST3_SUBCATEGORIES: &'static [Vst3SubCategory] = &[Vst3SubCategory::Instrument, Vst3SubCategory::Synth];
-    // The sidechain layout keeps a main input. In nih-plug's VST3 `set_bus_arrangements` the
+    // The sidechain layout keeps a main input. In nice-plug's VST3 `set_bus_arrangements` the
     // `aux_input_start_idx` check is inverted. With a main input it checks the main bus twice and
-    // never the aux bus, so a stereo main plus a mono sidechain matches layout 0 and nih-plug
+    // never the aux bus, so a stereo main plus a mono sidechain matches layout 0 and nice-plug
     // zero-pads the aux: the mono sidechain reaches the left channel only. Without a main input
     // it would read past the host's bus array.
     const AUDIO_IO_LAYOUTS: &'static [AudioIOLayout] = &[

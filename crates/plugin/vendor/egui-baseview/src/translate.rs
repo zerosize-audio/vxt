@@ -1,24 +1,3 @@
-use keyboard_types::Modifiers;
-
-/// The egui modifiers for the keyboard modifiers a host reports. On macOS the Command key is
-/// `META`, and egui's `command` and `mac_cmd` follow it; `ctrl` is the Control key. Elsewhere
-/// `command` is Control, as egui expects.
-pub(crate) fn egui_modifiers(m: Modifiers) -> egui::Modifiers {
-    egui_modifiers_for(m, cfg!(target_os = "macos"))
-}
-
-fn egui_modifiers_for(m: Modifiers, mac: bool) -> egui::Modifiers {
-    let ctrl = m.contains(Modifiers::CONTROL);
-    let mac_cmd = mac && m.contains(Modifiers::META);
-    egui::Modifiers {
-        alt: m.contains(Modifiers::ALT),
-        shift: m.contains(Modifiers::SHIFT),
-        ctrl,
-        mac_cmd,
-        command: if mac { mac_cmd } else { ctrl },
-    }
-}
-
 pub(crate) fn translate_mouse_button(button: baseview::MouseButton) -> Option<egui::PointerButton> {
     match button {
         baseview::MouseButton::Left => Some(egui::PointerButton::Primary),
@@ -31,24 +10,25 @@ pub(crate) fn translate_mouse_button(button: baseview::MouseButton) -> Option<eg
 pub(crate) fn translate_virtual_key(key: &keyboard_types::Key) -> Option<egui::Key> {
     use egui::Key;
     use keyboard_types::Key as K;
+    use keyboard_types::NamedKey;
 
     Some(match key {
-        K::ArrowDown => Key::ArrowDown,
-        K::ArrowLeft => Key::ArrowLeft,
-        K::ArrowRight => Key::ArrowRight,
-        K::ArrowUp => Key::ArrowUp,
+        K::Named(NamedKey::ArrowDown) => Key::ArrowDown,
+        K::Named(NamedKey::ArrowLeft) => Key::ArrowLeft,
+        K::Named(NamedKey::ArrowRight) => Key::ArrowRight,
+        K::Named(NamedKey::ArrowUp) => Key::ArrowUp,
 
-        K::Escape => Key::Escape,
-        K::Tab => Key::Tab,
-        K::Backspace => Key::Backspace,
-        K::Enter => Key::Enter,
+        K::Named(NamedKey::Escape) => Key::Escape,
+        K::Named(NamedKey::Tab) => Key::Tab,
+        K::Named(NamedKey::Backspace) => Key::Backspace,
+        K::Named(NamedKey::Enter) => Key::Enter,
 
-        K::Insert => Key::Insert,
-        K::Delete => Key::Delete,
-        K::Home => Key::Home,
-        K::End => Key::End,
-        K::PageUp => Key::PageUp,
-        K::PageDown => Key::PageDown,
+        K::Named(NamedKey::Insert) => Key::Insert,
+        K::Named(NamedKey::Delete) => Key::Delete,
+        K::Named(NamedKey::Home) => Key::Home,
+        K::Named(NamedKey::End) => Key::End,
+        K::Named(NamedKey::PageUp) => Key::PageUp,
+        K::Named(NamedKey::PageDown) => Key::PageDown,
 
         K::Character(s) => match s.chars().next()?.to_ascii_lowercase() {
             ' ' => Key::Space,
@@ -156,20 +136,5 @@ mod tests {
         assert_eq!(translate_virtual_key(&K::Character("A".into())), Some(egui::Key::A));
         assert_eq!(translate_virtual_key(&K::Character("-".into())), Some(egui::Key::Minus));
         assert_eq!(translate_virtual_key(&K::Character(".".into())), Some(egui::Key::Period));
-    }
-
-    #[test]
-    fn command_is_the_meta_key_on_mac_and_control_elsewhere() {
-        let mac = egui_modifiers_for(Modifiers::META | Modifiers::CONTROL, true);
-        assert!(mac.mac_cmd && mac.command && mac.ctrl);
-
-        let mac_ctrl_only = egui_modifiers_for(Modifiers::CONTROL, true);
-        assert!(!mac_ctrl_only.mac_cmd && !mac_ctrl_only.command && mac_ctrl_only.ctrl);
-
-        let other = egui_modifiers_for(Modifiers::CONTROL, false);
-        assert!(other.command && other.ctrl && !other.mac_cmd);
-
-        let other_meta_only = egui_modifiers_for(Modifiers::META, false);
-        assert!(!other_meta_only.command && !other_meta_only.ctrl && !other_meta_only.mac_cmd);
     }
 }

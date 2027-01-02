@@ -52,7 +52,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-use nih_plug::params::persist::PersistentField;
+use nice_plug::params::persist::PersistentField;
 use vxt_engine::disk::{AudioFile, DiskReply, DiskRequest, DiskResult, ProjectFile};
 use vxt_engine::flow::{FlowReply, FlowRequest, FlowResult, ImportedWave};
 use vxt_engine::synth_state::UserSample;
@@ -1301,7 +1301,7 @@ mod tests {
     use super::*;
     use std::path::Path;
 
-    use nih_plug::params::persist::PersistentField;
+    use nice_plug::params::persist::PersistentField;
     use vxt_engine::disk::DiskReply;
     use vxt_engine::flow::{FlowReply, RestoredSample, WorkRestore};
     use vxt_engine::p00::BODY_LEN;

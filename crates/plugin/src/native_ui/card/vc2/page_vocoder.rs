@@ -8,7 +8,7 @@
     reason = "attack and release are 0..=100 values mapped to small screen fractions"
 )]
 
-use nih_plug_egui::egui::{self, Align2, Pos2, Rect, Vec2};
+use egui::{Align2, Pos2, Rect, Vec2};
 
 use super::params;
 use crate::native_ui::card::{self, CardUiState};

@@ -6,8 +6,8 @@
 use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use nih_plug::params::persist::PersistentField;
-use nih_plug::prelude::*;
+use nice_plug::params::persist::PersistentField;
+use nice_plug::prelude::*;
 use vxt_engine::{HostResampler, CONVERTER_CHUNK, ENGINE_RATE};
 
 use crate::hub::Hub;

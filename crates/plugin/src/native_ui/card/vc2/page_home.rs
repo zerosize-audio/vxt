@@ -7,7 +7,7 @@
     reason = "program and tone arithmetic on 0..=63 values and small screen coordinates"
 )]
 
-use nih_plug_egui::egui::{self, Align2, Pos2, Rect, Sense, Stroke, Vec2};
+use egui::{Align2, Pos2, Rect, Sense, Stroke, Vec2};
 
 use super::params;
 use crate::native_ui::card::{caption_at, random_row, CardUiState};
@@ -269,11 +269,11 @@ mod tests {
     use crate::native_ui::card::sample_state;
     use crate::native_ui::typed;
     use crate::native_ui::typed::harness::{Screen, click, enter, text};
-    use nih_plug_egui::egui::Modifiers;
+    use egui::Modifiers;
     use vxt_engine::card_sysex::Model;
 
     /// One frame of HOME on `s` in the 1200 × 780 content area; returns the frame's root id.
-    fn home_frame(s: &mut Screen, st: &mut CardUiState, actions: &mut Vec<NativeAction>, events: Vec<nih_plug_egui::egui::Event>) -> egui::Id {
+    fn home_frame(s: &mut Screen, st: &mut CardUiState, actions: &mut Vec<NativeAction>, events: Vec<egui::Event>) -> egui::Id {
         let rect = Rect::from_min_size(Pos2::new(40.0, 100.0), Vec2::new(1200.0, 780.0));
         let mut root = None;
         s.frame(events, Modifiers::NONE, |ui| {
@@ -302,10 +302,10 @@ mod tests {
         assert!(!actions.is_empty(), "the program change is sent");
     }
     /// One wheel line up at `at`, after the pointer has moved there so the number is hovered.
-    fn wheel_up_at(at: Pos2) -> Vec<nih_plug_egui::egui::Event> {
+    fn wheel_up_at(at: Pos2) -> Vec<egui::Event> {
         vec![
-            nih_plug_egui::egui::Event::PointerMoved(at),
-            nih_plug_egui::egui::Event::MouseWheel { unit: nih_plug_egui::egui::MouseWheelUnit::Line, delta: Vec2::new(0.0, 1.0), modifiers: Modifiers::NONE, phase: nih_plug_egui::egui::TouchPhase::Move, source: nih_plug_egui::egui::MouseWheelSource::Unknown },
+            egui::Event::PointerMoved(at),
+            egui::Event::MouseWheel { unit: egui::MouseWheelUnit::Line, delta: Vec2::new(0.0, 1.0), modifiers: Modifiers::NONE, phase: egui::TouchPhase::Move, source: egui::MouseWheelSource::Unknown },
         ]
     }
 
@@ -320,7 +320,7 @@ mod tests {
         let at = s.ctx.read_response(number).expect("the number is laid out").rect.center();
         // Below the typing field (30 px high) but inside the number's hit area (80 px): the wheel still reaches the number.
         let below = Pos2::new(at.x, at.y + 20.0);
-        home_frame(&mut s, &mut st, &mut actions, vec![nih_plug_egui::egui::Event::PointerMoved(below)]);
+        home_frame(&mut s, &mut st, &mut actions, vec![egui::Event::PointerMoved(below)]);
 
         home_frame(&mut s, &mut st, &mut actions, click(at, Modifiers::NONE));
         home_frame(&mut s, &mut st, &mut actions, click(at, Modifiers::NONE));
@@ -335,11 +335,11 @@ mod tests {
         assert!(!typed::is_open(&s.ctx, number.with("typed")), "Enter closes the field");
         // Let the typing-time wheel delta drain with the pointer away from the number.
         for _ in 0..60 {
-            home_frame(&mut s, &mut st, &mut actions, vec![nih_plug_egui::egui::Event::PointerMoved(Pos2::ZERO)]);
+            home_frame(&mut s, &mut st, &mut actions, vec![egui::Event::PointerMoved(Pos2::ZERO)]);
         }
         let program = st.vc2.program;
         actions.clear();
-        home_frame(&mut s, &mut st, &mut actions, vec![nih_plug_egui::egui::Event::PointerMoved(below)]);
+        home_frame(&mut s, &mut st, &mut actions, vec![egui::Event::PointerMoved(below)]);
         home_frame(&mut s, &mut st, &mut actions, wheel_up_at(below));
         assert_eq!(st.vc2.program, program + 1, "with the field closed, the same wheel step moves the program");
         assert!(!actions.is_empty(), "the program change is sent");

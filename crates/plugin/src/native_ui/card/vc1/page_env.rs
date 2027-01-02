@@ -1,14 +1,14 @@
-//! TVF and TVA pages: the five-time envelope as a line graph with draggable nodes, the level big
-//! under it, and the parameter rings below.
+//! TVF and TVA pages, both partials of the selected tone side by side: the five-time envelope as a line
+//! graph with draggable nodes, the level big under it, and the parameter rings below.
 //!
 //! The graph runs from a start level through `times.len()` segments: each node is the end of one
 //! segment, its x sets the segment's time and its y the level it arrives at. The last node is the
 //! end level, which is a switch (0 or 100); only its time can be dragged.
 
-use nih_plug_egui::egui::{self, Pos2, Rect};
+use egui::{Pos2, Rect};
 
 use super::params::{self as p};
-use super::{band, selected_partial, ROW_RING};
+use super::{band, both_partials, ROW_RING};
 use crate::native_ui::card::{ring_row, CardUiState, Param};
 use crate::native_ui::kit;
 use crate::native_ui::page_amp;
@@ -84,15 +84,20 @@ pub fn graph(ui: &mut egui::Ui, id: &str, rect: Rect, start: u8, times: &[u8], l
     Some((new_times, new_levels))
 }
 
-/// Draw TVF or TVA inside `content`.
+/// Draw TVF or TVA inside `content`: both partials of the selected tone.
 pub fn draw(ui: &mut egui::Ui, content: Rect, st: &mut CardUiState, actions: &mut Vec<NativeAction>, stage: Stage) {
-    let base = selected_partial(st);
+    both_partials(ui, content, st, actions, |ui, rect, st, actions, k| partial(ui, rect, st, actions, stage, k));
+}
+
+/// Partial `k`'s filter or amplifier inside `content`.
+fn partial(ui: &mut egui::Ui, content: Rect, st: &mut CardUiState, actions: &mut Vec<NativeAction>, stage: Stage, k: usize) {
+    let base = p::partial_base(st.vc1.tone, k);
     let env = stage.params(base);
     let left = content.left();
     let top = content.top();
 
-    // Hero: the envelope across the full width.
-    let well = Rect::from_min_max(Pos2::new(left, top), Pos2::new(content.right(), top + 280.0));
+    // Hero: the envelope across the half.
+    let well = Rect::from_min_max(Pos2::new(left, top), Pos2::new(content.right(), top + 248.0));
     let times: Vec<u8> = env.times.iter().map(|x| st.value(x)).collect();
     let end = st.value(&env.end);
     let levels = [st.value(&env.levels[0]), st.value(&env.levels[1]), st.value(&env.levels[2]), st.value(&env.sustain), if end != 0 { 100 } else { 0 }];
@@ -117,21 +122,21 @@ pub fn draw(ui: &mut egui::Ui, content: Rect, st: &mut CardUiState, actions: &mu
     }
 
     // Big numerals under the graph.
-    let num_top = top + 328.0;
+    let num_top = top + 292.0;
     let big = |ui: &mut egui::Ui, st: &mut CardUiState, actions: &mut Vec<NativeAction>, id: &str, x: f32, width: f32, label: &str, param: Param| {
         let value = i32::from(st.value(&param));
         let range = (i32::from(param.min), i32::from(param.max));
-        if let Some(v) = page_amp::big_value(ui, id, Pos2::new(x, num_top), width, label, value, range, i32::from(st.reference_value(&param).unwrap_or(param.default)), 112.0) {
+        if let Some(v) = page_amp::big_value(ui, id, Pos2::new(x, num_top), width, label, value, range, i32::from(st.reference_value(&param).unwrap_or(param.default)), 72.0) {
             st.set(actions, param.offset, v.clamp(range.0, range.1) as u8);
         }
     };
     match stage {
         Stage::Tvf => {
-            big(ui, st, actions, "vc1_tvf_cut", left, 400.0, "CUTOFF", p::P_CUTOFF.at(base));
-            big(ui, st, actions, "vc1_tvf_res", left + 440.0, 320.0, "RESO", p::P_RESO.at(base));
+            big(ui, st, actions, "vc1_tvf_cut", left, 200.0, "CUTOFF", p::P_CUTOFF.at(base));
+            big(ui, st, actions, "vc1_tvf_res", left + 228.0, 200.0, "RESO", p::P_RESO.at(base));
         }
         Stage::Tva => {
-            big(ui, st, actions, "vc1_tva_lvl", left, 400.0, "LEVEL", p::P_LEVEL.at(base));
+            big(ui, st, actions, "vc1_tva_lvl", left, 200.0, "LEVEL", p::P_LEVEL.at(base));
         }
     }
 
@@ -171,6 +176,9 @@ pub fn draw(ui: &mut egui::Ui, content: Rect, st: &mut CardUiState, actions: &mu
     let slot = ROW_RING.slot_height();
     for (i, row) in rows.iter().enumerate() {
         let id = format!("vc1_env_row{i}");
-        ring_row(ui, &id, band(content, 520.0 + 128.0 * i as f32, slot), ROW_RING, st, actions, row);
+        // A shorter row keeps to the five-ring grid.
+        let mut at = band(content, 428.0 + 128.0 * i as f32, slot);
+        at.set_width(content.width() * row.len() as f32 / 5.0);
+        ring_row(ui, &id, at, ROW_RING, st, actions, row);
     }
 }

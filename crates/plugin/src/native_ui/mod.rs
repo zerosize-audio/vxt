@@ -37,7 +37,7 @@ mod zone_map;
 
 use std::time::{Duration, Instant};
 
-use nih_plug_egui::egui::{self, Align2, Color32, CornerRadius, Pos2, Rect, Sense, Stroke, StrokeKind, Vec2};
+use egui::{Align2, Color32, CornerRadius, Pos2, Rect, Sense, Stroke, StrokeKind, Vec2};
 use zerosize_ui::metrics::{BUTTON_H, SPACE_2, SPACE_3, SPACE_6};
 use zerosize_ui::{KnobStyle, Type, paint_ring, paint_tracked, tracked_width};
 use vxt_engine::patch_save::{PatchSave, PatchSaveResult};
@@ -475,11 +475,23 @@ impl NativeUiState {
         // it is no drag to protect.
         if patch_changed || arrived || settled {
             self.engine_generation = st.generation;
+            self.leave_unused_zone(&st, patch_changed || arrived);
             self.local = st;
             self.has_state = true;
             // The engine's value may now differ from the last SysEx sent: an identical edit must go
             // out again, or the engine would keep the value it changed to.
             self.last_sent_midi.clear();
+        }
+    }
+
+    /// Go back to zone 1 when a patch is loaded that plays no keys in the selected zone: such a zone
+    /// usually has every section off, so the pages would show a patch that seems silent. `loaded`: `st` is
+    /// known to be another patch than `local`. One loaded into the same slot is told by its name, or by
+    /// the selected zone losing its keys.
+    fn leave_unused_zone(&mut self, st: &SynthState, loaded: bool) {
+        let plays = |st: &SynthState| zone_map::zone_keys(&st.zone_splits)[usize::from(self.active_zone)].is_some();
+        if !plays(st) && (loaded || st.patch_name != self.local.patch_name || plays(&self.local)) {
+            self.active_zone = 0;
         }
     }
 
@@ -589,9 +601,9 @@ const PAGE_TOP: f32 = zerosize_ui::metrics::SPACE_10;
 /// Height of the sub-selector row above OSC and FILTER pages.
 const SELECTOR_H: f32 = 48.0;
 /// Gap between status line items: the kit's `SPACE_6`.
-const STATUS_GAP: f32 = SPACE_6;
+pub(crate) const STATUS_GAP: f32 = SPACE_6;
 /// Gap between a status-line caption and the value or control after it.
-const CAPTION_GAP: f32 = SPACE_3;
+pub(crate) const CAPTION_GAP: f32 = SPACE_3;
 /// Height of a status-line value's box, for the typed field and the hover.
 const STATUS_TEXT_H: f32 = 24.0;
 /// Width of a stepper's chevron hit area.
@@ -1154,7 +1166,7 @@ fn draw_nav(ui: &mut egui::Ui, rect: Rect, state: &mut NativeUiState, setup: boo
 pub(crate) mod tests {
     use super::*;
     use std::collections::HashMap;
-    use nih_plug_egui::egui::{Event, Modifiers};
+    use egui::{Event, Modifiers};
     use crate::native_ui::typed::{self, harness::{Screen, click, enter, text}};
     use vxt_engine::synth_state::{MATRIX_SLOTS, MatrixSlot, PatchEntry, WaveEntry};
 
@@ -1353,6 +1365,62 @@ pub(crate) mod tests {
         assert_eq!(st.stored(), &patch(4, 2, 60));
     }
 
+    /// A patch whose zones end at `tops`, as the engine reports it.
+    fn zoned(patch_num: u16, name: &str, tops: &[u8]) -> SynthState {
+        let mut st = SynthState { patch_num, patch_name: name.to_owned(), zone_splits: [127; 15], ..SynthState::default() };
+        st.zone_splits[..tops.len()].copy_from_slice(tops);
+        st
+    }
+
+    /// Another patch keeps the selected zone when it plays that zone, and goes to zone 1 when it does
+    /// not, whether the editor picked the patch or the host did.
+    #[test]
+    fn a_patch_without_the_selected_zone_goes_back_to_zone_one() {
+        for picked in [false, true] {
+            let mut st = NativeUiState::default();
+            let load = |st: &mut NativeUiState, patch: SynthState| {
+                if picked {
+                    st.select_patch(&mut Vec::new(), patch.patch_num, None);
+                }
+                st.sync_from_engine(Some(patch), false);
+            };
+            load(&mut st, zoned(3, "Three", &[40, 80]));
+            st.select_zone(2);
+            load(&mut st, zoned(4, "Also Three", &[50, 90]));
+            assert_eq!(st.active_zone, 2, "the patch plays zone 3");
+            load(&mut st, zoned(18, "One", &[]));
+            assert_eq!(st.active_zone, 0, "the patch plays zone 1 only");
+        }
+    }
+
+    /// A preset loaded into the slot that is playing keeps the patch number: its name or its zones tell
+    /// it from the patch before.
+    #[test]
+    fn a_preset_loaded_into_the_same_slot_goes_back_to_zone_one() {
+        let later = Instant::now() + Duration::from_secs(5);
+        let mut st = NativeUiState::default();
+        st.sync_from_engine(Some(zoned(3, "Three", &[40, 80])), false);
+        st.select_zone(2);
+        st.sync_from_engine_at(Some(zoned(3, "Three", &[])), false, later);
+        assert_eq!(st.active_zone, 0, "the zone is gone");
+        st.select_zone(5);
+        st.sync_from_engine_at(Some(zoned(3, "One", &[])), false, later);
+        assert_eq!(st.active_zone, 0, "another patch that plays zone 1 only");
+    }
+
+    /// A zone with no keys that is selected on purpose stays selected while its patch is edited.
+    #[test]
+    fn an_unused_zone_stays_selected_in_its_patch() {
+        let mut st = NativeUiState::default();
+        st.sync_from_engine(Some(zoned(3, "One", &[])), false);
+        st.select_zone(5);
+        let mut edited = zoned(3, "One", &[]);
+        edited.zones[5].osc1.sw = true;
+        st.sync_from_engine_at(Some(edited), false, Instant::now() + Duration::from_secs(5));
+        assert!(st.local.zones[5].osc1.sw, "the edit is adopted");
+        assert_eq!(st.active_zone, 5);
+    }
+
     /// A patch picked while the host still reports the pointer down (VCV Rack loses the release) is
     /// adopted when it arrives.
     #[test]
@@ -1482,7 +1550,7 @@ pub(crate) mod tests {
             frame(&mut st, vec![egui::Event::PointerMoved(at)]);
         }
         if lines != 0.0 {
-            let wheel = egui::Event::MouseWheel { unit: egui::MouseWheelUnit::Line, delta: Vec2::new(0.0, -lines), modifiers: egui::Modifiers::NONE, phase: nih_plug_egui::egui::TouchPhase::Move, source: nih_plug_egui::egui::MouseWheelSource::Unknown };
+            let wheel = egui::Event::MouseWheel { unit: egui::MouseWheelUnit::Line, delta: Vec2::new(0.0, -lines), modifiers: egui::Modifiers::NONE, phase: egui::TouchPhase::Move, source: egui::MouseWheelSource::Unknown };
             frame(&mut st, vec![egui::Event::PointerMoved(at), wheel]);
             for _ in 0..60 {
                 frame(&mut st, vec![egui::Event::PointerMoved(at)]);

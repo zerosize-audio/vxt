@@ -15,7 +15,7 @@
     reason = "frequency response and drag maths on bounded parameter ranges and small screen coordinates"
 )]
 
-use nih_plug_egui::egui::{self, Align2, Pos2, Rect, Sense, Shape, Stroke, Vec2};
+use egui::{Align2, Pos2, Rect, Sense, Shape, Stroke, Vec2};
 use vxt_engine::synth_state::{COSM_TYPES, CosmState, SynthCatalog, TVF_MODES, addr_cosm, dt1_nib4_biased, dt1_u7, sysex_dt1};
 
 use super::kit::{self, RingSize, RingSpec};

@@ -9,7 +9,7 @@
     reason = "slot indices and 7-bit matrix values are small; geometry stays in screen points"
 )]
 
-use nih_plug_egui::egui::{self, Align2, Color32, CornerRadius, Painter, Pos2, Rect, Sense, Stroke, StrokeKind, Vec2};
+use egui::{Align2, Color32, CornerRadius, Painter, Pos2, Rect, Sense, Stroke, StrokeKind, Vec2};
 use zerosize_ui::Type;
 use vxt_engine::synth_state::{
     MATRIX_SLOTS, MatrixField, MatrixSlot, SynthCatalog, addr_patch_common, dt1_biased, dt1_u7, matrix_pid,
@@ -706,7 +706,7 @@ mod tests {
 
     #[test]
     fn unknown_values_render_without_panicking() {
-        let ctx = nih_plug_egui::egui::Context::default();
+        let ctx = egui::Context::default();
         ctx.set_fonts(crate::skin::fonts());
         let mut st = NativeUiState::default();
         st.local.matrix[0] = MatrixSlot { source: 120, dest1: 90, sens1: 5, dest2: 78, sens2: -3 };
@@ -810,6 +810,41 @@ mod tests {
             let _ = paced_rms(&mut audio, Duration::from_millis(20));
         };
         assert_eq!(readback.matrix[3], want);
+    }
+
+    /// On the OS's own patches: the selected zone stays while the next patch plays it, and the editor is
+    /// back on a zone that sounds when it does not.
+    #[test]
+    fn firmware_the_editor_shows_a_zone_the_patch_plays() {
+        if crate::native_ui::skip_real_time_test() {
+            return;
+        }
+        let Some((engine, mut audio)) = boot_firmware() else { return };
+        let mut ui = NativeUiState::default();
+        let mut follow = |ui: &mut NativeUiState, number: u16| {
+            let mut actions = Vec::new();
+            ui.select_patch(&mut actions, number, None);
+            for action in actions {
+                if let crate::native_ui::NativeAction::MidiRaw(bytes) = action {
+                    assert!(engine.send_midi_raw(bytes));
+                }
+            }
+            // Well past the load, as the editor's frames would follow it.
+            for _ in 0..75 {
+                let _ = paced_rms(&mut audio, Duration::from_millis(20));
+                ui.sync_from_engine(engine.synth_state(ui.engine_generation), false);
+            }
+            assert_eq!(ui.local.patch_num, number);
+        };
+        // Patch 003 plays two zones, 005 all sixteen and 019 only the first.
+        follow(&mut ui, 2);
+        ui.select_zone(1);
+        follow(&mut ui, 4);
+        assert_eq!(ui.active_zone, 1, "patch 005 plays zone 2");
+        follow(&mut ui, 18);
+        assert_eq!(ui.active_zone, 0, "patch 019 plays zone 1 only");
+        let zone = ui.local.zones[usize::from(ui.active_zone)];
+        assert!(zone.osc1.sw && zone.osc2.sw && zone.tva_sw);
     }
 
     /// A project that was saved on a silent TB filter sounds once the type is picked again, from

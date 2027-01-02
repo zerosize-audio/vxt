@@ -1,41 +1,64 @@
-#[cfg(target_os = "macos")]
-mod macos;
-#[cfg(target_os = "windows")]
-mod win;
-#[cfg(target_os = "linux")]
-mod x11;
-
-// Patched in by vxt-plugin (see crates/plugin/README.md): queues events that re-enter a busy handler.
-// The X11 backend owns its handler outright and is never re-entered, so it does not need it.
-#[cfg(any(target_os = "macos", target_os = "windows", test))]
-mod deferred;
-
-// Patched in by vxt-plugin (issue #4): the buttons behind the Windows mouse capture.
-#[cfg(any(target_os = "windows", test))]
-mod capture;
-
-// Patched in by vxt-plugin: whether the Windows `WindowHandle::close` destroys the window at once.
-#[cfg(any(target_os = "windows", test))]
-mod close;
-
-// Patched in by vxt-plugin: the X11 `WindowHandle::close` waits for the window's thread.
-#[cfg(any(target_os = "linux", test))]
-mod window_thread;
-
 mod clipboard;
+mod context;
+mod damage;
+pub mod dpi;
+mod error;
 mod event;
+mod handler;
+pub mod host;
 mod keyboard;
 mod mouse_cursor;
+mod settings;
+mod timer;
+mod tracing;
+mod waker;
 mod window;
-mod window_info;
-mod window_open_options;
+
+pub(crate) mod platform;
 
 #[cfg(feature = "opengl")]
 pub mod gl;
 
 pub use clipboard::*;
+pub use context::{PlatformHandle, WindowContext};
+pub use damage::{DamageArea, DamageRect};
+pub use error::*;
 pub use event::*;
+pub use handler::WindowHandler;
 pub use mouse_cursor::MouseCursor;
+pub use settings::*;
+pub use timer::TimerHandle;
+pub use waker::WindowWaker;
 pub use window::*;
-pub use window_info::*;
-pub use window_open_options::*;
+
+#[allow(unused, reason = "Some platforms may not use all exports from this mod")]
+pub(crate) use tracing::*;
+
+mod utils;
+pub(crate) mod wrappers;
+
+/// Assumes the current baseview library is the only one running in this process.
+///
+/// This allows baseview to change some platform-specific settings for greater compatibility.
+/// Which settings are actually changed is documented below for information, but is not to be
+/// considered stable. They are considered an implementation detail.
+///
+/// # Safety
+///
+/// This function must *not* be called in the following cases:
+///
+/// * The current binary is a plugin that can be loaded into an external host;
+/// * Multiple `baseview` versions are present in the final binary;
+/// * `baseview` is being used in conjunction with other platform windowing libraries (e.g. `winit`,
+///   SDL, etc.);
+/// * The current process may host other plugins that need to interact with the platform's GUI capabilities.
+///
+/// # Platform-specific considerations
+///
+/// This function is currently a no-op on macOS and X11.
+/// On Windows, this sets the process' DPI awareness setting to the latest option supported by the
+/// currently running system (up to `PerMonitorAwareV2`).
+#[inline]
+pub unsafe fn assume_standalone_in_process() {
+    platform::assume_standalone_in_process()
+}

@@ -8,7 +8,6 @@
 //! Until the engine is ready and its editor has its state, the screen shows a loading view instead.
 //! SETUP opens the package, sounds, display and engine numbers.
 
-use std::any::Any;
 use std::future::Future;
 use std::path::Path;
 use std::pin::Pin;
@@ -17,8 +16,8 @@ use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
 
-use nih_plug::prelude::{Editor, GuiContext, ParamSetter, ParentWindowHandle};
-use nih_plug_egui::egui::{self, Align2, Color32, Pos2, Rect, RichText, Sense, Shape, Vec2};
+use nice_plug::prelude::ParamSetter;
+use egui::{Align2, Color32, Pos2, Rect, RichText, Sense, Shape, Vec2};
 use crate::buffer::Buffer;
 use vxt_engine::controllers::Controller;
 use vxt_engine::p00::{self, P00Error, FILE_LEN};
@@ -1059,12 +1058,12 @@ fn apply_package(state: &mut State, path: &Path) {
             Ok(true) => {}
             Ok(false) => {
                 if cfg!(any(debug_assertions, feature = "profiling")) {
-                    nih_plug::nih_log!("package path can't be stored in config.txt, kept in this instance only");
+                    nice_plug::nice_log!("package path can't be stored in config.txt, kept in this instance only");
                 }
             }
             Err(e) => {
                 if cfg!(any(debug_assertions, feature = "profiling")) {
-                    nih_plug::nih_log!("could not save the package path to config.txt: {e}");
+                    nice_plug::nice_log!("could not save the package path to config.txt: {e}");
                 }
             }
         }
@@ -1088,81 +1087,6 @@ fn read_p00_bytes(path: &Path) -> Result<(String, Vec<u8>), String> {
     }
     let bytes = std::fs::read(path).map_err(|error| format!("{name}: {error}"))?;
     Ok((name, bytes))
-}
-
-/// Wraps the egui editor so the engine publishes its synth state only while a window is open, and
-/// pins the window to the design's size.
-pub struct Monitor {
-    inner: Box<dyn Editor>,
-    hub: Arc<Hub>,
-    params: Arc<VxtParams>,
-}
-
-impl Monitor {
-    #[must_use]
-    pub fn new(inner: Box<dyn Editor>, hub: Arc<Hub>, params: Arc<VxtParams>) -> Self {
-        Self { inner, hub, params }
-    }
-}
-
-impl Editor for Monitor {
-    fn spawn(&self, parent: ParentWindowHandle, context: Arc<dyn GuiContext>) -> Box<dyn Any + Send> {
-        // The window opens at the size the inner editor reads from its state, so pin that first.
-        crate::pin_persisted_editor_size(&self.params);
-        let window = self.inner.spawn(parent, context);
-        self.hub.set_editor_open(true);
-        Box::new(OpenWindow { _window: window, hub: Arc::clone(&self.hub) })
-    }
-
-    /// The panel's size in logical points: the requested size while the host
-    /// is being asked to resize, the pinned size otherwise. A host asks for it before `spawn`, so
-    /// the persisted size is pinned here too (as `spawn` does), unless the window is open: then
-    /// the size is the open window's, and is left alone.
-    fn size(&self) -> (u32, u32) {
-        if !self.params.editor_state.is_open() {
-            crate::pin_persisted_editor_size(&self.params);
-        }
-        self.inner.size()
-    }
-
-    /// On macOS the system scales the window, so the host's scale factor is refused: a stored
-    /// factor would make the window open at a multiple of the panel's size. Elsewhere it is passed
-    /// on, and the window and the host both use physical pixels as the editor describes.
-    fn set_scale_factor(&self, factor: f32) -> bool {
-        if cfg!(target_os = "macos") {
-            return false;
-        }
-        self.inner.set_scale_factor(factor)
-    }
-
-    fn param_value_changed(&self, id: &str, normalized_value: f32) {
-        self.inner.param_value_changed(id, normalized_value);
-    }
-
-    fn param_modulation_changed(&self, id: &str, modulation_offset: f32) {
-        self.inner.param_modulation_changed(id, modulation_offset);
-    }
-
-    fn param_values_changed(&self) {
-        self.inner.param_values_changed();
-    }
-}
-
-/// The open window. Dropping it turns the synth state's publishing off.
-struct OpenWindow {
-    _window: Box<dyn Any + Send>,
-    hub: Arc<Hub>,
-}
-
-impl Drop for OpenWindow {
-    fn drop(&mut self) {
-        self.hub.set_editor_open(false);
-        // A closed window records nothing; the drops count starts again with the next window.
-        self.hub.record.set_armed(false);
-        self.hub.record.reset_dropped();
-        // Closing the panel is a natural point to save: take the state now, off this thread.
-        self.hub.save_soon();
-    }
 }
 
 #[cfg(test)]
@@ -1229,8 +1153,8 @@ mod tests {
 
     /// One editor frame with no audio thread: drains the output copy into the shown analyzer.
     fn drain_frame(st: &mut State) {
-        let ctx = nih_plug_egui::egui::Context::default();
-        let raw = nih_plug_egui::egui::RawInput { predicted_dt: 1.0 / 60.0, ..Default::default() };
+        let ctx = egui::Context::default();
+        let raw = egui::RawInput { predicted_dt: 1.0 / 60.0, ..Default::default() };
         ctx.run_ui(raw, |_| drain_analyzer(&ctx, st)).drop_without_applying_deltas();
     }
 
@@ -1296,7 +1220,7 @@ mod tests {
     /// the first frame after it restarts the analysis instead of showing the holds of the last session.
     #[test]
     fn reopening_the_editor_does_not_show_the_old_analysis() {
-        let ctx = nih_plug_egui::egui::Context::default();
+        let ctx = egui::Context::default();
         let mut st = state();
         st.hub.analyzer.set_rate(48_000.0);
         let mut at = 0;
@@ -1330,7 +1254,7 @@ mod tests {
             bg3d: std::sync::atomic::AtomicBool::new(true),
             card: crate::state::CardField::new(Arc::clone(&hub)),
             pc_card: crate::state::PcCardField::new(Arc::clone(&hub)),
-            editor_state: nih_plug_egui::EguiState::from_size(crate::EDITOR_SIZE.0, crate::EDITOR_SIZE.1),
+            editor_state: crate::editor_state::EditorState::from_size(crate::EDITOR_SIZE.0, crate::EDITOR_SIZE.1),
             machine_state: crate::state::MachineState::new(Arc::clone(&hub)),
             preset: crate::preset::PresetField::new(Arc::clone(&hub)),
             work_copy: crate::work_copy::WorkCopyField::new(Arc::clone(&hub)),
@@ -1385,63 +1309,6 @@ mod tests {
         assert!(!s.native_ui.overlays_locked);
         s.native_ui.open_picker(native_ui::ActivePicker::PcmWave { osc2: true });
         assert_eq!(s.native_ui.picker, Some(native_ui::ActivePicker::PcmWave { osc2: true }), "SETUP closed: pickers open again");
-    }
-
-    /// An inner editor that reports its state's size, as `nih_plug_egui` does with no resize pending.
-    struct ReportsState(Arc<nih_plug_egui::EguiState>);
-
-    impl Editor for ReportsState {
-        fn spawn(&self, _: ParentWindowHandle, _: Arc<dyn GuiContext>) -> Box<dyn std::any::Any + Send> {
-            Box::new(())
-        }
-        fn size(&self) -> (u32, u32) {
-            self.0.size()
-        }
-        fn set_scale_factor(&self, _: f32) -> bool {
-            true
-        }
-        fn param_value_changed(&self, _: &str, _: f32) {}
-        fn param_modulation_changed(&self, _: &str, _: f32) {}
-        fn param_values_changed(&self) {}
-    }
-
-    /// A monitor over an editor whose persisted size is `size`.
-    fn monitor_with_size(size: (u32, u32)) -> Monitor {
-        let hub = Arc::new(Hub::new());
-        let params = Arc::new(VxtParams {
-            input_gain: crate::gain::input_param(),
-            output_gain: crate::gain::output_param(),
-            c1: crate::controller::int_param(vxt_engine::controllers::Controller::C1),
-            c2: crate::controller::int_param(vxt_engine::controllers::Controller::C2),
-            pad_x: crate::controller::int_param(vxt_engine::controllers::Controller::PadX),
-            pad_y: crate::controller::int_param(vxt_engine::controllers::Controller::PadY),
-            beam: crate::controller::int_param(vxt_engine::controllers::Controller::Beam),
-            package_path: std::sync::Mutex::new(String::new()),
-            buffer: crate::buffer::BufferField::new(Arc::clone(&hub)),
-            daw_sync: std::sync::Mutex::new(String::new()),
-            bg3d: std::sync::atomic::AtomicBool::new(true),
-            card: crate::state::CardField::new(Arc::clone(&hub)),
-            pc_card: crate::state::PcCardField::new(Arc::clone(&hub)),
-            editor_state: nih_plug_egui::EguiState::from_size(size.0, size.1),
-            machine_state: crate::state::MachineState::new(Arc::clone(&hub)),
-            preset: crate::preset::PresetField::new(Arc::clone(&hub)),
-            work_copy: crate::work_copy::WorkCopyField::new(Arc::clone(&hub)),
-            card_work: crate::card_work::CardWorkField::new(Arc::clone(&hub)),
-            xmod: crate::xmod::Seat::default(),
-            settings: crate::settings::Global::default(),
-        });
-        let inner = ReportsState(Arc::clone(&params.editor_state));
-        Monitor::new(Box::new(inner), hub, params)
-    }
-
-    #[test]
-    fn a_host_asking_for_the_size_before_spawn_gets_the_pinned_size() {
-        // A project saved by an older build (1040 x 606) opens at the default size.
-        let monitor = monitor_with_size((1040, 606));
-        assert_eq!(monitor.size(), crate::default_editor_size());
-        // A saved size that is the design's shape at a scale in range is kept.
-        let kept = crate::window_scale::scaled_size(crate::EDITOR_SIZE, 0.75);
-        assert_eq!(monitor_with_size(kept).size(), kept);
     }
 
     /// An editor that opens again starts its panel at the power-on values and resends them to the
@@ -1658,7 +1525,7 @@ mod tests {
             bg3d: std::sync::atomic::AtomicBool::new(true),
             card,
             pc_card: crate::state::PcCardField::new(Arc::clone(&hub)),
-            editor_state: nih_plug_egui::EguiState::from_size(crate::EDITOR_SIZE.0, crate::EDITOR_SIZE.1),
+            editor_state: crate::editor_state::EditorState::from_size(crate::EDITOR_SIZE.0, crate::EDITOR_SIZE.1),
             machine_state: crate::state::MachineState::new(Arc::clone(&hub)),
             preset: crate::preset::PresetField::new(Arc::clone(&hub)),
             work_copy: crate::work_copy::WorkCopyField::new(Arc::clone(&hub)),
@@ -1704,13 +1571,13 @@ mod tests {
     fn a_resize_keeps_the_scale_the_window_reaches() {
         use crate::settings::{Global, Settings};
         use crate::window_scale::scaled_size;
-        use nih_plug::params::persist::PersistentField;
+        use nice_plug::params::persist::PersistentField;
         let dir = crate::settings::tests::TempDir::new("grip-scale");
         let plugin = crate::VxtEmulator::with_settings(Global::load(Some(dir.0.clone())));
         let mut s = State::new(Arc::clone(&plugin.hub), Arc::clone(&plugin.params));
         let host_accepts = |s: &State, size: (u32, u32)| {
-            let state = Arc::into_inner(nih_plug_egui::EguiState::from_size(size.0, size.1)).expect("unshared");
-            <Arc<nih_plug_egui::EguiState> as PersistentField<'_, _>>::set(&s.params.editor_state, state);
+            let state = Arc::into_inner(crate::editor_state::EditorState::from_size(size.0, size.1)).expect("unshared");
+            <Arc<crate::editor_state::EditorState> as PersistentField<'_, _>>::set(&s.params.editor_state, state);
         };
 
         host_accepts(&s, scaled_size(crate::EDITOR_SIZE, 0.75));

@@ -6,8 +6,7 @@
 //! parameters, so the host saves them with the project and can automate them. Both are levels from
 //! -12 to +12 dB with 0 dB at the knob's centre.
 
-use nih_plug::prelude::*;
-use nih_plug_egui::egui;
+use nice_plug::prelude::*;
 
 use crate::VxtParams;
 use crate::native_ui::{Level, typed};

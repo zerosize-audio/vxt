@@ -4,7 +4,6 @@ use std::path::PathBuf;
 use machine::Machine;
 use machine::dsp::{CPU_HZ, SAMPLE_RATE};
 use machine::voice_mod::frame_at;
-use nih_plug_egui::egui;
 use vxt_engine::patchbay::{Patch, Voice};
 use vxt_engine::synth_state as ss;
 use vxt_engine::{CardMode, Options, cache, setup};

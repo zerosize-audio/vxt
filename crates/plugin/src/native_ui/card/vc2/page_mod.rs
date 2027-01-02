@@ -2,7 +2,7 @@
 //! time and formant as big rings with each one's control depth under it, then the level, its depth
 //! and the tempo sync switch.
 
-use nih_plug_egui::egui::{self, Align2, Pos2, Rect, Vec2};
+use egui::{Align2, Pos2, Rect, Vec2};
 
 use super::params;
 use crate::native_ui::card::{self, CardUiState};

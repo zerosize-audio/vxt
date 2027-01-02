@@ -1,6 +1,6 @@
 //! The CLAP wrapper with a host that passes fewer input buses than the instrument's layout declares
-//! (main input and sidechain). nih-plug's wrapper used to read the sidechain from past the end of
-//! the host's bus array, which crashed the plugin in `process` (see `vendor/nih_plug/README.md`).
+//! (main input and sidechain). nice-plug's wrapper does read the sidechain from past the end of
+//! the host's bus array, which crashed the plugin in `process` (see `vendor/nice-plug/README.md`).
 
 use std::ffi::{c_char, c_void};
 use std::ptr;
@@ -13,8 +13,8 @@ use clap_sys::host::clap_host;
 use clap_sys::plugin::clap_plugin;
 use clap_sys::process::{CLAP_PROCESS_ERROR, clap_process};
 use clap_sys::version::CLAP_VERSION;
-use nih_plug::prelude::*;
-use nih_plug::wrapper::clap::Wrapper;
+use nice_plug::prelude::*;
+use nice_plug::wrapper::clap::Wrapper;
 
 use crate::kind::{Instrument, Kind as _};
 
@@ -44,6 +44,7 @@ impl Plugin for Probe {
     const AUDIO_IO_LAYOUTS: &'static [AudioIOLayout] = Instrument::AUDIO_IO_LAYOUTS;
     type SysExMessage = ();
     type BackgroundTask = ();
+    type Editor = ();
 
     fn params(&self) -> Arc<dyn Params> {
         self.params.clone()

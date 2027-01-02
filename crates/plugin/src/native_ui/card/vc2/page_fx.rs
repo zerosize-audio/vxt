@@ -2,7 +2,7 @@
 //! chevrons (the chevrons and the wheel step it), its on/off switch, the level as a large ring and
 //! the sends as small rings. The per-type parameters are not shown yet.
 
-use nih_plug_egui::egui::{self, Align2, Pos2, Rect, Stroke, Vec2};
+use egui::{Align2, Pos2, Rect, Stroke, Vec2};
 
 use super::params;
 use crate::native_ui::card::{self, CardUiState, Param};
@@ -133,11 +133,11 @@ mod tests {
     use super::*;
     use crate::native_ui::card::sample_state;
     use crate::native_ui::typed::harness::{Screen, click};
-    use nih_plug_egui::egui::{Modifiers, Pos2};
+    use egui::{Modifiers, Pos2};
     use vxt_engine::card_sysex::Model;
 
     /// One frame of the type stepper `MFX_TYPE` at `pos`; returns the frame's root id.
-    fn stepper_frame(s: &mut Screen, st: &mut CardUiState, actions: &mut Vec<NativeAction>, events: Vec<nih_plug_egui::egui::Event>, modifiers: Modifiers) -> egui::Id {
+    fn stepper_frame(s: &mut Screen, st: &mut CardUiState, actions: &mut Vec<NativeAction>, events: Vec<egui::Event>, modifiers: Modifiers) -> egui::Id {
         let mut root = None;
         s.frame(events, modifiers, |ui| {
             root = Some(ui.scope_id());
@@ -147,10 +147,10 @@ mod tests {
     }
 
     /// One wheel line up at `at`, after the pointer has moved there so the number is hovered.
-    fn wheel_up_at(at: Pos2) -> Vec<nih_plug_egui::egui::Event> {
+    fn wheel_up_at(at: Pos2) -> Vec<egui::Event> {
         vec![
-            nih_plug_egui::egui::Event::PointerMoved(at),
-            nih_plug_egui::egui::Event::MouseWheel { unit: nih_plug_egui::egui::MouseWheelUnit::Line, delta: nih_plug_egui::egui::Vec2::new(0.0, 1.0), modifiers: Modifiers::NONE, phase: nih_plug_egui::egui::TouchPhase::Move, source: nih_plug_egui::egui::MouseWheelSource::Unknown },
+            egui::Event::PointerMoved(at),
+            egui::Event::MouseWheel { unit: egui::MouseWheelUnit::Line, delta: egui::Vec2::new(0.0, 1.0), modifiers: Modifiers::NONE, phase: egui::TouchPhase::Move, source: egui::MouseWheelSource::Unknown },
         ]
     }
 
@@ -166,7 +166,7 @@ mod tests {
         let at = s.ctx.read_response(number).expect("laid out").rect.center();
         // Below the typing field (60 px high) but inside the number's hit area (96 px): the wheel still reaches the number.
         let below = Pos2::new(at.x, at.y + 40.0);
-        stepper_frame(&mut s, &mut st, &mut actions, vec![nih_plug_egui::egui::Event::PointerMoved(below)], Modifiers::NONE);
+        stepper_frame(&mut s, &mut st, &mut actions, vec![egui::Event::PointerMoved(below)], Modifiers::NONE);
 
         stepper_frame(&mut s, &mut st, &mut actions, click(at, Modifiers::NONE), Modifiers::NONE);
         stepper_frame(&mut s, &mut st, &mut actions, click(at, Modifiers::NONE), Modifiers::NONE);
@@ -181,11 +181,11 @@ mod tests {
         assert!(!crate::native_ui::typed::is_open(&s.ctx, number.with("typed")), "Enter closes the field");
         // Let the typing-time wheel delta drain with the pointer away from the number.
         for _ in 0..60 {
-            stepper_frame(&mut s, &mut st, &mut actions, vec![nih_plug_egui::egui::Event::PointerMoved(Pos2::ZERO)], Modifiers::NONE);
+            stepper_frame(&mut s, &mut st, &mut actions, vec![egui::Event::PointerMoved(Pos2::ZERO)], Modifiers::NONE);
         }
         let value = st.value(&p);
         actions.clear();
-        stepper_frame(&mut s, &mut st, &mut actions, vec![nih_plug_egui::egui::Event::PointerMoved(below)], Modifiers::NONE);
+        stepper_frame(&mut s, &mut st, &mut actions, vec![egui::Event::PointerMoved(below)], Modifiers::NONE);
         stepper_frame(&mut s, &mut st, &mut actions, wheel_up_at(below), Modifiers::NONE);
         assert_eq!(st.value(&p), value + 1, "with the field closed, the same wheel step moves the FX type");
         assert!(!actions.is_empty(), "the parameter change is sent");

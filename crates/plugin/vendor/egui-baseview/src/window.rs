@@ -1,290 +1,452 @@
+use std::cell::{Cell, RefCell};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use baseview::dpi::{LogicalPosition, LogicalSize, Size};
 use baseview::{
-    Event, EventStatus, PhySize, Window, WindowHandle, WindowHandler, WindowOpenOptions,
-    WindowScalePolicy,
+    Event, EventStatus, HandlerError, ParentWindowHandle, Window, WindowContext, WindowHandler,
+    WindowSettings, WindowSize,
 };
 use copypasta::ClipboardProvider;
-use egui::{pos2, vec2, FullOutput, Pos2, Rect, Rgba, ViewportCommand};
+use egui::{FullOutput, Pos2, Rect, Rgba, ViewportCommand, pos2, vec2};
 use keyboard_types::Modifiers;
-use raw_window_handle::HasRawWindowHandle;
+use raw_window_handle::HasWindowHandle;
 
-use crate::{renderer::Renderer, GraphicsConfig};
+use crate::App;
+use crate::keys::{self, KeyboardBridge};
+use crate::picture::{Drawn, SKIP_UNCHANGED, hold_textures};
+use crate::reentry::Reentry;
+use crate::repaint::NextFrame;
+use crate::{GraphicsConfig, renderer::Renderer};
 
-/// Whether a frame that looks like the one on screen is left undrawn. vxt-plugin. Windows only, where
-/// `Window::is_visible` tells when the window's picture may be missing.
-const SKIP_UNCHANGED: bool = cfg!(target_os = "windows");
+#[cfg(all(feature = "log", not(feature = "tracing")))]
+use log::{error, warn};
+#[cfg(feature = "tracing")]
+use tracing::{error, warn};
 
-/// An unchanged frame is still drawn this long after the last one, in case the system lost the
-/// window's picture (a display change, a restarted graphics driver).
-const REDRAW_AFTER: Duration = Duration::from_secs(1);
-
-/// The frame on screen: all that decides what the renderer draws, besides texture changes.
-/// vxt-plugin.
-struct Drawn {
-    shapes: Vec<egui::epaint::ClippedShape>,
-    physical_size: PhySize,
-    pixels_per_point: f32,
-    bg_color: Rgba,
-    at: Instant,
+/// A realtime-safe handle to request a update & repaint for an egui app.
+///
+/// This can be used, for example, to notify the GUI that the value of a decibel
+/// meter has changed.
+#[derive(Debug, Clone)]
+pub struct RepaintNotifier {
+    repaint: Arc<AtomicBool>,
 }
 
-impl Drawn {
-    /// Whether drawing `new` at `now` would give the picture already on screen. A paint callback is
-    /// the same only if it is the same `Arc`, so a new one always draws.
-    fn covers(&self, new: &FullOutput, physical_size: PhySize, bg_color: Rgba, now: Instant) -> bool {
-        new.textures_delta.is_empty()
-            && now.saturating_duration_since(self.at) < REDRAW_AFTER
-            && self.physical_size == physical_size
-            && self.pixels_per_point == new.pixels_per_point
-            && self.bg_color == bg_color
-            && self.shapes == new.shapes
+impl RepaintNotifier {
+    pub fn new() -> Self {
+        Self {
+            repaint: Arc::new(AtomicBool::new(true)),
+        }
+    }
+
+    pub fn request_repaint(&self) {
+        self.repaint.store(true, Ordering::Relaxed);
+    }
+
+    pub fn request_repaint_with(&self, repaint: bool) {
+        if repaint {
+            self.repaint.store(true, Ordering::Relaxed);
+        }
+    }
+
+    fn repaint_requested(&self) -> bool {
+        self.repaint.swap(false, Ordering::Relaxed)
     }
 }
 
-/// Add the texture changes of a newer frame to those `held` back from frames that were not drawn.
-/// A whole image replaces what was held for its texture, and a freed texture's images are dropped
-/// (`TexturesDelta::append` does both), so that a window hidden for hours holds at most one whole
-/// image per texture. vxt-plugin.
-fn hold_textures(held: &mut egui::TexturesDelta, newer: egui::TexturesDelta) {
-    held.append(newer);
+impl Default for RepaintNotifier {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
-/// Shared bridge allowing host plugin wrappers (e.g. VST3 `IPlugView::onKeyDown`) to query
-/// whether egui currently wants keyboard input and inject translated keyboard events when a host
-/// intercepts keys before the native view receives them.
-#[derive(Default)]
-pub struct KeyboardBridge {
-    wants_keyboard: AtomicBool,
-    events: Mutex<Vec<egui::Event>>,
-    last_push: Mutex<Option<Instant>>,
-    last_native: Mutex<Option<Instant>>,
+/// A frame asked for this long ago and not drawn: the system draws nothing of the window, as when it is
+/// hidden. The app then runs from the window's timer.
+const OVERDUE: Duration = Duration::from_millis(50);
+
+pub(crate) fn report_focus(e: &baseview::Error) {
+    error!("Failed to focus the window: {}", e);
 }
 
-impl KeyboardBridge {
+/// Settings used when creating a new window
+#[derive(Debug, Clone)]
+pub struct EguiWindowSettings {
+    /// The window title.
+    pub title: String,
+
+    /// The size of the window, either in physical or logical coordinates.
+    pub size: Size,
+
+    /// The minimum window size. Set to `None` for no minimum size.
+    pub min_size: Option<Size>,
+    /// The maximum window size. Set to `None` for no maximum size.
+    pub max_size: Option<Size>,
+
+    /// Whether the window can be resized.
+    pub resizable: bool,
+
+    /// The amount of zoom (scaling) to apply. This is applied on top of the
+    /// system's native scaling factor.
+    ///
+    /// The zoom factor can also be changed later with
+    /// [`Context::set_zoom_factor()`](egui::Context::set_zoom_factor).
+    pub zoom_factor: f32,
+
+    /// The graphics configuration
+    pub graphics: GraphicsConfig,
+
+    /// If the window is to be embedded in a parent window, the handle to that window.
+    ///
+    /// If `None`, the window will be standalone.
+    pub parent: Option<ParentWindowHandle>,
+
+    /// If the window expects to have a parent when first displayed.
+    ///
+    /// Setting this will delay the actual creation of the window until the parent is set (unless
+    /// the window is shown first).
+    ///
+    /// If the `parent` field is already set, this does nothing and is ignored.
+    pub wait_for_parent: bool,
+
+    /// A fallback scale factor, if Baseview couldn't get one from the platform.
+    ///
+    /// If the platform does already provide an accurate scaling factor, this doesn't do anything.
+    ///
+    /// If the given fallback scale factor is actually useful and different from the current one
+    /// (1.0 by default), this will resize and redraw the window accordingly.
+    ///
+    /// # Platform compatibility notes.
+    ///
+    /// On Win32, this value is used if running on early versions of Windows 10 (or earlier).
+    ///
+    /// On X11, this value is used if no `Xft.dpi`setting is set.
+    ///
+    /// On macOS, this function is always a no-op.
+    pub fallback_scale_factor: Option<f64>,
+
+    /// A realtime-safe handle to request an update & repaint for an egui app.
+    ///
+    /// This can be used, for example, to notify the GUI that the value of a decibel
+    /// meter has changed.
+    pub repaint_notifier: Option<RepaintNotifier>,
+
+    /// The rate at which the [`repaint_notifier`](EguiWindowSettings::repaint_notifier) will be
+    /// polled.
+    ///
+    /// Defaults to `1.0 / 64.0` seconds.
+    pub repaint_poll_interval: Duration,
+}
+
+impl EguiWindowSettings {
+    #[inline]
     pub fn new() -> Self {
         Self::default()
     }
 
-    pub fn wants_keyboard(&self) -> bool {
-        self.wants_keyboard.load(Ordering::Acquire)
+    /// The window title.
+    #[inline]
+    pub fn with_title(mut self, title: impl Into<String>) -> Self {
+        self.title = title.into();
+        self
     }
 
-    pub(crate) fn set_wants_keyboard(&self, wants: bool) {
-        self.wants_keyboard.store(wants, Ordering::Release);
+    /// The size of the window, either in physical or logical coordinates.
+    #[inline]
+    pub fn with_size(mut self, size: impl Into<Size>) -> Self {
+        self.size = size.into();
+        self
     }
 
-    pub fn push_events(&self, mut new_events: Vec<egui::Event>) {
-        if new_events.is_empty() {
-            return;
-        }
-        if let Ok(mut guard) = self.events.lock() {
-            guard.append(&mut new_events);
-        }
-        if let Ok(mut ts) = self.last_push.lock() {
-            *ts = Some(Instant::now());
-        }
+    /// Sets whether the window can be resized.
+    ///
+    /// Defaults to `true`.
+    #[inline]
+    pub fn with_resizable(mut self, resizable: bool) -> Self {
+        self.resizable = resizable;
+        self
     }
 
-    pub(crate) fn pushed_within(&self, window: Duration) -> bool {
-        self.last_push
-            .lock()
-            .ok()
-            .and_then(|ts| *ts)
-            .is_some_and(|t| t.elapsed() < window)
+    /// The minimum window size. Set to `None` for no minimum size.
+    ///
+    /// Defaults to `None`.
+    #[inline]
+    pub fn with_min_size<S: Into<Size>>(mut self, min_size: Option<S>) -> Self {
+        self.min_size = min_size.map(|s| s.into());
+        self
     }
 
-    /// Records that the window's own key path handled a key, so a bridged copy of the same key is
-    /// dropped when it arrives within the same event tick.
-    pub(crate) fn mark_native_key(&self) {
-        if let Ok(mut ts) = self.last_native.lock() {
-            *ts = Some(Instant::now());
-        }
+    /// The maximum window size. Set to `None` for no maximum size.
+    ///
+    /// Defaults to `None`.
+    #[inline]
+    pub fn with_max_size<S: Into<Size>>(mut self, max_size: Option<S>) -> Self {
+        self.max_size = max_size.map(|s| s.into());
+        self
     }
 
-    /// Whether the window's own key path handled a key within `window`.
-    pub fn native_key_within(&self, window: Duration) -> bool {
-        self.last_native
-            .lock()
-            .ok()
-            .and_then(|ts| *ts)
-            .is_some_and(|t| t.elapsed() < window)
+    /// The amount of zoom (scaling) to apply. This is applied on top of the
+    /// system's native scaling factor.
+    ///
+    /// This is ignored if [`size`](EguiWindowSettings::size) is in physical units.
+    ///
+    /// The zoom factor can also be changed later with
+    /// [`Context::set_zoom_factor()`](egui::Context::set_zoom_factor).
+    #[inline]
+    pub fn with_zoom_factor(mut self, zoom_factor: f32) -> Self {
+        self.zoom_factor = zoom_factor;
+        self
     }
 
-    /// Drops queued text and paste events, so a character typed while a field was active cannot
-    /// land in a field that gets focus later.
-    pub(crate) fn discard_text(&self) {
-        if let Ok(mut guard) = self.events.lock() {
-            guard.retain(|e| !matches!(e, egui::Event::Text(_) | egui::Event::Paste(_)));
-        }
-    }
-
-    pub(crate) fn drain(&self, out: &mut Vec<egui::Event>) -> bool {
-        if let Ok(mut guard) = self.events.lock() {
-            if guard.is_empty() {
-                return false;
-            }
-            out.append(&mut guard);
-            true
-        } else {
-            false
-        }
-    }
-}
-
-pub struct Queue<'a> {
-    bg_color: &'a mut Rgba,
-    close_requested: &'a mut bool,
-    physical_size: &'a mut PhySize,
-}
-
-impl<'a> Queue<'a> {
-    pub(crate) fn new(
-        bg_color: &'a mut Rgba,
-        close_requested: &'a mut bool,
-        physical_size: &'a mut PhySize,
+    /// If the window is to be embedded in a parent window, the handle to that window.
+    ///
+    /// If `None`, the window will be standalone.
+    #[inline]
+    pub fn with_parent<'a, P: HasWindowHandle + 'a>(
+        mut self,
+        parent: impl Into<Option<&'a P>>,
     ) -> Self {
-        Self {
-            bg_color,
-            //renderer,
-            //repaint_requested,
-            close_requested,
-            physical_size,
-        }
+        self.parent = parent.into().map(ParentWindowHandle::from_window);
+        self
     }
 
-    /// Set the background color.
-    pub fn bg_color(&mut self, bg_color: Rgba) {
-        *self.bg_color = bg_color;
+    /// Sets [`wait_for_parent`](Self::wait_for_parent) to the given value.
+    pub fn with_wait_for_parent(mut self, wait_for_parent: bool) -> Self {
+        self.wait_for_parent = wait_for_parent;
+        self
     }
 
-    /// Set size of the window.
-    pub fn resize(&mut self, physical_size: PhySize) {
-        *self.physical_size = physical_size;
+    /// Sets [`wait_for_parent`](Self::wait_for_parent) to `true`.
+    #[inline]
+    pub fn wait_for_parent(mut self) -> Self {
+        self.wait_for_parent = true;
+        self
     }
 
-    /// Close the window.
-    pub fn close_window(&mut self) {
-        *self.close_requested = true;
+    /// Sets [`fallback_scale_factor`](Self::fallback_scale_factor) to the given value.
+    #[inline]
+    pub fn with_fallback_scale_factor(mut self, scale_factor: impl Into<Option<f64>>) -> Self {
+        self.fallback_scale_factor = scale_factor.into();
+        self
+    }
+
+    /// The graphics configuration
+    #[inline]
+    pub fn with_graphics_config(mut self, config: GraphicsConfig) -> Self {
+        self.graphics = config;
+        self
+    }
+
+    /// A clone of the realtime-safe handle to request a update & repaint for an egui app.
+    ///
+    /// This can be used, for example, to notify the GUI that the value of a decibel
+    /// meter has changed.
+    #[inline]
+    pub fn with_repaint_notifier(mut self, repaint_notifier: RepaintNotifier) -> Self {
+        self.repaint_notifier = Some(repaint_notifier);
+        self
+    }
+
+    /// The rate at which the [`repaint_notifier`](EguiWindowSettings::repaint_notifier) will be
+    /// polled in seconds.
+    ///
+    /// Defaults to `1.0 / 64.0` seconds.
+    #[inline]
+    pub fn with_repaint_poll_interval(mut self, interval: Duration) -> Self {
+        self.repaint_poll_interval = interval;
+        self
     }
 }
 
-struct OpenSettings {
-    scale_policy: WindowScalePolicy,
-    logical_width: f64,
-    logical_height: f64,
-    title: String,
-}
-
-impl OpenSettings {
-    fn new(settings: &WindowOpenOptions) -> Self {
-        // WindowScalePolicy does not implement copy/clone.
-        let scale_policy = match &settings.scale {
-            WindowScalePolicy::SystemScaleFactor => WindowScalePolicy::SystemScaleFactor,
-            WindowScalePolicy::ScaleFactor(scale) => WindowScalePolicy::ScaleFactor(*scale),
-        };
-
+impl Default for EguiWindowSettings {
+    fn default() -> Self {
         Self {
-            scale_policy,
-            logical_width: settings.size.width,
-            logical_height: settings.size.height,
-            title: settings.title.clone(),
+            title: String::new(),
+            size: Size::Logical(LogicalSize {
+                width: 300.0,
+                height: 200.0,
+            }),
+            min_size: None,
+            max_size: None,
+            resizable: true,
+            zoom_factor: 1.0,
+            graphics: GraphicsConfig::default(),
+            parent: None,
+            wait_for_parent: false,
+            fallback_scale_factor: None,
+            repaint_notifier: None,
+            repaint_poll_interval: Duration::from_secs_f64(1.0 / 64.0),
         }
     }
+}
+
+/// Represents the surroundings of your app.
+pub struct Frame {
+    renderer: Renderer,
+    window: WindowContext,
+    clear_color: Rgba,
+    key_capture: KeyCapture,
+    keyboard_bridge: Arc<KeyboardBridge>,
+}
+
+impl Frame {
+    fn new(renderer: Renderer, window: WindowContext) -> Self {
+        Self {
+            renderer,
+            window,
+            clear_color: Rgba::BLACK,
+            key_capture: Default::default(),
+            keyboard_bridge: Arc::default(),
+        }
+    }
+
+    /// Set the clear color of the renderer.
+    pub fn set_clear_color(&mut self, clear_color: Rgba) {
+        self.clear_color = clear_color;
+    }
+
+    /// Set how to handle capturing key events from the host.
+    pub fn set_key_capture(&mut self, key_capture: KeyCapture) {
+        self.key_capture = key_capture;
+    }
+
+    /// Set the bridge that carries the keys the host forwards. Call it in [`App::build`].
+    pub fn set_keyboard_bridge(&mut self, bridge: Arc<KeyboardBridge>) {
+        self.keyboard_bridge = bridge;
+    }
+
+    /// Access the internal baseview window.
+    pub fn baseview_window(&self) -> &WindowContext {
+        &self.window
+    }
+
+    /// A reference to the underlying
+    /// [glow](https://docs.rs/glow/0.17.0/x86_64-unknown-linux-gnu/glow/index.html)
+    /// (OpenGL) context.
+    ///
+    /// This can be used, for instance, to:
+    ///
+    /// * Render things to offscreen buffers.
+    /// * Read the pixel buffer from the previous frame (glow::Context::read_pixels).
+    /// * Render things behind the egui windows.
+    ///
+    /// Note that all egui painting is deferred to after the call to App::ui
+    /// (egui only collects egui::Shapes and then egui-baseview paints them all in
+    /// one go later on).
+    #[cfg(feature = "opengl")]
+    pub fn gl(&self) -> &std::sync::Arc<egui_glow::glow::Context> {
+        &self.renderer.glow_context
+    }
+}
+
+/// Describes how to handle capturing key events from the host.
+#[derive(Default, Debug, Clone, PartialEq)]
+pub enum KeyCapture {
+    #[default]
+    /// All keys will be captured from the host.
+    CaptureAll,
+    /// No keys will be captured from the host.
+    IgnoreAll,
+    /// Only the given keys will be captured from the host.
+    CaptureKeys(Vec<keyboard_types::Key>),
+    /// All keys except the given ones will be captured from the host.
+    IgnoreKeys(Vec<keyboard_types::Key>),
+}
+
+struct EguiWindowInner<A: App> {
+    user_app: A,
+    egui_ctx: egui::Context,
+    clipboard_ctx: Option<copypasta::ClipboardContext>,
+    frame: Frame,
+}
+
+/// What came while the app was busy.
+enum Waiting {
+    Event(Event),
+    Resized(WindowSize),
 }
 
 /// Handles an egui-baseview application
-pub struct EguiWindow<State, U>
-where
-    State: 'static + Send,
-    U: FnMut(&mut egui::Ui, &mut Queue, &mut State),
-    U: 'static + Send,
-{
-    user_state: Option<State>,
-    user_update: U,
-
-    egui_ctx: egui::Context,
+pub struct EguiWindow<A: App> {
+    inner: RefCell<EguiWindowInner<A>>,
+    egui_input: RefCell<egui::RawInput>,
     viewport_id: egui::ViewportId,
     start_time: Instant,
-    egui_input: egui::RawInput,
-    /// The pointer in the window's logical points, before any zoom, so that it is handed to egui
-    /// in the zoom it is at when an event is made. Kept when the cursor leaves: a button released
-    /// outside the window is reported there.
-    pointer_pos_logical: Option<Pos2>,
-    /// The modifier keys as last given to egui.
-    modifiers: egui::Modifiers,
-    current_cursor_icon: baseview::MouseCursor,
-
-    renderer: Renderer,
-
-    clipboard_ctx: Option<copypasta::ClipboardContext>,
-
-    physical_size: PhySize,
-    scale_policy: WindowScalePolicy,
-    pixels_per_point: f32,
-    points_per_pixel: f32,
-    bg_color: Rgba,
-    close_requested: bool,
-    repaint_after: Option<Instant>,
-    /// Texture changes of the frames not drawn since the last drawn one (see `hold_textures`).
-    held_textures: egui::TexturesDelta,
+    system_scale_factor: Cell<f64>,
+    zoom_factor: Cell<f32>,
+    /// The pointer in the window's logical points, before egui's zoom, so that it is handed to egui in the
+    /// zoom of the moment.
+    pointer_logical_pos: Cell<Option<egui::Pos2>>,
+    current_cursor_icon: Cell<baseview::MouseCursor>,
+    repaint_notifier: Option<RepaintNotifier>,
+    modifiers: Cell<egui::Modifiers>,
+    poll_repaint_timer_handle: baseview::TimerHandle,
+    poll_interval: Duration,
+    next_frame: NextFrame,
+    reentry: Reentry<Waiting>,
+    /// When the window was asked for the frame that has not come yet.
+    asked: Cell<Option<Instant>>,
+    keyboard_bridge: Arc<KeyboardBridge>,
+    /// Whether egui wanted the keyboard after the last frame.
+    had_keyboard: Cell<bool>,
+    /// The focus to give back when the open field closes.
+    #[cfg(target_os = "windows")]
+    typing: RefCell<Option<crate::windows::Typing>>,
+    /// The buttons held.
+    pressed: RefCell<Vec<egui::PointerButton>>,
+    /// Texture changes of the frames not drawn since the last drawn one (see [`hold_textures`]).
+    held_textures: RefCell<egui::TexturesDelta>,
     /// The frame on screen, or `None` when the next one must be drawn whatever it shows.
-    drawn: Option<Drawn>,
-    keyboard_bridge: Option<Arc<KeyboardBridge>>,
-    had_keyboard_input: bool,
+    drawn: RefCell<Option<Drawn>>,
+
+    // Re-use the allocations from the previous output.
+    full_output: RefCell<FullOutput>,
+
+    pub window: WindowContext,
 }
 
-impl<State, U> EguiWindow<State, U>
-where
-    State: 'static + Send,
-    U: FnMut(&mut egui::Ui, &mut Queue, &mut State),
-    U: 'static + Send,
-{
-    /// egui's zoom factor: the user code's scale of the whole UI over the display's own.
-    fn zoom(&self) -> f32 {
-        self.egui_ctx.zoom_factor()
-    }
-
-    fn new<B>(
-        window: &mut baseview::Window<'_>,
-        open_settings: OpenSettings,
+impl<A: App> EguiWindow<A> {
+    fn new(
+        window: WindowContext,
+        title: String,
         graphics_config: GraphicsConfig,
-        keyboard_bridge: Option<Arc<KeyboardBridge>>,
-        mut build: B,
-        update: U,
-        mut state: State,
-    ) -> EguiWindow<State, U>
-    where
-        B: FnMut(&egui::Context, &mut Queue, &mut State),
-        B: 'static + Send,
-    {
-        let renderer = Renderer::new(window, graphics_config).unwrap_or_else(|err| {
-            // TODO: better error log and not panicking, but that's gonna require baseview changes
-            log::error!("oops! the gpu backend couldn't initialize! \n {err}");
-            panic!("gpu backend failed to initialize: \n {err}")
-        });
+        mut user_app: A,
+        zoom_factor: f32,
+        repaint_notifier: Option<RepaintNotifier>,
+        repaint_poll_interval: Duration,
+    ) -> Result<EguiWindow<A>, HandlerError> {
+        let renderer = Renderer::new(window.clone(), graphics_config)?;
         let egui_ctx = egui::Context::default();
-        // Assume scale for now until there is an event with a new one.
-        let pixels_per_point = match open_settings.scale_policy {
-            WindowScalePolicy::ScaleFactor(scale) => scale,
-            WindowScalePolicy::SystemScaleFactor => 1.0,
-        } as f32;
-        let points_per_pixel = pixels_per_point.recip();
+
+        egui_ctx.set_zoom_factor(zoom_factor);
+
+        let next_frame = NextFrame::default();
+        // The system draws no first frame while the screen is locked. The timer then does.
+        next_frame.ask(Instant::now(), Duration::ZERO);
+        {
+            let next_frame = next_frame.clone();
+            egui_ctx.set_request_repaint_callback(move |request_repaint_info| {
+                next_frame.ask(Instant::now(), request_repaint_info.delay);
+            });
+        }
+
+        let size = window.size();
+
+        let system_scale_factor = size.scale_factor;
+        let total_scale_factor = system_scale_factor * zoom_factor as f64;
+
+        let logical_size: LogicalSize<f64> = size.physical.to_logical(total_scale_factor);
 
         let screen_rect = Rect::from_min_size(
             Pos2::new(0f32, 0f32),
-            vec2(
-                open_settings.logical_width as f32,
-                open_settings.logical_height as f32,
-            ),
+            vec2(logical_size.width as f32, logical_size.height as f32),
         );
 
         let viewport_info = egui::ViewportInfo {
             parent: None,
-            title: Some(open_settings.title),
-            native_pixels_per_point: Some(pixels_per_point),
+            title: Some(title),
+            native_pixels_per_point: Some(system_scale_factor as f32),
             focused: Some(true),
             inner_rect: Some(screen_rect),
             ..Default::default()
@@ -298,444 +460,546 @@ where
         };
         let _ = egui_input.viewports.insert(viewport_id, viewport_info);
 
-        let mut physical_size = PhySize {
-            width: (open_settings.logical_width * pixels_per_point as f64).round() as u32,
-            height: (open_settings.logical_height * pixels_per_point as f64).round() as u32,
-        };
+        let mut frame = Frame::new(renderer, window.clone());
 
-        let mut bg_color = Rgba::BLACK;
-        let mut close_requested = false;
-        let mut queue = Queue::new(&mut bg_color, &mut close_requested, &mut physical_size);
-        (build)(&egui_ctx, &mut queue, &mut state);
+        user_app.build(egui_ctx.clone(), &mut frame)?;
+        let keyboard_bridge = frame.keyboard_bridge.clone();
 
         let clipboard_ctx = match copypasta::ClipboardContext::new() {
             Ok(clipboard_ctx) => Some(clipboard_ctx),
             Err(e) => {
-                log::error!("Failed to initialize clipboard: {}", e);
+                #[cfg(any(feature = "tracing", feature = "log"))]
+                error!("Failed to initialize clipboard: {}", e);
+
+                #[cfg(not(any(feature = "tracing", feature = "log")))]
+                let _ = e;
+
                 None
             }
         };
 
+        let poll_repaint_timer_handle = window.create_timer(repaint_poll_interval)?;
+
         let start_time = Instant::now();
 
-        Self {
-            user_state: Some(state),
-            user_update: update,
-
-            egui_ctx,
+        Ok(Self {
+            inner: RefCell::new(EguiWindowInner {
+                user_app,
+                egui_ctx,
+                clipboard_ctx,
+                frame,
+            }),
             viewport_id,
             start_time,
-            egui_input,
-            pointer_pos_logical: None,
-            modifiers: egui::Modifiers::default(),
-            current_cursor_icon: baseview::MouseCursor::Default,
-
-            renderer,
-
-            clipboard_ctx,
-
-            physical_size,
-            pixels_per_point,
-            points_per_pixel,
-            scale_policy: open_settings.scale_policy,
-            bg_color,
-            close_requested,
-            repaint_after: Some(start_time),
-            held_textures: egui::TexturesDelta::default(),
-            drawn: None,
+            egui_input: egui_input.into(),
+            pointer_logical_pos: None.into(),
+            current_cursor_icon: baseview::MouseCursor::Default.into(),
+            system_scale_factor: system_scale_factor.into(),
+            zoom_factor: zoom_factor.into(),
+            window,
+            repaint_notifier,
+            modifiers: Cell::new(egui::Modifiers::default()),
+            full_output: RefCell::new(FullOutput::default()),
+            poll_repaint_timer_handle,
+            poll_interval: repaint_poll_interval,
+            next_frame,
+            reentry: Reentry::new(),
+            asked: Cell::new(None),
             keyboard_bridge,
-            had_keyboard_input: false,
-        }
+            had_keyboard: Cell::new(false),
+            #[cfg(target_os = "windows")]
+            typing: RefCell::new(None),
+            pressed: RefCell::default(),
+            held_textures: RefCell::default(),
+            drawn: RefCell::new(None),
+        })
     }
 
-    /// Open a new child window.
-    ///
-    /// * `parent` - The parent window.
-    /// * `settings` - The settings of the window.
-    /// * `state` - The initial state of your application.
-    /// * `build` - Called once before the first frame. Allows you to do setup code and to
-    /// call `ctx.set_fonts()`. Optional.
-    /// * `update` - Called before each frame. Here you should update the state of your
-    /// application and build the UI.
-    pub fn open_parented<P, B>(
-        parent: &P,
-        settings: WindowOpenOptions,
-        graphics_config: GraphicsConfig,
-        state: State,
-        build: B,
-        update: U,
-    ) -> WindowHandle
-    where
-        P: HasRawWindowHandle,
-        B: FnMut(&egui::Context, &mut Queue, &mut State),
-        B: 'static + Send,
-    {
-        Self::open_parented_with_bridge(
-            parent,
-            settings,
-            graphics_config,
-            None,
-            state,
-            build,
-            update,
-        )
-    }
-
-    /// Open a new child window with an optional [`KeyboardBridge`] for host-forwarded key events.
-    pub fn open_parented_with_bridge<P, B>(
-        parent: &P,
-        #[allow(unused_mut)] mut settings: WindowOpenOptions,
-        graphics_config: GraphicsConfig,
-        keyboard_bridge: Option<Arc<KeyboardBridge>>,
-        state: State,
-        build: B,
-        update: U,
-    ) -> WindowHandle
-    where
-        P: HasRawWindowHandle,
-        B: FnMut(&egui::Context, &mut Queue, &mut State),
-        B: 'static + Send,
-    {
-        #[cfg(feature = "opengl")]
-        if settings.gl_config.is_none() {
-            settings.gl_config = Some(Default::default());
-        }
-
-        let open_settings = OpenSettings::new(&settings);
-
-        Window::open_parented(
-            parent,
-            settings,
-            move |window: &mut baseview::Window<'_>| -> EguiWindow<State, U> {
-                EguiWindow::new(
-                    window,
-                    open_settings,
-                    graphics_config,
-                    keyboard_bridge,
-                    build,
-                    update,
-                    state,
-                )
-            },
-        )
-    }
-
-    /// Open a new window that blocks the current thread until the window is destroyed.
+    /// Open a new window.
     ///
     /// * `settings` - The settings of the window.
-    /// * `state` - The initial state of your application.
-    /// * `build` - Called once before the first frame. Allows you to do setup code and to
-    /// call `ctx.set_fonts()`. Optional.
-    /// * `update` - Called before each frame. Here you should update the state of your
-    /// application and build the UI.
-    pub fn open_blocking<B>(
-        #[allow(unused_mut)] mut settings: WindowOpenOptions,
-        graphics_config: GraphicsConfig,
-        state: State,
-        build: B,
-        update: U,
-    ) where
-        B: FnMut(&egui::Context, &mut Queue, &mut State),
-        B: 'static + Send,
-    {
-        #[cfg(feature = "opengl")]
-        if settings.gl_config.is_none() {
-            settings.gl_config = Some(Default::default());
-        }
-
-        let open_settings = OpenSettings::new(&settings);
-
-        Window::open_blocking(
-            settings,
-            move |window: &mut baseview::Window<'_>| -> EguiWindow<State, U> {
-                EguiWindow::new(window, open_settings, graphics_config, None, build, update, state)
-            },
-        )
+    /// * `app` - The application to run.
+    pub fn create(settings: EguiWindowSettings, app: A) -> Result<Window, baseview::Error> {
+        Self::create_with_host(settings, app, None)
     }
 
-    /// The pointer in egui points at the current zoom, or `None` before it has been in the window.
-    fn pointer_in_points(&self) -> Option<Pos2> {
-        Some(self.pointer_pos_logical? / self.zoom())
-    }
-
-    /// Update the pressed key modifiers when a mouse event has sent a new set of modifiers.
-    fn update_modifiers(&mut self, modifiers: &Modifiers) {
-        self.set_modifiers(crate::translate::egui_modifiers(*modifiers));
-    }
-
-    /// egui keeps the modifier state itself, and learns of a change from an event.
-    fn set_modifiers(&mut self, modifiers: egui::Modifiers) {
-        if self.modifiers != modifiers {
-            self.modifiers = modifiers;
-            self.egui_input
-                .events
-                .push(egui::Event::ModifiersChanged(modifiers));
-        }
-    }
-}
-
-impl<State, U> WindowHandler for EguiWindow<State, U>
-where
-    State: 'static + Send,
-    U: FnMut(&mut egui::Ui, &mut Queue, &mut State),
-    U: 'static + Send,
-{
-    fn on_frame(&mut self, window: &mut Window) {
-        let Some(state) = &mut self.user_state else {
-            return;
+    /// Open a new window.
+    ///
+    /// * `settings` - The settings of the window.
+    /// * `app` - The application to run.
+    /// * `host` - The baseview ['Host'](baseview::host::Host) callbacks.
+    pub fn create_with_host(
+        settings: EguiWindowSettings,
+        app: A,
+        host: Option<baseview::host::Host>,
+    ) -> Result<Window, baseview::Error> {
+        let size = match settings.size {
+            Size::Logical(size) => Size::Logical(LogicalSize {
+                width: size.width as f64 * settings.zoom_factor as f64,
+                height: size.height as f64 * settings.zoom_factor as f64,
+            }),
+            Size::Physical(size) => Size::Physical(size),
         };
 
-        self.egui_input.time = Some(self.start_time.elapsed().as_secs_f64());
-        // Drain any host-forwarded keyboard events (e.g. VST3 IPlugView::onKeyDown). A bridged
-        // Command+V also becomes a paste, read from the clipboard as the native key path reads it.
-        if let Some(bridge) = &self.keyboard_bridge {
-            if !bridge.wants_keyboard() {
-                bridge.discard_text();
-            }
-            let mut bridged = Vec::new();
-            if bridge.drain(&mut bridged) {
-                self.repaint_after = Some(Instant::now());
-                let clipboard_ctx = &mut self.clipboard_ctx;
-                let paste =
-                    bridged_paste(&bridged, || clipboard_ctx.as_mut()?.get_contents().ok());
-                self.egui_input.events.append(&mut bridged);
-                self.egui_input.events.extend(paste);
+        let mut options = WindowSettings::new()
+            .with_title(settings.title.clone())
+            .with_size(size)
+            .with_min_size::<Size>(settings.min_size)
+            .with_max_size::<Size>(settings.max_size)
+            .with_resizable(settings.resizable)
+            .with_wait_for_parent(settings.wait_for_parent)
+            .with_fallback_scale_factor(settings.fallback_scale_factor);
+
+        options.parent = settings.parent;
+
+        #[cfg(feature = "opengl")]
+        let options = { options.with_gl_config(Some(settings.graphics.gl_config.clone())) };
+
+        Window::create_with_host(
+            options,
+            move |window| {
+                EguiWindow::new(
+                    window,
+                    settings.title,
+                    settings.graphics,
+                    app,
+                    settings.zoom_factor,
+                    settings.repaint_notifier,
+                    settings.repaint_poll_interval,
+                )
+            },
+            host,
+        )
+    }
+
+    fn poll_repaint_timer(&self) {
+        let notified = self
+            .repaint_notifier
+            .as_ref()
+            .is_some_and(RepaintNotifier::repaint_requested);
+        let now = Instant::now();
+        // To the nearest tick of the timer.
+        if notified
+            || self.keyboard_bridge.has_events()
+            || self.next_frame.is_due(now, self.poll_interval / 2)
+        {
+            match self.asked.get() {
+                Some(asked) if now.saturating_duration_since(asked) >= OVERDUE => {
+                    if let Err(e) = self.draw() {
+                        error!("Failed to draw a frame: {}", e);
+                    }
+                }
+                Some(_) => {}
+                None => {
+                    self.asked.set(Some(now));
+                    self.window.request_redraw();
+                }
             }
         }
+    }
 
-        // The screen in points follows egui's zoom factor, as egui-winit's does: the user code
-        // zooms the whole UI with it. egui runs a discarded pass again itself; the kit's
-        // `window::apply_zoom` gives the repeat the window as it is then.
-        self.egui_input.screen_rect = Some(calculate_screen_rect(
-            self.physical_size,
-            self.points_per_pixel / self.egui_ctx.zoom_factor(),
-        ));
-        // `egui_ctx` and the fields the pass changes alone: `state` borrows `user_state`.
-        let user_update = &mut self.user_update;
-        let mut queue = Queue::new(
-            &mut self.bg_color,
-            &mut self.close_requested,
-            &mut self.physical_size,
-        );
-        let mut full_output = self.egui_ctx.run_ui(self.egui_input.take(), |ui| {
-            user_update(ui, &mut queue, state);
-        });
-
-        if self.close_requested {
-            window.close();
+    /// How many of the units that a scroll by pixels comes in make a point of egui. macOS counts logical
+    /// points.
+    fn pixel_scroll_scale(&self) -> f32 {
+        let zoom = self.inner.borrow().egui_ctx.zoom_factor();
+        if cfg!(target_os = "macos") {
+            zoom
+        } else {
+            zoom * self.window.scale_factor() as f32
         }
+    }
+
+    /// The pointer in egui's points, or `None` before it has been in the window.
+    fn pointer_in_points(&self) -> Option<Pos2> {
+        Some(self.pointer_logical_pos.get()? / self.inner.borrow().egui_ctx.zoom_factor())
+    }
+
+    /// Lets go of the buttons when another window has taken the mouse, as a dialog does in the middle of a
+    /// drag. Their release goes to that window.
+    #[cfg(target_os = "windows")]
+    fn release_lost_buttons(&self) {
+        if self.pressed.borrow().is_empty() || crate::windows::has_mouse(&self.window) {
+            return;
+        }
+        let Some(pos) = self.pointer_in_points() else {
+            return;
+        };
+        let mut input = self.egui_input.borrow_mut();
+        for button in self.pressed.take() {
+            input.events.push(egui::Event::PointerButton {
+                pos,
+                button,
+                pressed: false,
+                modifiers: self.modifiers.get(),
+            });
+        }
+        input.events.push(egui::Event::PointerGone);
+    }
+
+    /// Hands egui the keys that the host forwarded. A bridged Command+V also becomes a paste.
+    fn take_bridged_keys(&self) {
+        let bridge = &self.keyboard_bridge;
+        if !bridge.wants_keyboard() {
+            bridge.discard_text();
+        }
+        let mut events = Vec::new();
+        if bridge.drain(&mut events) {
+            let mut inner = self.inner.borrow_mut();
+            let clipboard = &mut inner.clipboard_ctx;
+            let paste = keys::bridged_paste(&events, || clipboard.as_mut()?.get_contents().ok());
+            let mut input = self.egui_input.borrow_mut();
+            input.events.append(&mut events);
+            input.events.extend(paste);
+        }
+    }
+
+    /// Takes the keyboard when a text field opens: an embedded window gets no keys until it has the focus,
+    /// and some hosts take it back. On Windows the host gets it again when the field closes, so that its
+    /// shortcuts work.
+    fn follow_field(&self, wants_keyboard: bool) {
+        let had = self.had_keyboard.replace(wants_keyboard);
+        self.keyboard_bridge.set_wants_keyboard(wants_keyboard);
+        if !wants_keyboard {
+            self.keyboard_bridge.discard_text();
+        }
+        if wants_keyboard && !had {
+            self.take_focus();
+        }
+        #[cfg(target_os = "windows")]
+        if had && !wants_keyboard {
+            let typing = self.typing.take();
+            if let Some(typing) = typing {
+                crate::windows::end_typing(&self.window, typing);
+            }
+        }
+    }
+
+    fn take_focus(&self) {
+        #[cfg(target_os = "windows")]
+        {
+            let before = self.typing.take();
+            let typing = crate::windows::begin_typing(&self.window, before);
+            self.typing.replace(Some(typing));
+        }
+        #[cfg(not(target_os = "windows"))]
+        if let Err(e) = self.window.focus() {
+            report_focus(&e);
+        }
+    }
+
+    fn deliver(&self, waiting: Waiting) {
+        match waiting {
+            Waiting::Event(event) => {
+                self.event_now(event);
+            }
+            Waiting::Resized(size) => self.resized_now(size),
+        }
+    }
+
+    fn draw_now(&self) -> Result<(), HandlerError> {
+        self.next_frame.begin();
+        self.asked.set(None);
+        #[cfg(target_os = "windows")]
+        self.release_lost_buttons();
+        self.take_bridged_keys();
+
+        let (egui_input, logical_size) = {
+            let mut egui_input = self.egui_input.borrow_mut();
+            egui_input.time = Some(self.start_time.elapsed().as_secs_f64());
+
+            let zoom_factor = self.zoom_factor.get();
+
+            let size = self.window.size();
+            let logical_size: LogicalSize<f32> = size
+                .physical
+                .to_logical(size.scale_factor * zoom_factor as f64);
+
+            let screen_rect = Rect::from_min_size(
+                Pos2::new(0f32, 0f32),
+                vec2(logical_size.width, logical_size.height),
+            );
+
+            egui_input.screen_rect = Some(screen_rect);
+            (egui_input.take(), logical_size)
+        };
+
+        // Re-use the allocations from the previous output.
+        let mut full_output = self.full_output.borrow_mut();
+
+        *full_output = {
+            let mut inner = self.inner.borrow_mut();
+            let EguiWindowInner {
+                user_app,
+                egui_ctx,
+                clipboard_ctx: _,
+                frame,
+            } = &mut *inner;
+
+            egui_ctx.run_ui(egui_input, |ui| user_app.ui(ui, frame))
+        };
 
         let Some(viewport_output) = full_output.viewport_output.get(&self.viewport_id) else {
             // The main window was closed by egui.
             full_output.textures_delta.clear();
-            window.close();
-            return;
+            self.window.request_close();
+            return Ok(());
         };
 
-        let mut inner_size = None;
+        let mut new_size = None;
+        let new_zoom = { self.inner.borrow().egui_ctx.zoom_factor() };
+
+        if self.zoom_factor.get() != new_zoom {
+            self.zoom_factor.set(new_zoom);
+
+            let mut inner = self.inner.borrow_mut();
+
+            inner.egui_ctx.set_zoom_factor(new_zoom);
+            inner.user_app.zoom_factor_changed(new_zoom);
+
+            new_size = Some(Size::Logical(LogicalSize::new(
+                (logical_size.width * new_zoom) as f64,
+                (logical_size.height * new_zoom) as f64,
+            )));
+        }
+
         for command in viewport_output.commands.iter() {
             match command {
                 ViewportCommand::Close => {
-                    window.close();
+                    self.window.request_close();
                 }
-                ViewportCommand::InnerSize(size) => inner_size = Some(*size),
+                ViewportCommand::InnerSize(size) => {
+                    new_size = Some(Size::Logical(LogicalSize::new(
+                        (size.x * new_zoom) as f64,
+                        (size.y * new_zoom) as f64,
+                    )));
+                }
+                ViewportCommand::Focus => {
+                    self.window.focus()?;
+                }
                 _ => {}
             }
         }
-        // As egui counts them, the size is in zoomed points, and the window takes logical ones.
-        // Only the last request of the frame counts: an earlier pass may have asked at the old zoom.
-        if let Some(size) = inner_size {
-            window.resize(window_size_for(size, self.egui_ctx.zoom_factor()));
-        }
 
-        let now = Instant::now();
-        let due = if let Some(t) = self.repaint_after {
-            now >= t || viewport_output.repaint_delay.is_zero()
-        } else {
-            viewport_output.repaint_delay.is_zero()
-        };
-        // Texture changes are handed out once. A frame that has some is painted even if nothing
-        // asked for a repaint, or they would be lost (and egui panics on that in debug builds). A
-        // window that cannot be seen holds them instead, below.
-        let do_repaint_now = due || !full_output.textures_delta.is_empty();
+        // A new zoom asks for the size that the window has, but rounded to points.
+        let has = self.window.size();
+        let new_size = new_size.filter(|size| {
+            let size = size.to_logical::<f64>(has.scale_factor);
+            (size.width - has.logical.width as f64).abs() >= 1.0
+                || (size.height - has.logical.height as f64).abs() >= 1.0
+        });
 
-        if do_repaint_now && !window.is_visible() {
-            // vxt-plugin: nobody can see the frame, so it is not drawn. Presenting it costs CPU
-            // time, with some OpenGL drivers most of a core. The passes above still ran, since the
-            // user code does more than draw. The first tick after the window is back draws.
-            hold_textures(&mut self.held_textures, std::mem::take(&mut full_output.textures_delta));
-            self.drawn = None;
-            self.repaint_after = Some(now);
-        } else if do_repaint_now
-            && self.drawn.as_ref().is_some_and(|drawn| {
-                drawn.covers(&full_output, self.physical_size, self.bg_color, now)
-            })
-        {
-            // vxt-plugin: the picture on screen is already this one. Checked again at the next tick.
-            self.repaint_after = Some(now);
-        } else if do_repaint_now {
-            if !self.held_textures.is_empty() {
-                let newer = std::mem::take(&mut full_output.textures_delta);
-                hold_textures(&mut self.held_textures, newer);
-                full_output.textures_delta = std::mem::take(&mut self.held_textures);
+        if let Some(new_size) = new_size {
+            if let Err(e) = self.window.resize(new_size) {
+                error!("Failed to resize window: {}", e);
             }
-            self.drawn = SKIP_UNCHANGED.then(|| Drawn {
-                shapes: full_output.shapes.clone(),
-                physical_size: self.physical_size,
-                pixels_per_point: full_output.pixels_per_point,
-                bg_color: self.bg_color,
-                at: now,
-            });
-            // The pixels per point of the last pass: the one its shapes were laid out at.
-            self.renderer.render(
-                #[cfg(feature = "opengl")]
-                window,
-                self.bg_color,
-                self.physical_size,
-                full_output.pixels_per_point,
-                &mut self.egui_ctx,
-                &mut full_output,
-            );
-
-            self.repaint_after = None;
-        } else if let Some(repaint_after) = now.checked_add(viewport_output.repaint_delay) {
-            // Schedule to repaint after the requested time has elapsed.
-            self.repaint_after = Some(repaint_after);
         }
 
-        for command in full_output.platform_output.commands {
-            match command {
-                egui::OutputCommand::CopyText(text) => {
-                    if let Some(clipboard_ctx) = &mut self.clipboard_ctx {
-                        if let Err(err) = clipboard_ctx.set_contents(text) {
-                            log::error!("Copy/Cut error: {}", err);
+        {
+            let mut inner = self.inner.borrow_mut();
+            let EguiWindowInner {
+                user_app: _,
+                egui_ctx,
+                clipboard_ctx,
+                frame,
+            } = &mut *inner;
+
+            let size = self.window.size().physical;
+            let now = Instant::now();
+            #[cfg(target_os = "windows")]
+            let is_visible = crate::windows::is_visible(&self.window);
+            #[cfg(not(target_os = "windows"))]
+            let is_visible = true;
+            let mut drawn = self.drawn.borrow_mut();
+            let mut held = self.held_textures.borrow_mut();
+            if !is_visible {
+                // Nobody can see the frame, and presenting it costs CPU time, with some OpenGL drivers most
+                // of a core. The app still ran, as it does more than draw.
+                hold_textures(&mut held, std::mem::take(&mut full_output.textures_delta));
+                *drawn = None;
+            } else if !drawn
+                .as_ref()
+                .is_some_and(|drawn| drawn.covers(&full_output, size, frame.clear_color, now))
+            {
+                if !held.is_empty() {
+                    hold_textures(&mut held, std::mem::take(&mut full_output.textures_delta));
+                    full_output.textures_delta = std::mem::take(&mut held);
+                }
+                *drawn = SKIP_UNCHANGED.then(|| Drawn {
+                    shapes: full_output.shapes.clone(),
+                    physical_size: size,
+                    pixels_per_point: full_output.pixels_per_point,
+                    bg_color: frame.clear_color,
+                    at: now,
+                });
+                // The pixels per point of the last pass: the one its shapes were laid out at.
+                let pixels_per_point = full_output.pixels_per_point;
+                if let Err(e) = frame.renderer.render(
+                    &self.window,
+                    frame.clear_color,
+                    size,
+                    pixels_per_point,
+                    egui_ctx,
+                    &mut full_output,
+                ) {
+                    error!("Failed to draw a frame: {}", e);
+                    hold_textures(&mut held, std::mem::take(&mut full_output.textures_delta));
+                    *drawn = None;
+                }
+            }
+
+            for command in full_output.platform_output.commands.drain(..) {
+                match command {
+                    egui::OutputCommand::CopyText(text) => {
+                        if let Some(clipboard_ctx) = clipboard_ctx.as_mut()
+                            && let Err(err) = clipboard_ctx.set_contents(text)
+                        {
+                            #[cfg(any(feature = "tracing", feature = "log"))]
+                            error!("Copy/Cut error: {}", err);
+
+                            #[cfg(not(any(feature = "tracing", feature = "log")))]
+                            let _ = err;
                         }
                     }
-                }
-                egui::OutputCommand::CopyImage(_) => {
-                    log::warn!("Copying images is not supported in egui_baseview.");
-                }
-                // Only for platforms with a primary selection to fill.
-                egui::OutputCommand::TextSelectionSettled(_) => {}
-                egui::OutputCommand::OpenUrl(open_url) => {
-                    if let Err(err) = open::that_detached(&open_url.url) {
-                        log::error!("Open error: {}", err);
+                    egui::OutputCommand::CopyImage(_) => {
+                        #[cfg(any(feature = "tracing", feature = "log"))]
+                        warn!("Copying images is not supported in egui_baseview.");
                     }
+                    egui::OutputCommand::OpenUrl(open_url) => {
+                        if let Err(err) = open::that_detached(&open_url.url) {
+                            #[cfg(any(feature = "tracing", feature = "log"))]
+                            error!("Open error: {}", err);
+
+                            #[cfg(not(any(feature = "tracing", feature = "log")))]
+                            let _ = err;
+                        }
+                    }
+                    // TODO?
+                    egui::OutputCommand::TextSelectionSettled(_) => {}
                 }
             }
         }
 
         let cursor_icon =
             crate::translate::translate_cursor_icon(full_output.platform_output.cursor_icon);
-        if self.current_cursor_icon != cursor_icon {
-            self.current_cursor_icon = cursor_icon;
+        if self.current_cursor_icon.get() != cursor_icon {
+            self.current_cursor_icon.set(cursor_icon);
 
-            // TODO: Set mouse cursor for MacOS once baseview supports it.
-            #[cfg(not(target_os = "macos"))]
-            window.set_mouse_cursor(cursor_icon);
+            self.window.set_mouse_cursor(cursor_icon)?;
         }
 
-        let wants_kb =
-            self.egui_ctx.egui_wants_keyboard_input() || full_output.platform_output.ime.is_some();
-        if let Some(bridge) = &self.keyboard_bridge {
-            bridge.set_wants_keyboard(wants_kb);
-            if !wants_kb {
-                bridge.discard_text();
-            }
-        }
-
-        // On macOS, baseview's mouseDown does not call makeFirstResponder, so clicking back into
-        // an embedded plugin view inside a DAW (e.g. REAPER's FX chain) leaves the host view as
-        // firstResponder and drops all keystrokes. Claim firstResponder whenever a text field
-        // becomes active. On Linux an embedded window gets no keys until it takes the input
-        // focus, so it does the same. On Windows too, and there the focus goes back to the host
-        // when the field closes, so that its shortcuts work again.
-        let newly_wanted = wants_kb && !self.had_keyboard_input;
-        #[cfg(target_os = "windows")]
-        if newly_wanted {
-            window.begin_typing();
-        } else if !wants_kb && self.had_keyboard_input {
-            window.end_typing();
-        }
-        self.had_keyboard_input = wants_kb;
-        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        // A temporary workaround for keyboard input not working sometimes.
+        // See https://codeberg.org/RustAudio/egui-baseview/issues/20
+        #[cfg(feature = "keyboard_focus_workaround")]
         {
-            if newly_wanted {
-                window.focus();
-                if let Some(vp) = self.egui_input.viewports.get_mut(&self.viewport_id) {
-                    vp.focused = Some(true);
-                }
+            if !full_output.platform_output.events.is_empty()
+                || full_output.platform_output.ime.is_some()
+            {
+                self.window.focus();
             }
         }
+
+        let wants_keyboard = self.inner.borrow().egui_ctx.egui_wants_keyboard_input()
+            || full_output.platform_output.ime.is_some();
+        self.follow_field(wants_keyboard);
+
+        // baseview draws at most every 15 ms on Windows, so a frame wanted at once is asked for here.
+        // Elsewhere it draws at the rate of the display, and the window's timer paces the frames.
+        if cfg!(target_os = "windows") && self.next_frame.is_due(Instant::now(), Duration::ZERO) {
+            self.asked.set(Some(Instant::now()));
+            self.window.request_redraw();
+        }
+
+        Ok(())
     }
 
-    fn on_event(&mut self, window: &mut Window, event: Event) -> EventStatus {
-        #[cfg(target_os = "linux")]
-        let _ = &window;
+    fn resized_now(&self, new_size: WindowSize) {
+        let zoom_factor = self.inner.borrow().egui_ctx.zoom_factor();
+
+        let total_scale_factor = new_size.scale_factor * zoom_factor as f64;
+        let logical_size: LogicalSize<f64> = new_size.physical.to_logical(total_scale_factor);
+
+        let screen_rect = Rect::from_min_size(
+            Pos2::new(0f32, 0f32),
+            vec2(logical_size.width as f32, logical_size.height as f32),
+        );
+
+        let mut egui_input = self.egui_input.borrow_mut();
+
+        egui_input.screen_rect = Some(screen_rect);
+
+        let viewport_info = egui_input.viewports.get_mut(&self.viewport_id).unwrap();
+        viewport_info.native_pixels_per_point = Some(new_size.scale_factor as f32);
+        viewport_info.inner_rect = Some(screen_rect);
+
+        self.system_scale_factor.set(new_size.scale_factor);
+
+        let mut inner = self.inner.borrow_mut();
+
+        inner.user_app.resized(WindowSize {
+            physical: new_size.physical,
+            logical: logical_size,
+            scale_factor: total_scale_factor,
+        });
+    }
+
+    fn event_now(&self, event: Event) -> EventStatus {
+        let mut return_status = EventStatus::Captured;
+
+        let mut egui_input = self.egui_input.borrow_mut();
+
+        let mut do_repaint = true;
+
         match &event {
             baseview::Event::Mouse(event) => match event {
                 baseview::MouseEvent::CursorMoved {
                     position,
                     modifiers,
                 } => {
-                    self.update_modifiers(modifiers);
+                    update_modifiers(&self.modifiers, modifiers, &mut egui_input);
 
-                    self.pointer_pos_logical = Some(pos2(position.x as f32, position.y as f32));
+                    let logical_pos: LogicalPosition<f32> =
+                        position.to_logical(self.system_scale_factor.get());
+                    self.pointer_logical_pos
+                        .set(Some(pos2(logical_pos.x, logical_pos.y)));
                     if let Some(pos) = self.pointer_in_points() {
-                        self.egui_input.events.push(egui::Event::PointerMoved(pos));
+                        egui_input.events.push(egui::Event::PointerMoved(pos));
                     }
                 }
                 baseview::MouseEvent::ButtonPressed { button, modifiers } => {
-                    self.update_modifiers(modifiers);
+                    update_modifiers(&self.modifiers, modifiers, &mut egui_input);
 
-                    // Ensure our embedded NSView reclaims firstResponder on click in macOS DAWs
-                    // (e.g. REAPER FX chain), so text fields receive keyDown and show their caret.
-                    #[cfg(target_os = "macos")]
+                    if let Some(pos) = self.pointer_in_points()
+                        && let Some(button) = crate::translate::translate_mouse_button(*button)
                     {
-                        if !window.has_focus() {
-                            window.focus();
-                            if let Some(vp) = self.egui_input.viewports.get_mut(&self.viewport_id) {
-                                vp.focused = Some(true);
-                            }
-                            self.egui_input.events.push(egui::Event::WindowFocused(true));
-                        }
-                    }
-                    // Back in the editor with the field still open, after the user went to another window.
-                    #[cfg(target_os = "windows")]
-                    if self.had_keyboard_input && !window.has_focus() {
-                        window.begin_typing();
-                    }
-
-                    if let Some(pos) = self.pointer_in_points() {
-                        if let Some(button) = crate::translate::translate_mouse_button(*button) {
-                            self.egui_input.events.push(egui::Event::PointerButton {
-                                pos,
-                                button,
-                                pressed: true,
-                                modifiers: self.modifiers,
-                            });
-                        }
+                        self.pressed.borrow_mut().push(button);
+                        egui_input.events.push(egui::Event::PointerButton {
+                            pos,
+                            button,
+                            pressed: true,
+                            modifiers: self.modifiers.get(),
+                        });
                     }
                 }
                 baseview::MouseEvent::ButtonReleased { button, modifiers } => {
-                    self.update_modifiers(modifiers);
+                    update_modifiers(&self.modifiers, modifiers, &mut egui_input);
 
-                    if let Some(pos) = self.pointer_in_points() {
-                        if let Some(button) = crate::translate::translate_mouse_button(*button) {
-                            self.egui_input.events.push(egui::Event::PointerButton {
-                                pos,
-                                button,
-                                pressed: false,
-                                modifiers: self.modifiers,
-                            });
-                        }
+                    if let Some(pos) = self.pointer_in_points()
+                        && let Some(button) = crate::translate::translate_mouse_button(*button)
+                    {
+                        self.pressed.borrow_mut().retain(|held| *held != button);
+                        egui_input.events.push(egui::Event::PointerButton {
+                            pos,
+                            button,
+                            pressed: false,
+                            modifiers: self.modifiers.get(),
+                        });
                     }
                 }
                 baseview::MouseEvent::WheelScrolled {
                     delta: scroll_delta,
                     modifiers,
                 } => {
-                    self.update_modifiers(modifiers);
+                    update_modifiers(&self.modifiers, modifiers, &mut egui_input);
 
                     #[allow(unused_mut)]
                     let (unit, mut delta) = match scroll_delta {
@@ -745,7 +1009,7 @@ where
 
                         baseview::ScrollDelta::Pixels { x, y } => (
                             egui::MouseWheelUnit::Point,
-                            egui::vec2(*x, *y) * self.points_per_pixel / self.zoom(),
+                            egui::vec2(*x, *y) / self.pixel_scroll_scale(),
                         ),
                     };
 
@@ -757,73 +1021,43 @@ where
                         delta.x *= -1.0;
                     }
 
-                    self.egui_input.events.push(egui::Event::MouseWheel {
+                    egui_input.events.push(egui::Event::MouseWheel {
                         unit,
                         delta,
-                        modifiers: self.modifiers,
+                        modifiers: self.modifiers.get(),
                         phase: egui::TouchPhase::Move,
                         source: egui::MouseWheelSource::Unknown,
                     });
                 }
-                // Always reported: the kit's `window::apply_zoom` holds it back during a drag.
                 baseview::MouseEvent::CursorLeft => {
-                    self.egui_input.events.push(egui::Event::PointerGone);
+                    // The position stays, so that a button released outside is still reported.
+                    egui_input.events.push(egui::Event::PointerGone);
                 }
-                _ => {}
+                _ => do_repaint = false,
             },
             baseview::Event::Keyboard(event) => {
-                use keyboard_types::Code;
+                update_modifiers(&self.modifiers, &event.modifiers, &mut egui_input);
 
                 let pressed = event.state == keyboard_types::KeyState::Down;
 
-                let mut m = self.modifiers;
-                match event.code {
-                    Code::ShiftLeft | Code::ShiftRight => m.shift = pressed,
-                    Code::ControlLeft | Code::ControlRight => {
-                        m.ctrl = pressed;
+                let modifiers = self.modifiers.get();
+                let wants = self.inner.borrow().egui_ctx.egui_wants_keyboard_input();
 
-                        #[cfg(not(target_os = "macos"))]
-                        {
-                            m.command = pressed;
-                        }
-                    }
-                    Code::AltLeft | Code::AltRight => m.alt = pressed,
-                    Code::MetaLeft | Code::MetaRight => {
-                        #[cfg(target_os = "macos")]
-                        {
-                            m.mac_cmd = pressed;
-                            m.command = pressed;
-                        }
-                        // prevent `rustfmt` from breaking this
-                    }
-                    _ => (),
-                }
-                self.set_modifiers(m);
-
-                let wants = self.egui_ctx.egui_wants_keyboard_input();
-                // A bridged copy of this key already reached the host and egui within the same event
-                // tick. The window's own events for it are dropped, and the event is captured so the
-                // host does not act on the key a second time.
-                if self
-                    .keyboard_bridge
-                    .as_ref()
-                    .is_some_and(|b| b.pushed_within(Duration::from_millis(8)))
-                {
+                // The host has already forwarded this key, so egui has it. The host must not act on it again.
+                if self.keyboard_bridge.pushed_within(keys::SAME_KEY) {
                     return EventStatus::Captured;
                 }
-                if let Some(bridge) = &self.keyboard_bridge {
-                    if marks_native_key(pressed, &event.key) {
-                        bridge.mark_native_key();
-                    }
+                if keys::marks_native_key(pressed, &event.key) {
+                    self.keyboard_bridge.mark_native_key();
                 }
 
                 if let Some(key) = crate::translate::translate_virtual_key(&event.key) {
-                    self.egui_input.events.push(egui::Event::Key {
+                    egui_input.events.push(egui::Event::Key {
                         key,
                         physical_key: None,
                         pressed,
                         repeat: event.repeat,
-                        modifiers: self.modifiers,
+                        modifiers,
                     });
                 }
 
@@ -832,160 +1066,192 @@ where
                     // so we detect these things manually:
                     //
                     // TODO: See if this is an issue in baseview as well.
-                    if is_cut_command(self.modifiers, event.code) {
-                        self.egui_input.events.push(egui::Event::Cut);
-                    } else if is_copy_command(self.modifiers, event.code) {
-                        self.egui_input.events.push(egui::Event::Copy);
-                    } else if is_paste_command(self.modifiers, event.code) {
-                        if wants {
-                            if let Some(clipboard_ctx) = &mut self.clipboard_ctx {
-                                match clipboard_ctx.get_contents() {
-                                    Ok(contents) => {
-                                        self.egui_input.events.push(egui::Event::Text(contents))
-                                    }
-                                    Err(err) => {
-                                        log::error!("Paste error: {}", err);
-                                    }
+                    if is_cut_command(modifiers, event.code) {
+                        egui_input.events.push(egui::Event::Cut);
+                    } else if is_copy_command(modifiers, event.code) {
+                        egui_input.events.push(egui::Event::Copy);
+                    } else if is_paste_command(modifiers, event.code) {
+                        if wants
+                            && let Some(clipboard_ctx) = self.inner.borrow_mut().clipboard_ctx.as_mut()
+                        {
+                            match clipboard_ctx.get_contents() {
+                                Ok(contents) => egui_input.events.push(egui::Event::Text(contents)),
+                                Err(err) => {
+                                    #[cfg(any(feature = "tracing", feature = "log"))]
+                                    error!("Paste error: {}", err);
+
+                                    #[cfg(not(any(feature = "tracing", feature = "log")))]
+                                    let _ = err;
                                 }
                             }
                         }
-                    } else if let keyboard_types::Key::Character(written) = &event.key {
-                        let modifiers = self.modifiers;
-                        if pushes_text(wants, modifiers.ctrl, modifiers.command) {
-                            self.egui_input
-                                .events
-                                .push(egui::Event::Text(written.clone()));
-                        }
+                    } else if let keyboard_types::Key::Character(written) = &event.key
+                        && keys::pushes_text(wants, modifiers.ctrl, modifiers.command)
+                    {
+                        egui_input.events.push(egui::Event::Text(written.clone()));
                     }
                 }
 
-                self.repaint_after = Some(Instant::now());
-                // Nothing is typed into a field that is not active, so the key is not text. Egui
-                // still sees it, and the host gets it too unless egui took it.
-                return key_event_status(wants);
+                match &self.inner.borrow().frame.key_capture {
+                    KeyCapture::CaptureAll => {}
+                    KeyCapture::IgnoreAll => return_status = EventStatus::Ignored,
+                    KeyCapture::CaptureKeys(keys) => {
+                        if !keys.contains(&event.key) {
+                            return_status = EventStatus::Ignored
+                        }
+                    }
+                    KeyCapture::IgnoreKeys(keys) => {
+                        if keys.contains(&event.key) {
+                            return_status = EventStatus::Ignored
+                        }
+                    }
+                }
             }
             baseview::Event::Window(event) => match event {
-                baseview::WindowEvent::Resized(window_info) => {
-                    self.pixels_per_point = match self.scale_policy {
-                        WindowScalePolicy::ScaleFactor(scale) => scale,
-                        WindowScalePolicy::SystemScaleFactor => window_info.scale(),
-                    } as f32;
-                    self.points_per_pixel = self.pixels_per_point.recip();
-
-                    self.physical_size = window_info.physical_size();
-
-                    let screen_rect = calculate_screen_rect(
-                        self.physical_size,
-                        self.points_per_pixel / self.zoom(),
-                    );
-
-                    self.egui_input.screen_rect = Some(screen_rect);
-
-                    let viewport_info = self
-                        .egui_input
-                        .viewports
-                        .get_mut(&self.viewport_id)
-                        .unwrap();
-                    viewport_info.native_pixels_per_point = Some(self.pixels_per_point);
-                    viewport_info.inner_rect = Some(screen_rect);
-
-                    // Schedule to repaint on the next frame.
-                    self.repaint_after = Some(Instant::now());
-                }
                 baseview::WindowEvent::Focused => {
-                    self.egui_input
-                        .events
-                        .push(egui::Event::WindowFocused(true));
-                    self.egui_input
+                    egui_input.events.push(egui::Event::WindowFocused(true));
+                    egui_input
                         .viewports
                         .get_mut(&self.viewport_id)
                         .unwrap()
                         .focused = Some(true);
                 }
                 baseview::WindowEvent::Unfocused => {
-                    // egui drops its modifiers when focus is lost; so does this copy, so that a
-                    // key still held on the way back is reported again.
-                    self.modifiers = egui::Modifiers::default();
-                    self.egui_input
-                        .events
-                        .push(egui::Event::WindowFocused(false));
-                    self.egui_input
+                    // egui forgets the modifier keys with the focus.
+                    self.modifiers.set(egui::Modifiers::default());
+                    egui_input.events.push(egui::Event::WindowFocused(false));
+                    egui_input
                         .viewports
                         .get_mut(&self.viewport_id)
                         .unwrap()
                         .focused = Some(false);
                 }
-                baseview::WindowEvent::WillClose => {
-                    // Delete GL objects while the window's context still exists (see renderer.rs).
-                    self.renderer.destroy(window);
-                }
+                baseview::WindowEvent::WillClose => {}
+                _ => {}
             },
+            _ => do_repaint = false,
         }
 
-        EventStatus::Captured
+        if do_repaint {
+            self.next_frame.ask(Instant::now(), Duration::ZERO);
+        }
+
+        // For keyboard events, also check if egui actually wants keyboard input
+        // This allows DAW shortcuts (spacebar, etc.) to pass through when no text field is focused
+        match &event {
+            baseview::Event::Keyboard(_) => {
+                let egui_ctx = &self.inner.borrow().egui_ctx;
+                if return_status == EventStatus::Captured && !egui_ctx.egui_wants_keyboard_input() {
+                    EventStatus::Ignored
+                } else {
+                    return_status
+                }
+            }
+            baseview::Event::Mouse(_) => {
+                let egui_ctx = &self.inner.borrow().egui_ctx;
+                if egui_ctx.egui_is_using_pointer() || egui_ctx.egui_wants_pointer_input() {
+                    EventStatus::Captured
+                } else {
+                    EventStatus::Ignored
+                }
+            }
+            baseview::Event::Window(_) => EventStatus::Captured,
+            _ => EventStatus::Ignored,
+        }
     }
 }
 
-impl<State, U> Drop for EguiWindow<State, U>
-where
-    State: 'static + Send,
-    U: FnMut(&mut egui::Ui, &mut Queue, &mut State),
-    U: 'static + Send,
-{
-    fn drop(&mut self) {
-        // Texture changes of frames never drawn die with the window; egui asserts that they are
-        // dropped on purpose.
-        self.held_textures.clear();
-    }
-}
-
-/// Whether a native key event should mark the bridge. Only a press of a key egui gets (a character,
-/// or a key `translate_virtual_key` maps) counts. Modifier-only events and key releases do not, so a
-/// Shift press cannot make the bridge drop a letter the host forwards a moment later.
-fn marks_native_key(pressed: bool, key: &keyboard_types::Key) -> bool {
-    pressed
-        && (matches!(key, keyboard_types::Key::Character(_))
-            || crate::translate::translate_virtual_key(key).is_some())
-}
-
-/// Whether a key from the window's own path adds its text: only when egui wants the keyboard and
-/// neither Control nor Command is held.
-fn pushes_text(egui_wants_keyboard: bool, ctrl: bool, command: bool) -> bool {
-    egui_wants_keyboard && !ctrl && !command
-}
-
-/// The status a key event returns to the host: `Captured` when egui wants the keyboard, so the
-/// host does not also act on the key, and `Ignored` otherwise, so Space reaches the host's
-/// transport and the host's shortcuts still work while no text field is being typed into.
-fn key_event_status(egui_wants_keyboard: bool) -> EventStatus {
-    if egui_wants_keyboard {
-        EventStatus::Captured
+/// Update the pressed key modifiers when a mouse event has sent a new set of modifiers.
+fn update_modifiers(
+    old_modifiers: &Cell<egui::Modifiers>,
+    new_modifiers: &Modifiers,
+    egui_input: &mut egui::RawInput,
+) {
+    let (new_mac_cmd, new_command) = if cfg!(target_os = "macos") {
+        let m = new_modifiers.meta();
+        (m, m)
     } else {
-        EventStatus::Ignored
+        (false, new_modifiers.ctrl())
+    };
+
+    let new_modifiers = egui::Modifiers {
+        alt: new_modifiers.alt(),
+        ctrl: new_modifiers.ctrl(),
+        shift: new_modifiers.shift(),
+        mac_cmd: new_mac_cmd,
+        command: new_command,
+    };
+
+    if old_modifiers.get() != new_modifiers {
+        old_modifiers.set(new_modifiers);
+        egui_input
+            .events
+            .push(egui::Event::ModifiersChanged(new_modifiers));
     }
 }
 
-/// A Command+V press that came through the bridge becomes a paste of the clipboard text. The
-/// clipboard is read only when such a press is present.
-fn bridged_paste(
-    events: &[egui::Event],
-    clipboard: impl FnOnce() -> Option<String>,
-) -> Option<egui::Event> {
-    let command_v_pressed = events.iter().any(|event| {
-        matches!(
-            event,
-            egui::Event::Key {
-                key: egui::Key::V,
-                pressed: true,
-                modifiers,
-                ..
-            } if modifiers.command
-        )
-    });
-    if !command_v_pressed {
-        return None;
+impl<A: App> WindowHandler for EguiWindow<A> {
+    fn poll(&self) {
+        self.poll_repaint_timer();
     }
-    clipboard().map(egui::Event::Paste)
+
+    fn draw(&self) -> Result<(), HandlerError> {
+        self.reentry
+            .run(|| self.draw_now(), |waiting| self.deliver(waiting))
+            .unwrap_or_else(|| {
+                // This frame is skipped, as one is being drawn.
+                self.window.request_redraw();
+                Ok(())
+            })
+    }
+
+    fn resized(&self, new_size: WindowSize) -> Result<(), HandlerError> {
+        if self.reentry.is_busy() {
+            self.reentry.wait(Waiting::Resized(new_size));
+        } else {
+            self.reentry.run(
+                || self.resized_now(new_size),
+                |waiting| self.deliver(waiting),
+            );
+        }
+        Ok(())
+    }
+
+    fn on_event(&self, event: Event) -> EventStatus {
+        // A click in the window takes the focus back while a field is open. On macOS any click does: an
+        // embedded view is not given it, and the host gets the keys that the editor does not want.
+        if matches!(
+            event,
+            baseview::Event::Mouse(baseview::MouseEvent::ButtonPressed { .. })
+        ) && (cfg!(target_os = "macos") || self.had_keyboard.get())
+            && !self.window.has_focus()
+        {
+            self.take_focus();
+        }
+
+        if self.reentry.is_busy() {
+            self.reentry.wait(Waiting::Event(event));
+            return EventStatus::Ignored;
+        }
+        self.reentry
+            .run(|| self.event_now(event), |waiting| self.deliver(waiting))
+            .unwrap_or(EventStatus::Ignored)
+    }
+
+    fn on_timer(&self, timer: &baseview::TimerHandle) {
+        if timer == self.poll_repaint_timer_handle {
+            self.poll_repaint_timer();
+        }
+    }
+}
+
+impl<A: App> Drop for EguiWindow<A> {
+    fn drop(&mut self) {
+        // The texture changes of frames never drawn go with the window. egui asserts that they are dropped
+        // on purpose.
+        self.held_textures.get_mut().clear();
+        self.full_output.get_mut().textures_delta.clear();
+    }
 }
 
 fn is_cut_command(modifiers: egui::Modifiers, keycode: keyboard_types::Code) -> bool {
@@ -1007,246 +1273,4 @@ fn is_paste_command(modifiers: egui::Modifiers, keycode: keyboard_types::Code) -
         || (cfg!(target_os = "windows")
             && modifiers.shift
             && keycode == keyboard_types::Code::Insert)
-}
-
-/// The window size, in logical points, for an `InnerSize` command's `size` at `zoom`.
-fn window_size_for(size: egui::Vec2, zoom: f32) -> baseview::Size {
-    let size = size * zoom;
-    baseview::Size {
-        width: size.x.round().max(1.0) as f64,
-        height: size.y.round().max(1.0) as f64,
-    }
-}
-
-/// Calculate screen rectangle in logical size.
-fn calculate_screen_rect(physical_size: PhySize, points_per_pixel: f32) -> Rect {
-    let logical_size = (
-        physical_size.width as f32 * points_per_pixel,
-        physical_size.height as f32 * points_per_pixel,
-    );
-    Rect::from_min_size(Pos2::new(0f32, 0f32), vec2(logical_size.0, logical_size.1))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn image(side: usize) -> egui::ImageData {
-        egui::ColorImage::filled([side, side], egui::Color32::BLACK).into()
-    }
-
-    fn whole(id: u64, side: usize) -> (egui::TextureId, egui::epaint::ImageDelta) {
-        let delta = egui::epaint::ImageDelta::full(image(side), egui::TextureOptions::NEAREST);
-        (egui::TextureId::Managed(id), delta)
-    }
-
-    fn patch(id: u64) -> (egui::TextureId, egui::epaint::ImageDelta) {
-        let options = egui::TextureOptions::NEAREST;
-        (egui::TextureId::Managed(id), egui::epaint::ImageDelta::partial([0, 0], image(1), options))
-    }
-
-    #[test]
-    fn only_a_frame_that_looks_the_same_is_covered() {
-        let rect = Rect::from_min_size(pos2(1.0, 2.0), vec2(3.0, 4.0));
-        let clipped = |shape: egui::Shape| egui::epaint::ClippedShape::new(rect, shape);
-        let filled = |color| clipped(egui::Shape::rect_filled(rect, 0.0, color));
-        let callback = || {
-            clipped(egui::Shape::Callback(egui::PaintCallback { rect, callback: Arc::new(0u8) }))
-        };
-        let frame = |shapes: &[egui::epaint::ClippedShape]| FullOutput {
-            shapes: shapes.to_vec(),
-            pixels_per_point: 1.0,
-            ..FullOutput::default()
-        };
-        let shapes = [filled(egui::Color32::RED), callback()];
-        let (size, bg, at) = (PhySize::new(8, 6), Rgba::BLACK, Instant::now());
-        let drawn = Drawn {
-            shapes: shapes.to_vec(),
-            physical_size: size,
-            pixels_per_point: 1.0,
-            bg_color: bg,
-            at,
-        };
-        assert!(drawn.covers(&frame(&shapes), size, bg, at), "the same frame");
-        let recoloured = [filled(egui::Color32::BLUE), shapes[1].clone()];
-        assert!(!drawn.covers(&frame(&recoloured), size, bg, at), "another colour");
-        assert!(!drawn.covers(&frame(&[shapes[0].clone(), callback()]), size, bg, at), "a new callback");
-        assert!(!drawn.covers(&frame(&shapes[..1]), size, bg, at), "a shape less");
-        assert!(!drawn.covers(&frame(&shapes), PhySize::new(9, 6), bg, at), "another size");
-        assert!(!drawn.covers(&frame(&shapes), size, Rgba::WHITE, at), "another background");
-        assert!(!drawn.covers(&frame(&shapes), size, bg, at + REDRAW_AFTER), "drawn long ago");
-        let zoomed = FullOutput { pixels_per_point: 2.0, ..frame(&shapes) };
-        assert!(!drawn.covers(&zoomed, size, bg, at), "another scale");
-        let mut textured = frame(&shapes);
-        let (id, delta) = whole(1, 1);
-        textured.textures_delta.push(id, delta);
-        assert!(!drawn.covers(&textured, size, bg, at), "a new texture image");
-        textured.textures_delta.clear();
-    }
-
-    fn delta_of(
-        set: impl IntoIterator<Item = (egui::TextureId, egui::epaint::ImageDelta)>,
-    ) -> egui::TexturesDelta {
-        let mut delta = egui::TexturesDelta::default();
-        for (id, image) in set {
-            delta.push(id, image);
-        }
-        delta
-    }
-
-    #[test]
-    fn held_textures_keep_the_newest_image_and_the_patches_after_it() {
-        let mut held = egui::TexturesDelta::default();
-        for side in 1..=100 {
-            hold_textures(&mut held, delta_of([whole(1, side), patch(1), patch(2)]));
-        }
-        let of = |id| &held.set[&egui::TextureId::Managed(id)];
-        let sizes: Vec<_> = of(1).iter().map(|delta| delta.image.size()).collect();
-        assert_eq!(sizes, [[100, 100], [1, 1]], "the last whole image, then its patch");
-        assert_eq!(of(2).len(), 100, "patches of an image already uploaded all count");
-        held.clear();
-    }
-
-    #[test]
-    fn a_texture_freed_while_held_is_not_uploaded() {
-        let mut held = delta_of([whole(1, 4), whole(2, 4)]);
-        let freed = egui::TextureId::Managed(1);
-        let mut newer = egui::TexturesDelta::default();
-        newer.free(freed);
-        hold_textures(&mut held, newer);
-        let ids: Vec<_> = held.set.keys().copied().collect();
-        assert_eq!(ids, [egui::TextureId::Managed(2)], "only the live texture's image is left");
-        assert!(held.free.iter().eq([&freed]));
-        held.clear();
-    }
-
-    #[test]
-    fn an_inner_size_in_zoomed_points_is_the_window_in_logical_points() {
-        // An 800 x 600 window showing 1280 x 960 points.
-        let size = window_size_for(vec2(1280.0, 960.0), 0.625);
-        assert_eq!((size.width, size.height), (800.0, 600.0));
-    }
-
-    #[test]
-    fn a_bridged_key_is_drained_once() {
-        let bridge = KeyboardBridge::new();
-        bridge.push_events(vec![egui::Event::Text("a".into())]);
-        let mut out = Vec::new();
-        assert!(bridge.drain(&mut out));
-        assert_eq!(out.len(), 1);
-        assert!(!bridge.drain(&mut Vec::new()));
-    }
-
-    #[test]
-    fn wants_keyboard_round_trips() {
-        let bridge = KeyboardBridge::new();
-        assert!(!bridge.wants_keyboard());
-        bridge.set_wants_keyboard(true);
-        assert!(bridge.wants_keyboard());
-        bridge.set_wants_keyboard(false);
-        assert!(!bridge.wants_keyboard());
-    }
-
-    #[test]
-    fn pushed_within_reports_a_recent_push() {
-        let bridge = KeyboardBridge::new();
-        assert!(!bridge.pushed_within(Duration::from_secs(1)));
-        bridge.push_events(vec![egui::Event::Text("a".into())]);
-        assert!(bridge.pushed_within(Duration::from_secs(1)));
-        assert!(!bridge.pushed_within(Duration::ZERO));
-    }
-
-    #[test]
-    fn keys_go_to_egui_first_and_to_the_host_only_when_egui_does_not_want_them() {
-        assert_eq!(key_event_status(true), EventStatus::Captured);
-        assert_eq!(key_event_status(false), EventStatus::Ignored);
-    }
-
-    fn command_v(pressed: bool, command: bool) -> egui::Event {
-        egui::Event::Key {
-            key: egui::Key::V,
-            physical_key: None,
-            pressed,
-            repeat: false,
-            modifiers: egui::Modifiers {
-                command,
-                ..Default::default()
-            },
-        }
-    }
-
-    #[test]
-    fn a_bridged_command_v_press_pastes_the_clipboard() {
-        let paste = bridged_paste(&[command_v(true, true)], || Some("hi".into()));
-        assert_eq!(paste, Some(egui::Event::Paste("hi".into())));
-    }
-
-    #[test]
-    fn a_v_without_command_or_a_release_does_not_paste() {
-        let clipboard = || -> Option<String> { panic!("the clipboard must not be read") };
-        assert_eq!(bridged_paste(&[command_v(true, false)], clipboard), None);
-        assert_eq!(bridged_paste(&[command_v(false, true)], clipboard), None);
-    }
-
-    #[test]
-    fn an_empty_clipboard_gives_no_paste() {
-        assert_eq!(bridged_paste(&[command_v(true, true)], || None), None);
-    }
-
-    #[test]
-    fn the_bridge_keeps_a_native_key_time_apart_from_a_push_time() {
-        let bridge = KeyboardBridge::new();
-        bridge.mark_native_key();
-        assert!(bridge.native_key_within(Duration::from_secs(1)));
-        assert!(!bridge.pushed_within(Duration::from_secs(1)));
-
-        bridge.push_events(vec![egui::Event::Text("a".into())]);
-        assert!(bridge.pushed_within(Duration::from_secs(1)));
-        assert!(bridge.native_key_within(Duration::from_secs(1)));
-    }
-
-    #[test]
-    fn a_push_is_not_a_native_key() {
-        let bridge = KeyboardBridge::new();
-        bridge.push_events(vec![egui::Event::Text("a".into())]);
-        assert!(!bridge.native_key_within(Duration::from_secs(1)));
-    }
-
-    #[test]
-    fn discarding_text_keeps_the_other_events() {
-        let bridge = KeyboardBridge::new();
-        let key = egui::Event::Key {
-            key: egui::Key::A,
-            physical_key: None,
-            pressed: true,
-            repeat: false,
-            modifiers: Default::default(),
-        };
-        bridge.push_events(vec![
-            egui::Event::Text("a".into()),
-            key.clone(),
-            egui::Event::Paste("x".into()),
-        ]);
-        bridge.discard_text();
-        let mut out = Vec::new();
-        assert!(bridge.drain(&mut out));
-        assert_eq!(out, vec![key]);
-    }
-
-    #[test]
-    fn text_is_pushed_only_into_a_wanted_field_with_no_command_held() {
-        assert!(pushes_text(true, false, false));
-        assert!(!pushes_text(false, false, false));
-        assert!(!pushes_text(true, true, false));
-        assert!(!pushes_text(true, false, true));
-    }
-
-    #[test]
-    fn only_a_native_key_press_that_egui_gets_marks_the_bridge() {
-        let shift = keyboard_types::Key::Shift;
-        let a = keyboard_types::Key::Character("a".into());
-        assert!(!marks_native_key(true, &shift));
-        assert!(marks_native_key(true, &a));
-        assert!(!marks_native_key(false, &a));
-    }
 }

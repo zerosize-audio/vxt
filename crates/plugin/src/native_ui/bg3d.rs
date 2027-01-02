@@ -28,8 +28,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
-use nih_plug_egui::egui::{self, PaintCallback, Rect};
-use nih_plug_egui::egui_glow::{self, glow};
+use egui::{PaintCallback, Rect};
+use egui_glow::{self, glow};
 
 // --------------------------------------------------------------------------- palette & constants
 
@@ -1445,7 +1445,7 @@ impl Bg3d {
                             *guard = None;
                             gl_failed.store(true, Ordering::Relaxed);
                             if cfg!(any(debug_assertions, feature = "profiling")) {
-                                nih_plug::nih_log!("3D background disabled: {error}");
+                                nice_plug::nice_log!("3D background disabled: {error}");
                             }
                         }
                     }

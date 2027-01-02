@@ -19,7 +19,7 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use nih_plug_egui::egui::{self, Align2, Sense, Vec2};
+use egui::{Align2, Sense, Vec2};
 use vxt_engine::disk::{AudioFile, Backing, DiskInfo, DiskReply, DiskResult, DiskTarget, PatchSource, ProjectFile};
 use vxt_engine::flow::{FlowReply, FlowRequest, FlowResult, ImportedWave, ProjectLoad};
 use vxt_engine::p00::{PatchFile, PatchLoadResult};

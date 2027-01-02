@@ -30,7 +30,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
-use nih_plug::params::persist::PersistentField;
+use nice_plug::params::persist::PersistentField;
 use vxt_engine::disk::DiskError;
 use vxt_engine::flow::{FlowReply, FlowRequest, FlowResult};
 use vxt_engine::p00::BODY_LEN;
@@ -1535,8 +1535,8 @@ mod tests {
     fn a_host_restore_through_the_parameters_keeps_the_armed_preset_through_the_copy_set() {
         use std::collections::BTreeMap;
 
-        use nih_plug::params::persist::serialize_field;
-        use nih_plug::prelude::Params;
+        use nice_plug::params::persist::serialize_field;
+        use nice_plug::prelude::Params;
 
         use crate::hub::tests::params_on;
 

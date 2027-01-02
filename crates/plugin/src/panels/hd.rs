@@ -3,7 +3,7 @@
 //! the SETUP and PANIC keys at the right end of their status line; over the loading view the same
 //! keys float in the top-right corner.
 
-use nih_plug_egui::egui::{self, CornerRadius, Rect, Sense, Vec2};
+use egui::{CornerRadius, Rect, Sense, Vec2};
 use zerosize_ui::metrics::BUTTON_H;
 
 use crate::editor::{self, State};
@@ -52,7 +52,7 @@ pub(crate) fn page_body(rect: Rect) -> Rect {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use nih_plug_egui::egui::Pos2;
+    use egui::Pos2;
 
     #[test]
     fn the_floating_keys_sit_in_the_top_right_corner() {
@@ -101,7 +101,7 @@ mod tests {
             bg3d: std::sync::atomic::AtomicBool::new(true),
             card: crate::state::CardField::new(std::sync::Arc::clone(&hub)),
             pc_card: crate::state::PcCardField::new(std::sync::Arc::clone(&hub)),
-            editor_state: nih_plug_egui::EguiState::from_size(crate::EDITOR_SIZE.0, crate::EDITOR_SIZE.1),
+            editor_state: crate::editor_state::EditorState::from_size(crate::EDITOR_SIZE.0, crate::EDITOR_SIZE.1),
             machine_state: crate::state::MachineState::new(std::sync::Arc::clone(&hub)),
             preset: crate::preset::PresetField::new(std::sync::Arc::clone(&hub)),
             work_copy: crate::work_copy::WorkCopyField::new(std::sync::Arc::clone(&hub)),

@@ -14,7 +14,7 @@
     reason = "kit geometry and normalized value math operate on small screen pixel coordinates"
 )]
 
-use nih_plug_egui::egui::{
+use egui::{
     self, Align, Align2, Color32, CornerRadius, Event, FontId, Layout, MouseWheelUnit, Painter, Pos2, Rect, Sense,
     Stroke, StrokeKind, TouchPhase, UiBuilder, Vec2,
 };
@@ -166,7 +166,7 @@ pub fn spaced_rect(painter: &Painter, pos: Pos2, align: Align2, text: &str, size
     let font = font_mono(painter, size);
     let width = spaced_width(painter, &font, text, spacing);
     let height = painter.layout_no_wrap(text.to_owned(), font, Color32::WHITE).size().y;
-    align.anchor_size(pos, nih_plug_egui::egui::vec2(width, height))
+    align.anchor_size(pos, egui::vec2(width, height))
 }
 
 /// Tiny uppercase label with letter spacing, drawn per character (egui has no tracking).
@@ -522,11 +522,11 @@ pub fn nav_line(ui: &mut egui::Ui, id_salt: &str, rect: Rect, labels: &[&str], a
 #[cfg(test)]
 pub(crate) fn nav_labels_fit(labels: &[&str], width: f32) -> bool {
     const MIN_GAP: f32 = 24.0;
-    let ctx = nih_plug_egui::egui::Context::default();
+    let ctx = egui::Context::default();
     ctx.set_fonts(crate::skin::fonts());
     let mut fits = false;
-    ctx.run_ui(nih_plug_egui::egui::RawInput::default(), |ui| {
-        nih_plug_egui::egui::CentralPanel::default().show(ui, |ui| {
+    ctx.run_ui(egui::RawInput::default(), |ui| {
+        egui::CentralPanel::default().show(ui, |ui| {
             let painter = ui.painter();
             let total: f32 = labels.iter().map(|label| tracked_width(painter, Type::TAB, label)).sum();
             let gaps = MIN_GAP * labels.len().saturating_sub(1) as f32;
@@ -657,7 +657,7 @@ pub(super) fn search_text(ui: &mut egui::Ui, r: Rect, text: &mut String, hint: &
 mod tests {
     use super::*;
     use crate::native_ui::typed::harness::{self, texts_at};
-    use nih_plug_egui::egui::{CentralPanel, Key, Modifiers, PointerButton, RawInput};
+    use egui::{CentralPanel, Key, Modifiers, PointerButton, RawInput};
 
     fn env(a: u8, d: u8, s: u8, r: u8) -> EnvState {
         EnvState { attack: a, decay: d, sustain: s, release: r }

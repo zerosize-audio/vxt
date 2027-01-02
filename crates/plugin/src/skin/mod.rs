@@ -5,7 +5,7 @@ pub mod assets;
 
 use std::sync::Arc;
 
-use nih_plug_egui::egui::{Align2, Color32, FontData, FontDefinitions, FontFamily, FontId, Painter, Pos2, Rect, Vec2};
+use egui::{Align2, Color32, FontData, FontDefinitions, FontFamily, FontId, Painter, Pos2, Rect, Vec2};
 
 use crate::hub::Snapshot;
 use crate::skin::assets::{JETBRAINS_MONO, ROBOTO_CONDENSED, ROBOTO_CONDENSED_BOLD};

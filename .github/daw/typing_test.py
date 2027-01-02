@@ -208,7 +208,8 @@ class Session:
         time.sleep(2)
         self.editor = None
         for window in self.own():
-            editors = [c for c in windows(user.EnumChildWindows, window) if class_of(c).startswith("Baseview")]
+            children = windows(user.EnumChildWindows, window)
+            editors = [c for c in children if class_of(c).startswith("Baseview") or "needs OpenGL" in title_of(c)]
             if editors:
                 self.editor, self.window = editors[0], window
 
@@ -217,7 +218,7 @@ class Session:
         self.wait("ready", 800)
         for time_ in ("first", "second"):
             self.find_editor()
-            said = [title_of(c) for c in windows(user.EnumChildWindows, self.editor)] if self.editor else []
+            said = [title_of(self.editor)] if self.editor else []
             self.check(f"the window says what is missing, the {time_} time", any("needs OpenGL 3.2" in t for t in said), repr(said))
             self.click((640, 480), 2)
             self.space_plays("with the window open")

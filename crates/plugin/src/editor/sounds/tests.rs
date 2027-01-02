@@ -801,7 +801,7 @@ fn save_project(s: &mut State, ctx: &egui::Context, dir: &Path, name: &str) -> P
 /// For the tests against the real OS: no info lines from the engine's JIT. Cranelift
 /// (`cranelift_jit::backend` and the other `cranelift_*` targets) logs every function it compiles at
 /// info level, from the engine's threads, which the test harness does not capture: gigabytes per
-/// run. The global logger (nih-plug's, installed before any test runs) cannot filter by target
+/// run. The global logger (nice-plug's, installed before any test runs) cannot filter by target
 /// once installed, so this caps the level at warnings as the plugin does in a host
 /// (`quiet_logging`, which `VXT_LOG_INFO` turns off). Tests only: nothing in the plugin calls it.
 fn quiet_jit_logs() {
@@ -1229,7 +1229,7 @@ fn saved_copy(s: &State) -> vxt_engine::WorkCopy {
 #[ignore = "needs the user's OS package (VSYNTH_XT_ZIP)"]
 #[allow(clippy::too_many_lines, clippy::cast_possible_truncation, reason = "one walk; a sine of amplitude 12 000")]
 fn work_survives_a_rejected_state() {
-    use nih_plug::params::persist::PersistentField;
+    use nice_plug::params::persist::PersistentField;
     let Some(zip) = std::env::var_os("VSYNTH_XT_ZIP").map(PathBuf::from) else {
         eprintln!("skipped: set VSYNTH_XT_ZIP");
         return;

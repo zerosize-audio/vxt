@@ -29,7 +29,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use nih_plug_egui::egui::{self, Align2, Color32, CornerRadius, Pos2, Rect, Vec2};
+use egui::{Align2, Color32, CornerRadius, Pos2, Rect, Vec2};
 use vxt_engine::card_sysex::{self, Model};
 use vxt_engine::synth_state::SynthCatalog;
 use vxt_engine::{CardImage, PatchNames};
@@ -48,14 +48,10 @@ use crate::native_ui::random_run::RunKind;
 
 use super::kit::{self, RingSize, RingSpec};
 use super::{BODY_MARGIN, NAV_H, PAGE_TOP, STATUS_H};
+pub(crate) use super::{CAPTION_GAP, STATUS_GAP};
 use super::theme;
 use super::NativeAction;
 use super::save_patch;
-
-/// Gap between status line items.
-pub(crate) const STATUS_GAP: f32 = zerosize_ui::metrics::SPACE_6;
-/// Gap between a status line caption and the item after it.
-pub(crate) const CAPTION_GAP: f32 = zerosize_ui::metrics::SPACE_4;
 
 /// A caption in the kit's caption style, anchored at `at`; returns its width.
 pub(crate) fn caption_at(painter: &egui::Painter, at: Pos2, align: Align2, text: &str, color: Color32) -> f32 {
@@ -508,6 +504,7 @@ pub fn draw(ui: &mut egui::Ui, screen: Rect, st: &mut CardUiState, backdrop: boo
     if backdrop {
         child.painter().rect_filled(screen, CornerRadius::ZERO, theme::VOID);
     }
+    zerosize_ui::bands(&child, screen);
     match st.model {
         Some(Model::Vc1) => vc1::draw(&mut child, screen, st, &mut actions, setup),
         Some(Model::Vc2) => vc2::draw(&mut child, screen, st, &mut actions, setup),

@@ -1,18 +1,17 @@
 [package]
 name = "vxt-plugin"
-version = "0.3.1"
+version = "0.3.2"
 description = "VXT Emulator: CLAP, VST3 and (macOS) AU instrument that runs the user's own V-Synth XT OS package through vxt-engine"
 edition = "2024"
 rust-version = "1.97"
 license = "GPL-3.0-only"
 publish = false
 
-# This crate is its own workspace. nih-plug's `standalone` feature pulls in midir with alsa 0.7,
-# which conflicts with the cpal 0.18 used by the poc frontend in the main workspace (cargo rejects
-# two packages that link the same native library in one resolution). Build it from this folder.
+# This crate is its own workspace: nice-plug's `standalone` feature pulls in its own cpal and midir, and
+# the poc frontend in the main workspace has others. Build it from this folder.
 [workspace]
 members = [".", "xtask"]
-exclude = ["vendor/baseview", "vendor/egui-baseview", "vendor/nih_plug", "vendor/nih_plug_egui"]
+exclude = ["vendor/baseview", "vendor/egui-baseview", "vendor/nice-plug", "vendor/nice-plug-core"]
 resolver = "3"
 
 [lib]
@@ -30,14 +29,19 @@ required-features = ["profiling"]
 [features]
 # Profiling code for the cpu-profile CI workflow: the Windows CPU sampler in src/threads.rs, the
 # cpu_soak example and the engine's dispatch counters. Off by default and never enabled for releases.
-profiling = ["dep:windows-sys", "vxt-engine/profiling"]
+profiling = ["vxt-engine/profiling"]
 
 [dependencies]
 log = "0.4"
-# nih-plug is pinned to a commit; the same rev is in Cargo.lock.
-nih_plug = { git = "https://github.com/robbert-vdh/nih-plug", rev = "de421011f41a6d10fc8c7a6084e4f4dee0143683", default-features = false, features = ["vst3", "standalone", "assert_process_allocs"] }
+# The plugin framework, patched below. `unsafe_flush_denormals`: the audio callback runs with denormals flushed to
+# zero.
+nice-plug = { version = "0.4.2", default-features = false, features = ["editor", "vst3", "standalone", "assert_process_allocs", "unsafe_flush_denormals"] }
 vxt-engine = { path = "../engine" }
-nih_plug_egui = { git = "https://github.com/robbert-vdh/nih-plug", rev = "de421011f41a6d10fc8c7a6084e4f4dee0143683" }
+nice-plug-egui = "0.6"
+egui = { version = "0.37", default-features = false }
+# Draws the editor's 3D background.
+egui_glow = { version = "0.37", default-features = false }
+serde = { version = "1", features = ["derive"] }
 # The Zerosize Audio UI kit: every control the editors draw. Cargo.lock has the commit. The XMOD page draws with the same
 # copy, so both must name the branch.
 zerosize-ui = { git = "https://github.com/zerosize-audio/ui", branch = "main" }
@@ -59,34 +63,30 @@ serde_json = "1"
 # Per-thread CPU and process rusage for the perf log (see src/threads.rs).
 libc = "0.2"
 mach2 = "0.4"
-# Exports the Audio Unit (v2) factory that wraps the CLAP entry point nih-plug exports.
+# Exports the Audio Unit (v2) factory that wraps the CLAP entry point nice-plug exports.
 clap-wrapper = { version = "0.18.0", default-features = false, features = ["auv2", "parallel"] }
 
 [target.'cfg(windows)'.dependencies]
-# Per-thread and process CPU time for the soak runner, with the `profiling` feature only (see src/threads.rs).
-windows-sys = { version = "0.61", optional = true, features = ["Win32_Foundation", "Win32_System_Threading", "Win32_System_Diagnostics_ToolHelp"] }
+# The note in the host's window when there is no OpenGL (src/no_opengl.rs). Per-thread and process CPU time for the
+# soak runner, with the `profiling` feature only (src/threads.rs).
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Threading", "Win32_System_Diagnostics_ToolHelp", "Win32_UI_WindowsAndMessaging"] }
+raw-window-handle = "0.6"
 
 [dev-dependencies]
 # The emulated machine by itself, for the XMOD conformance test.
 machine = { path = "../machine" }
-# The fork nih-plug uses, so the guard nih-plug installs as the global allocator is the one these tests check.
-assert_no_alloc = { git = "https://github.com/robbert-vdh/rust-assert-no-alloc.git", branch = "feature/nested-permit-forbid" }
+# What nice-plug uses, so the guard it installs as the global allocator is the one these tests check.
+nice-assert-no-alloc = "1"
 # Writes the PNG previews of the unit tests and the ignored visual-check tests.
 png = "0.17"
 # The unload smoke host (examples/unload_smoke.rs): loads the built CLAP binary and unloads it. The
-# CLAP types at the revision nih-plug uses.
+# CLAP types at the version nice-plug uses.
 libloading = "0.8"
-clap-sys = { git = "https://github.com/micahrj/clap-sys.git", rev = "25d7f53fdb6363ad63fbd80049cb7a42a97ac156" }
+clap-sys = "0.5"
 
 [target.'cfg(unix)'.dev-dependencies]
 # The unload smoke host asks the loader whether the library is still mapped after the unload.
 libc = "0.2"
-
-[target.'cfg(windows)'.dev-dependencies]
-# Real windows for the window tests (src/windows_window_tests.rs).
-baseview = { git = "https://github.com/RustAudio/baseview.git", rev = "9a0b42c09d712777b2edb4c5e0cb6baf21e988f0", features = ["opengl"] }
-raw-window-handle = "0.5"
-winapi = { version = "0.3.9", features = ["winuser", "windef"] }
 
 [lints.rust]
 unsafe_code = "allow"
@@ -95,23 +95,15 @@ unsafe_code = "allow"
 pedantic = { level = "warn", priority = -1 }
 module_name_repetitions = "allow"
 
-# Vendored copies of the baseview / egui-baseview revisions in Cargo.lock, with the macOS OpenGL
-# context fix (save and restore the host's current CGL context, release the window's GL objects
-# on close). See vendor/README.md and README.md.
-[patch."https://github.com/RustAudio/baseview.git"]
-baseview = { path = "vendor/baseview" }
-
-[patch."https://github.com/BillyDM/egui-baseview.git"]
+# Each README says what is changed: the render mode, the host's buses and the keys a VST3 host forwards
+# (nice-plug), and how the window draws, takes keys and treats the host's OpenGL context (egui-baseview).
+[patch.crates-io]
+nice-plug = { path = "vendor/nice-plug" }
+nice-plug-core = { path = "vendor/nice-plug-core" }
 egui-baseview = { path = "vendor/egui-baseview" }
-
-# nih_plug_egui with `set_requested_size` made public, so the editor can ask the host for a window
-# size (see `window_scale`). Otherwise the same crate at the same nih-plug rev.
-[patch."https://github.com/robbert-vdh/nih-plug"]
-nih_plug_egui = { path = "vendor/nih_plug_egui" }
-# nih_plug with the wrappers' auxiliary bus loops bounded by the buses the host passed: a host that
-# passed fewer inputs than the layout's main + sidechain read past its bus array and crashed
-# (see vendor/nih_plug/README.md).
-nih_plug = { path = "vendor/nih_plug" }
+# baseview from the UI kit: a close on Linux always waits for the window's thread, on macOS no hidden window is
+# left behind, and the editor opens before macOS 14 too.
+baseview = { path = "vendor/baseview" }
 
 # This crate is its own workspace, so the root profile does not apply here. Whole-program LTO with
 # one codegen unit lets the JIT runtime, the machine and the engine inline across crates: about 9%

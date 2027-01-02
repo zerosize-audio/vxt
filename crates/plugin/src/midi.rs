@@ -3,7 +3,7 @@
 
 use std::collections::VecDeque;
 
-use nih_plug::prelude::NoteEvent;
+use nice_plug::midi::{Channel, Key, NoteEvent, VoiceID};
 use vxt_engine::AudioPort;
 
 /// Messages the relay can hold while the engine is not taking them. A block's worth is a few
@@ -174,9 +174,15 @@ impl Relay {
 #[allow(clippy::cast_possible_truncation, reason = "each byte is masked to 7 bits first")]
 pub fn encode<S>(event: &NoteEvent<S>) -> Option<([u8; 3], usize)> {
     let (status, a, b, len) = match *event {
-        NoteEvent::NoteOn { channel, note, velocity, .. } => (0x90 | channel, note, to_7bit(velocity), 3),
-        NoteEvent::NoteOff { channel, note, velocity, .. } => (0x80 | channel, note, to_7bit(velocity), 3),
-        NoteEvent::PolyPressure { channel, note, pressure, .. } => (0xA0 | channel, note, to_7bit(pressure), 3),
+        NoteEvent::NoteOn { channel: Channel::Number(channel), key: Key::Number(note), velocity, .. } => {
+            (0x90 | channel, note, to_7bit(velocity), 3)
+        }
+        NoteEvent::NoteOff { channel: Channel::Number(channel), key: Key::Number(note), velocity, .. } => {
+            (0x80 | channel, note, to_7bit(velocity), 3)
+        }
+        NoteEvent::PolyPressure { channel: Channel::Number(channel), key: Key::Number(note), pressure, .. } => {
+            (0xA0 | channel, note, to_7bit(pressure), 3)
+        }
         NoteEvent::MidiCC { channel, cc, value, .. } => (0xB0 | channel, cc, to_7bit(value), 3),
         NoteEvent::MidiProgramChange { channel, program, .. } => (0xC0 | channel, program & 0x7F, 0, 2),
         NoteEvent::MidiChannelPressure { channel, pressure, .. } => (0xD0 | channel, to_7bit(pressure), 0, 2),
@@ -190,17 +196,16 @@ pub fn encode<S>(event: &NoteEvent<S>) -> Option<([u8; 3], usize)> {
 }
 
 /// A CLAP choke's channel and note, for the held-note count (`state`): it has no MIDI of its own
-/// ([`encode`] returns `None` for it), and the notes it ends are no longer held. CLAP's -1 (any
-/// channel, any key) comes through as 255. A choke of one voice only (a note id, with any channel
+/// ([`encode`] returns `None` for it), and the notes it ends are no longer held. 255 stands
+/// for any channel or any key. A choke of one voice only (a note id, with any channel
 /// and any key) is none: which note that voice plays is not known here, and it must not end every
 /// held note.
 #[must_use]
 pub fn choke<S>(event: &NoteEvent<S>) -> Option<(u8, u8)> {
-    match *event {
-        NoteEvent::Choke { voice_id: Some(_), channel: 255, note: 255, .. } => None,
-        NoteEvent::Choke { channel, note, .. } => Some((channel, note)),
-        _ => None,
-    }
+    let NoteEvent::Choke { voice_id, channel, key, .. } = *event else { return None };
+    let (channel, note) = (channel.number().unwrap_or(255), key.number().unwrap_or(255));
+    let one_voice = matches!(voice_id, VoiceID::ID(_)) && (channel, note) == (255, 255);
+    (!one_voice).then_some((channel, note))
 }
 
 /// Normalised `0..=1` to a MIDI 7-bit value.
@@ -236,16 +241,22 @@ mod tests {
     }
 
     /// A choke ends its note for the held-note count, as a note-off does; nothing else is one. A
-    /// wildcard channel or key (CLAP's -1, 255 here) ends the notes on every channel or key.
+    /// wildcard channel or key (255 here) ends the notes on every channel or key.
     #[test]
     fn a_choke_counts_as_a_note_off() {
-        let event = |channel, note| NoteEvent::<()>::Choke { timing: 0, voice_id: None, channel, note };
+        let of = |voice_id, channel: u8, note: u8| NoteEvent::<()>::Choke {
+            timing: 0,
+            voice_id,
+            channel: if channel == 255 { Channel::Wildcard } else { Channel::Number(channel) },
+            key: if note == 255 { Key::Wildcard } else { Key::Number(note) },
+        };
+        let event = |channel, note| of(VoiceID::Wildcard, channel, note);
         assert_eq!(choke(&event(2, 60)), Some((2, 60)));
         assert!(encode(&event(2, 60)).is_none(), "no MIDI goes to the engine for it");
-        let on: NoteEvent<()> = NoteEvent::NoteOn { timing: 0, voice_id: None, channel: 2, note: 60, velocity: 0.8 };
+        let on: NoteEvent<()> = NoteEvent::NoteOn { timing: 0, voice_id: VoiceID::Wildcard, channel: Channel::Number(2), key: Key::Number(60), velocity: 0.8 };
         assert_eq!(choke(&on), None);
         // One voice by its note id: not every note.
-        let voice = |channel, note| NoteEvent::<()>::Choke { timing: 0, voice_id: Some(7), channel, note };
+        let voice = |channel, note| of(VoiceID::ID(7), channel, note);
         assert_eq!(choke(&voice(255, 255)), None, "a note id alone ends no held note");
         assert_eq!(choke(&voice(2, 60)), Some((2, 60)), "a voice with its key still ends that key");
         assert_eq!(choke(&voice(255, 60)), Some((255, 60)));
@@ -272,7 +283,7 @@ mod tests {
 
     #[test]
     fn note_on_is_channel_note_velocity() {
-        let e: NoteEvent<()> = NoteEvent::NoteOn { timing: 0, voice_id: None, channel: 2, note: 60, velocity: 1.0 };
+        let e: NoteEvent<()> = NoteEvent::NoteOn { timing: 0, voice_id: VoiceID::Wildcard, channel: Channel::Number(2), key: Key::Number(60), velocity: 1.0 };
         assert_eq!(encode(&e), Some(([0x92, 60, 127], 3)));
     }
 
@@ -296,7 +307,7 @@ mod tests {
 mod relay_tests {
     #![allow(clippy::cast_possible_truncation, reason = "test indices are small")]
 
-    use assert_no_alloc::assert_no_alloc;
+    use nice_assert_no_alloc::assert_no_alloc;
 
     use super::*;
 

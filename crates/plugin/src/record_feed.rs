@@ -181,7 +181,7 @@ pub(crate) fn event_beat(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use assert_no_alloc::assert_no_alloc;
+    use nice_assert_no_alloc::assert_no_alloc;
 
     fn drained(feed: &RecordFeed) -> Vec<FeedEvent> {
         let mut out = Vec::new();

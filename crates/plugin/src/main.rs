@@ -2,9 +2,9 @@
 //!
 //! `cargo run --release -p vxt-plugin --bin vxt-standalone -- --help`
 
-use nih_plug::prelude::*;
+use nice_plug::prelude::*;
 use vxt_plugin::VxtEmulator;
 
 fn main() {
-    nih_export_standalone::<VxtEmulator>();
+    nice_export_standalone::<VxtEmulator>();
 }
