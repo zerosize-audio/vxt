@@ -1,5 +1,6 @@
-//! Typing in the editor's window on Windows (issue #15): the vendored baseview's `begin_typing` and
-//! `end_typing`, with real windows and a host that keeps every key its message loop sees.
+//! The editor's window on Windows, with real windows: typing in it (issue #15, the vendored baseview's
+//! `begin_typing` and `end_typing`, with a host that keeps every key its message loop sees), and opening
+//! it without a graphics driver.
 
 use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
@@ -7,12 +8,14 @@ use std::ptr::null_mut;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
+use baseview::gl::GlConfig;
 use baseview::{Event, EventStatus, Size, Window, WindowHandler, WindowOpenOptions, WindowScalePolicy};
 use raw_window_handle::{HasRawWindowHandle, RawWindowHandle, Win32WindowHandle};
 use winapi::shared::windef::HWND;
 use winapi::um::winuser::{
-    CreateWindowExW, DestroyWindow, DispatchMessageW, GetFocus, PeekMessageW, PostMessageW, SetFocus, MSG, PM_REMOVE,
-    VK_RETURN, WM_CHAR, WM_KEYDOWN, WM_KEYUP, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
+    CreateWindowExW, DestroyWindow, DispatchMessageW, GetFocus, GetWindow, GetWindowTextW, IsWindow, PeekMessageW,
+    PostMessageW, SendMessageW, SetFocus, GW_CHILD, MSG, PM_REMOVE, VK_RETURN, WM_CHAR, WM_KEYDOWN, WM_KEYUP,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
 };
 
 struct Host(HWND);
@@ -144,5 +147,38 @@ fn an_open_field_gets_the_keys_and_the_host_gets_them_back() {
     press(0x31, 0x02);
     let pressed = Instant::now();
     assert_eq!(host.run(|| pressed.elapsed() > Duration::from_millis(100)), 1);
+    unsafe { DestroyWindow(host.0) };
+}
+
+/// No driver has OpenGL 99, so this window fails as one does on a computer without a graphics driver. It
+/// says so, and the host goes on.
+#[test]
+fn a_window_without_opengl_says_so_and_closes() {
+    let host = Host::open();
+    let options = WindowOpenOptions {
+        title: "no OpenGL".to_owned(),
+        size: Size::new(400.0, 200.0),
+        scale: WindowScalePolicy::SystemScaleFactor,
+        gl_config: Some(GlConfig { version: (99, 0), ..GlConfig::default() }),
+    };
+    let mut editor = Window::open_parented(&host, options, |_| -> Editor { panic!("there is nothing to draw with") });
+    assert!(editor.is_open());
+
+    let window = unsafe { GetWindow(host.0, GW_CHILD) };
+    let mut text = [0; 200];
+    let length = unsafe { GetWindowTextW(GetWindow(window, GW_CHILD), text.as_mut_ptr(), 200) };
+    let text = String::from_utf16_lossy(&text[..usize::try_from(length).expect("a length")]);
+    assert!(text.contains("needs OpenGL 3.2"), "the window says {text:?}");
+
+    // Its frame timer, the mouse and the keys do nothing.
+    for message in [WM_MOUSEMOVE, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_KEYDOWN, WM_KEYUP] {
+        unsafe { SendMessageW(window, message, 0, 0) };
+    }
+    let opened = Instant::now();
+    host.run(|| opened.elapsed() > Duration::from_millis(100));
+
+    editor.close();
+    assert!(!editor.is_open());
+    assert_eq!(unsafe { IsWindow(window) }, 0, "the window is gone");
     unsafe { DestroyWindow(host.0) };
 }
