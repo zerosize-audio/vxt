@@ -35,6 +35,11 @@ of `3577608`: `a64::GpX`, `Assembler::newLabel`, `CodeHolder::setErrorHandler`, 
 
 ## Verification status
 
+- Against a real chip: `tests/chip_recordings.rs` replays gearmulator's recordings of an ESP2 (21,628 cases) on
+  the Rust interpreter, the C++ interpreter and both stages of compiled code. All match but the 42 that upstream
+  lists as known differences, where a program uses delay memory data a clock or so too early. The `chip-tests`
+  workflow runs it on macOS, Windows and Linux. The V-Synth XT has an ESP4, for which there are no recordings.
+
 Numbers under "Final run of this change" and the branch bullets were produced by this change. Other numbers
 come from the previous change: the probe rule they test is unchanged for branch-free programs, but those runs
 predate the branch rule and were not repeated. Commands are in the test files and in the build and run section.

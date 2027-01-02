@@ -1,0 +1,66 @@
+name: chip-tests
+
+# The effects chip's engines against gearmulator's recordings of a real ESP2, and against each other.
+# The recordings are downloaded from gearmulator at run time and never cached or uploaded.
+on:
+  push:
+    branches: [chip-tests]
+  workflow_dispatch:
+  # release.yml runs this before it publishes.
+  workflow_call:
+
+permissions:
+  contents: read
+
+# Any compiler warning in this repository's code fails the build (dependencies' lints stay capped).
+env:
+  RUSTFLAGS: -D warnings
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  chip:
+    name: Effects chip (${{ matrix.label }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-latest
+            label: macOS
+            target: aarch64-apple-darwin
+          # The universal bundle's x86_64 slice, under Rosetta.
+          - os: macos-latest
+            label: macOS x86-64
+            target: x86_64-apple-darwin
+          - os: windows-latest
+            label: Windows
+            target: x86_64-pc-windows-msvc
+          - os: ubuntu-22.04
+            label: Linux
+            target: x86_64-unknown-linux-gnu
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+
+      - name: Get the recordings
+        run: crates/esp-native/tests/recordings/fetch.sh recordings
+
+      - name: Engines against the recorded chip
+        env:
+          VXT_CHIP_CASES: ${{ github.workspace }}/recordings/cases.txt
+        run: |
+          cargo test --release -p esp-native --target ${{ matrix.target }} --test chip_recordings -- --ignored --nocapture
+
+      - name: Engines against each other
+        run: cargo test --release -p esp-dsp -p esp-native --target ${{ matrix.target }}
