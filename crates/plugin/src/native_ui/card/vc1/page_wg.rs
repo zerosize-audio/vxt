@@ -1,99 +1,74 @@
-//! WG: the selected partial's oscillator. A synth partial shows its wave (SQU or SAW) drawn with
-//! its pulse width as the hero, and the PW rings; a PCM partial shows its wave's number (one wave
-//! per 6 points of drag), the wave's name, as the card names it, whose click opens the list of all, and
-//! the OSC page's PCM picture of the wave as the hero. Rings for coarse, fine and keyfollow, and the LFO, P-ENV and BENDER modes
-//! as small segments. At the right end of the modes row, the PARTIAL 1 and PARTIAL 2 switches say
-//! which partials of the selected tone sound (the same bits as HOME's circles).
+//! WG: the oscillators of the selected tone's two partials, side by side. A synth partial shows its wave
+//! (SQU or SAW) drawn with its pulse width as the hero, and the PW rings; a PCM partial shows its wave's
+//! number (one wave per 6 points of drag), the wave's name, as the card names it, whose click opens the
+//! list of all, and the OSC page's PCM picture of the wave as the hero. Rings for coarse, fine and
+//! keyfollow, and the LFO, P-ENV and BENDER modes as small segments.
 
 use nih_plug_egui::egui::{self, Align2, Pos2, Rect, Sense, Shape, Stroke, Vec2};
 
-use super::page_home::{partial_sounds, toggle_partial, P1_PCM, P2_PCM};
+use super::page_home::{P1_PCM, P2_PCM};
 use super::params::{self as p};
-use super::{band, caption, ROW_RING};
+use super::{band, both_partials, caption, ROW_RING};
 use crate::native_ui::card::{ring_row, words, CardUiState};
-use crate::native_ui::kit;
 use crate::native_ui::{page_amp, page_osc};
 use crate::native_ui::picker::{self, Picked};
 use crate::native_ui::theme::{self, font_mono};
 use crate::native_ui::typed;
 use crate::native_ui::NativeAction;
 
-/// Draw WG inside `content`.
+/// Draw WG inside `content`: both partials of the selected tone.
 pub fn draw(ui: &mut egui::Ui, content: Rect, st: &mut CardUiState, actions: &mut Vec<NativeAction>) {
-    let tone = st.vc1.tone;
-    let partial = st.vc1.partial;
-    let base = p::partial_base(tone, partial);
-    let common = p::common_base(tone);
-    let s = usize::from(st.value(&p::C_STRUCTURE.at(common)).min(6));
-    let pcm = if partial == 0 { P1_PCM[s] } else { P2_PCM[s] };
+    both_partials(ui, content, st, actions, partial);
+}
 
+/// Partial `k`'s oscillator inside `rect`.
+fn partial(ui: &mut egui::Ui, rect: Rect, st: &mut CardUiState, actions: &mut Vec<NativeAction>, k: usize) {
+    let tone = st.vc1.tone;
+    let base = p::partial_base(tone, k);
+    let s = usize::from(st.value(&p::C_STRUCTURE.at(p::common_base(tone))).min(6));
+    let pcm = if k == 0 { P1_PCM[s] } else { P2_PCM[s] };
     if pcm {
-        pcm_hero(ui, content, st, actions, base);
-    } else {
-        st.vc1.pcm_list = None;
-        synth_hero(ui, content, st, actions, base);
-    }
-
-    let items = [
-        ("COARSE", p::P_COARSE.at(base)),
-        ("FINE", p::P_FINE.at(base)),
-        ("KEYFOLLOW", p::P_KEYFOLLOW.at(base)),
-    ];
-    let mut rows = items.to_vec();
-    if !pcm {
-        rows.push(("PW", p::P_PW.at(base)));
-        rows.push(("PW VELO", p::P_PW_VELO.at(base)));
-        rows.push(("PW AFT", p::P_PW_AFT.at(base)));
-    }
-    ring_row(ui, "vc1_wg_rings", band(content, 272.0, ROW_RING.slot_height()), ROW_RING, st, actions, &rows);
-
-    if !pcm {
-        let lfo = [("PW LFO", p::P_PW_LFO_SEL.at(base)), ("PW LFO DEPTH", p::P_PW_LFO_DEPTH.at(base))];
-        ring_row(ui, "vc1_wg_pwlfo", band(content, 412.0, ROW_RING.slot_height()), ROW_RING, st, actions, &lfo);
-    }
-
-    // The three modulation modes, as segments on one row.
-    let cy = content.top() + MODES_Y;
-    let modes = [("LFO", p::P_LFO_MODE.at(base)), ("P-ENV", p::P_ENV_MODE.at(base)), ("BENDER", p::P_BENDER_MODE.at(base))];
-    let mut x = content.left();
-    for (i, (label, param)) in modes.into_iter().enumerate() {
-        caption(ui, Pos2::new(x, cy - 24.0), label);
-        let w = words(ui, &format!("vc1_wg_mode{i}"), Pos2::new(x, cy + 16.0), zerosize_ui::Type::SEGMENT, st, actions, &param);
-        x += w.max(240.0) + 80.0;
-    }
-
-    // Which partials sound, at the right end of the row.
-    let rects = switch_rects(content);
-    caption(ui, Pos2::new(rects[0].left(), cy - 24.0), "SOUNDS");
-    partial_switches(ui, st, actions, rects);
-}
-
-/// Centre line of the modes row, below the content top.
-const MODES_Y: f32 = 600.0;
-/// Width and height of one PARTIAL switch, and the gap between the two.
-const SWITCH_W: f32 = 148.0;
-const SWITCH_H: f32 = 36.0;
-const SWITCH_GAP: f32 = 12.0;
-
-/// The rects of the two PARTIAL switches: right-aligned in `content`, level with the mode segments.
-fn switch_rects(content: Rect) -> [Rect; 2] {
-    let cy = content.top() + MODES_Y + 16.0;
-    let left = content.right() - (2.0 * SWITCH_W + SWITCH_GAP);
-    [0.0, 1.0].map(|k| Rect::from_min_size(Pos2::new(left + k * (SWITCH_W + SWITCH_GAP), cy - SWITCH_H / 2.0), Vec2::new(SWITCH_W, SWITCH_H)))
-}
-
-/// The PARTIAL 1 and PARTIAL 2 switches of the selected tone, lit when that partial sounds. A click
-/// flips the partial's bit (one `DT1`); both show whichever partial is being edited.
-fn partial_switches(ui: &mut egui::Ui, st: &mut CardUiState, actions: &mut Vec<NativeAction>, rects: [Rect; 2]) {
-    const SWITCHES: [(&str, &str); 2] = [("vc1_wg_partial_1", "PARTIAL 1"), ("vc1_wg_partial_2", "PARTIAL 2")];
-    let tone = st.vc1.tone;
-    for (k, ((id, label), rect)) in SWITCHES.into_iter().zip(rects).enumerate() {
-        let on = partial_sounds(st, tone, k);
-        if kit::toggle(ui, id, rect, label, on) {
-            toggle_partial(st, actions, tone, k);
+        let open = st.vc1.pcm_list.is_some();
+        pcm_hero(ui, rect, st, actions, base);
+        if !open && st.vc1.pcm_list.is_some() {
+            st.vc1.partial = k;
         }
+    } else {
+        if st.vc1.partial == k {
+            st.vc1.pcm_list = None;
+        }
+        synth_hero(ui, rect, st, actions, base);
+    }
+
+    // Three rings on the five-ring grid of the row below.
+    let pitch = [("COARSE", p::P_COARSE.at(base)), ("FINE", p::P_FINE.at(base)), ("KEYFOLLOW", p::P_KEYFOLLOW.at(base))];
+    let mut row = band(rect, PITCH_Y, ROW_RING.slot_height());
+    row.set_width(rect.width() * 0.6);
+    ring_row(ui, "vc1_wg_pitch", row, ROW_RING, st, actions, &pitch);
+    if !pcm {
+        let pw = [
+            ("PW", p::P_PW.at(base)),
+            ("PW VELO", p::P_PW_VELO.at(base)),
+            ("PW AFT", p::P_PW_AFT.at(base)),
+            ("PW LFO", p::P_PW_LFO_SEL.at(base)),
+            ("LFO DEPTH", p::P_PW_LFO_DEPTH.at(base)),
+        ];
+        ring_row(ui, "vc1_wg_pw", band(rect, PW_Y, ROW_RING.slot_height()), ROW_RING, st, actions, &pw);
+    }
+
+    let modes = [("LFO", p::P_LFO_MODE.at(base)), ("P-ENV", p::P_ENV_MODE.at(base)), ("BENDER", p::P_BENDER_MODE.at(base))];
+    for (i, (label, param)) in modes.into_iter().enumerate() {
+        let cy = rect.top() + MODES_Y + MODES_STEP * i as f32;
+        caption(ui, Pos2::new(rect.left(), cy), label);
+        let _ = words(ui, &format!("vc1_wg_mode{i}"), Pos2::new(rect.left() + 112.0, cy), zerosize_ui::Type::SEGMENT, st, actions, &param);
     }
 }
+
+/// Top of the pitch rings and of the pulse-width rings, the first modulation mode's line and the step to the next.
+const PITCH_Y: f32 = 284.0;
+const PW_Y: f32 = 412.0;
+const MODES_Y: f32 = 572.0;
+const MODES_STEP: f32 = 48.0;
 
 /// A synth partial: the wave segment and the waveform drawn from it and the pulse width.
 fn synth_hero(ui: &mut egui::Ui, content: Rect, st: &mut CardUiState, actions: &mut Vec<NativeAction>, base: usize) {
@@ -194,7 +169,7 @@ pub(super) fn draw_pcm_list(ui: &mut egui::Ui, body: Rect, st: &mut CardUiState,
     let Some(mut search) = st.vc1.pcm_list.take() else { return };
     let catalog = st.catalog.clone();
     let names = catalog.as_deref().map_or(&[][..], |c| &c.vc1_waves);
-    let param = p::P_PCM.at(super::selected_partial(st));
+    let param = p::P_PCM.at(p::partial_base(st.vc1.tone, st.vc1.partial));
     let list = picker::List {
         salt: egui::IdSalt::new("vc1_pcm_list"),
         title: &format!("SELECT {} PARTIAL {} PCM WAVE", if st.vc1.tone == 0 { "UPPER" } else { "LOWER" }, st.vc1.partial + 1),
@@ -244,7 +219,7 @@ mod tests {
         let mut actions = Vec::new();
         let screen = Rect::from_min_size(Pos2::ZERO, crate::native_ui::CANVAS);
         let (_, body, _) = crate::native_ui::card::frame(screen);
-        let name = Pos2::new(body.left() + PCM_NAME_X + 20.0, body.top() + 64.0);
+        let name = Pos2::new(body.left() + PCM_NAME_X + 20.0, body.top() + super::super::HALF_HEADER + 64.0);
         let mut frame = |events: Vec<Event>, st: &mut CardUiState| {
             s.frame(events, Modifiers::NONE, |ui| super::super::draw(ui, screen, st, &mut actions, false));
         };
@@ -260,6 +235,32 @@ mod tests {
         let param = p::P_PCM.at(p::partial_base(0, 0));
         assert_eq!(st.value(&param), 100, "wave 101 is value 100");
         assert_eq!(st.vc1.pcm_list, None, "the choice closes the list");
+        assert_eq!(actions.len(), 1, "one DT1");
+    }
+
+    /// With two PCM partials, the list opened from partial 2's name sets partial 2's wave and leaves partial 1's.
+    #[test]
+    fn the_second_partials_name_sets_the_second_partials_wave() {
+        let mut s = Screen::new();
+        let mut st = sample_state(Model::Vc1, |_| 5);
+        st.catalog = Some(sample_waves());
+        st.vc1.page = super::super::WG_PAGE;
+        let mut actions = Vec::new();
+        let screen = Rect::from_min_size(Pos2::ZERO, crate::native_ui::CANVAS);
+        let (_, body, _) = crate::native_ui::card::frame(screen);
+        let name = super::super::half(body, 1).min + Vec2::new(PCM_NAME_X + 20.0, super::super::HALF_HEADER + 64.0);
+        let mut frame = |events: Vec<Event>, st: &mut CardUiState| {
+            s.frame(events, Modifiers::NONE, |ui| super::super::draw(ui, screen, st, &mut actions, false));
+        };
+        frame(vec![], &mut st);
+        frame(click(name, Modifiers::NONE), &mut st);
+        assert_eq!(st.vc1.partial, 1, "the list is partial 2's");
+        st.vc1.pcm_list = Some("wavex101".into());
+        frame(vec![], &mut st);
+        frame(click(Pos2::new(body.left() + 120.0, 230.0), Modifiers::NONE), &mut st);
+        frame(vec![], &mut st);
+        assert_eq!(st.value(&p::P_PCM.at(p::partial_base(0, 1))), 100);
+        assert_eq!(st.value(&p::P_PCM.at(p::partial_base(0, 0))), 5, "partial 1 keeps its wave");
         assert_eq!(actions.len(), 1, "one DT1");
     }
 
@@ -297,7 +298,7 @@ mod tests {
     /// the other tone's byte is left alone. Checked for both tones and both partials.
     #[test]
     fn partial_switches_flip_their_own_bit_of_the_selected_tone() {
-        let rects = switch_rects(content());
+        let rects = [0, 1].map(|k| super::super::switch_rect(content(), k));
         for tone in 0..2_usize {
             for k in 0..2_usize {
                 let mut s = Screen::new();
@@ -310,14 +311,14 @@ mod tests {
                 let (mine, other) = (p::common_base(tone) + 0x2E, p::common_base(1 - tone) + 0x2E);
                 let (before, other_before) = (st.get(mine), st.get(other));
                 let frame = |s: &mut Screen, st: &mut CardUiState, actions: &mut Vec<NativeAction>, events: Vec<Event>| {
-                    s.frame(events, Modifiers::NONE, |ui| partial_switches(ui, st, actions, rects));
+                    s.frame(events, Modifiers::NONE, |ui| draw(ui, content(), st, actions));
                 };
                 frame(&mut s, &mut st, &mut actions, vec![]); // lays the switches out
                 frame(&mut s, &mut st, &mut actions, click(rects[k].center(), Modifiers::NONE));
                 assert_eq!(st.get(mine), before ^ (1 << k), "tone {tone}, partial {k}: exactly its bit flips");
                 assert_eq!(st.get(other), other_before, "tone {tone}, partial {k}: the other tone is untouched");
                 assert_eq!(actions.len(), 1, "tone {tone}, partial {k}: one DT1 per click");
-                assert_eq!(partial_sounds(&st, tone, k), (before ^ (1 << k)) & (1 << k) != 0);
+                assert_eq!(super::super::page_home::partial_sounds(&st, tone, k), (before ^ (1 << k)) & (1 << k) != 0);
             }
         }
     }
