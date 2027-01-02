@@ -121,15 +121,16 @@ impl Editor for HostWindow {
         let notice = parent.clone();
         let spawned = editor.spawn(parent, wait_for_parent, fallback_scale_factor, gui, host);
         #[cfg(windows)]
-        if let (Err(_), Some(parent)) = (&spawned, &notice) {
-            crate::no_opengl::show(parent);
+        if let (Err(_), Some(notice)) = (&spawned, notice.as_ref().and_then(crate::no_opengl::show)) {
+            let handle = WindowHandle::new(None, keys, self);
+            handle.say(notice);
+            return Ok(SpawnedEditor { handle, window: None });
         }
         let SpawnedEditor { handle, window } = spawned?;
         *lock(&self.last) = Some(Last::of(window.size()));
         self.params.editor_state.set_open(true);
         self.hub.set_editor_open(true);
-        let handle = WindowHandle { inner: handle, keys, hub: Arc::clone(&self.hub), params: Arc::clone(&self.params) };
-        Ok(SpawnedEditor { handle, window })
+        Ok(SpawnedEditor { handle: WindowHandle::new(Some(handle), keys, self), window: Some(window) })
     }
 
     /// The open window's size. A host also asks before `spawn`, so the saved size is pinned here too.
@@ -156,57 +157,96 @@ impl Editor for HostWindow {
 
 /// The open window. Dropping it turns the synth state's publishing off.
 pub struct WindowHandle {
-    inner: EguiEditorHandle,
+    /// `None` where there is only the notice.
+    inner: Option<EguiEditorHandle>,
     keys: Arc<KeyboardBridge>,
     hub: Arc<Hub>,
     params: Arc<VxtParams>,
+    /// What the host's window says when the editor's could not open. To the host the editor is open then, as it
+    /// would take a window down that failed, or fill it with controls of its own.
+    #[cfg(windows)]
+    notice: Mutex<Option<crate::no_opengl::Notice>>,
+}
+
+impl WindowHandle {
+    fn new(inner: Option<EguiEditorHandle>, keys: Arc<KeyboardBridge>, editor: &HostWindow) -> Self {
+        Self {
+            inner,
+            keys,
+            hub: Arc::clone(&editor.hub),
+            params: Arc::clone(&editor.params),
+            #[cfg(windows)]
+            notice: Mutex::default(),
+        }
+    }
+
+    /// Nothing is drawn, so the engine has no synth state to publish.
+    #[cfg(windows)]
+    fn say(&self, notice: crate::no_opengl::Notice) {
+        *lock(&self.notice) = Some(notice);
+        self.params.editor_state.set_open(false);
+        self.hub.set_editor_open(false);
+    }
+
+    /// The editor and its window, unless there is only the notice.
+    fn open<'a>(&'a self, window: &'a Option<Window>) -> Option<(&'a EguiEditorHandle, &'a Window)> {
+        #[cfg(windows)]
+        if lock(&self.notice).is_some() {
+            return None;
+        }
+        self.inner.as_ref().zip(window.as_ref())
+    }
 }
 
 impl EditorHandle for WindowHandle {
-    type Window = Window;
+    type Window = Option<Window>;
     type Error = nice_plug_egui::baseview::Error;
 
     fn run_until_closed(window: Self::Window) -> Result<(), Self::Error> {
-        EguiEditorHandle::run_until_closed(window)
+        window.map_or(Ok(()), EguiEditorHandle::run_until_closed)
     }
 
     fn set_parent(&self, parent: ParentWindowHandle, window: &Self::Window) -> Result<(), Self::Error> {
+        let Some((editor, window)) = self.open(window) else { return Ok(()) };
         #[cfg(windows)]
         let notice = parent.clone();
-        let opened = self.inner.set_parent(parent, window);
+        let opened = editor.set_parent(parent, window);
         #[cfg(windows)]
-        if opened.is_err() {
-            crate::no_opengl::show(&notice);
+        if let (Err(_), Some(notice)) = (&opened, crate::no_opengl::show(&notice)) {
+            self.say(notice);
+            return Ok(());
         }
         opened
     }
 
     fn show(&self, window: &Self::Window) -> Result<(), Self::Error> {
-        self.inner.show(window)
+        self.open(window).map_or(Ok(()), |(editor, window)| editor.show(window))
     }
 
     fn hide(&self, window: &Self::Window) -> Result<(), Self::Error> {
-        self.inner.hide(window)
+        self.open(window).map_or(Ok(()), |(editor, window)| editor.hide(window))
     }
 
     fn set_size(&self, new_size: NativeSize<u32>, window: &Self::Window) -> Result<(), Self::Error> {
-        self.inner.set_size(new_size, window)
+        self.open(window).map_or(Ok(()), |(editor, window)| editor.set_size(new_size, window))
     }
 
     fn host_main_thread_callback(&self, window: &Self::Window) {
-        self.inner.host_main_thread_callback(window);
+        if let Some((editor, window)) = self.open(window) {
+            editor.host_main_thread_callback(window);
+        }
     }
 
     fn adjust_size(&self, new_size: NativeSize<u32>, window: &Self::Window) -> Option<NativeSize<u32>> {
-        self.inner.adjust_size(new_size, window)
+        self.open(window).and_then(|(editor, window)| editor.adjust_size(new_size, window))
     }
 
     fn set_fallback_scale_factor(&self, scale_factor: f64, window: &Self::Window) -> Result<(), Self::Error> {
-        self.inner.set_fallback_scale_factor(scale_factor, window)
+        self.open(window).map_or(Ok(()), |(editor, window)| editor.set_fallback_scale_factor(scale_factor, window))
     }
 
     fn on_virtual_key_from_host(&self, key_code: VirtualKeyCode, is_down: bool, modifiers: Modifiers) -> bool {
-        self.inner.on_virtual_key_from_host(key_code, is_down, modifiers)
+        self.inner.as_ref().is_some_and(|editor| editor.on_virtual_key_from_host(key_code, is_down, modifiers))
     }
 
     fn on_key_from_host(&self, key: u16, key_code: i16, modifiers: i16, is_down: bool) -> bool {
@@ -214,15 +254,21 @@ impl EditorHandle for WindowHandle {
     }
 
     fn state_changed(&self) {
-        self.inner.state_changed();
+        if let Some(editor) = &self.inner {
+            editor.state_changed();
+        }
     }
 
     fn param_value_changed(&self, id: &str, normalized_value: f32) {
-        self.inner.param_value_changed(id, normalized_value);
+        if let Some(editor) = &self.inner {
+            editor.param_value_changed(id, normalized_value);
+        }
     }
 
     fn param_modulation_changed(&self, id: &str, modulation_offset: f32) {
-        self.inner.param_modulation_changed(id, modulation_offset);
+        if let Some(editor) = &self.inner {
+            editor.param_modulation_changed(id, modulation_offset);
+        }
     }
 }
 

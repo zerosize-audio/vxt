@@ -44,10 +44,13 @@ fn a_window_without_opengl_fails_and_the_hosts_window_says_why() {
     let settings = EguiWindowSettings::new().with_parent(&host).with_graphics_config(graphics);
     assert!(EguiWindow::create(settings, Nothing).is_err());
 
-    crate::no_opengl::show(&host);
+    let notice = crate::no_opengl::show(&host);
+    assert!(notice.is_some());
     let mut text = [0; 200];
     let length = unsafe { GetWindowTextW(GetWindow(host.0, GW_CHILD), text.as_mut_ptr(), 200) };
     let text = String::from_utf16_lossy(&text[..usize::try_from(length).expect("a length")]);
     assert!(text.contains("needs OpenGL 3.2"), "the window says {text:?}");
+    drop(notice);
+    assert!(unsafe { GetWindow(host.0, GW_CHILD) }.is_null(), "the text goes with the editor");
     unsafe { DestroyWindow(host.0) };
 }

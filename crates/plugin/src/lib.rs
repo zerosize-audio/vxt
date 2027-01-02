@@ -43,6 +43,8 @@ pub mod xmod;
 mod card_work;
 #[cfg(test)]
 mod clap_bus_tests;
+#[cfg(test)]
+mod clap_gui_tests;
 pub mod window_scale;
 mod editor_state;
 mod host_keys;

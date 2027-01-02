@@ -136,10 +136,17 @@ pub struct Wrapper<P: ClapPlugin> {
     editor: AtomicRefCell<Option<Mutex<P::Editor>>>,
     /// A handle for the currently active editor instance. The plugin should implement `Drop` on
     /// this handle for its closing behavior.
+    ///
+    /// Patched for VXT: calls into the editor go through [`Self::editor_window()`], as the host may destroy the
+    /// editor in the middle of one.
     #[cfg(feature = "editor")]
     #[allow(clippy::type_complexity)]
     editor_window:
-        AtomicRefCell<Option<fragile::Fragile<SpawnedEditor<<P::Editor as Editor>::Handle>>>>,
+        AtomicRefCell<Option<Arc<fragile::Fragile<SpawnedEditor<<P::Editor as Editor>::Handle>>>>>,
+    /// Patched for VXT: whether the host is giving the editor its parent. It hears from the result then
+    /// whether there is a window.
+    #[cfg(feature = "editor")]
+    editor_gets_parent: AtomicBool,
     /// The DPI scaling factor as passed to the [IPlugViewContentScaleSupport::set_scale_factor()]
     /// function. Defaults to 1.0, and will be kept there on macOS. When reporting and handling size
     /// the sizes communicated to and from the DAW should be scaled by this factor since nice-plug's
@@ -402,7 +409,7 @@ impl<P: ClapPlugin> MainThreadExecutor<Task<P>> for Wrapper<P> {
             Task::ParameterValueChanged(param_hash, normalized_value) => {
                 use nice_plug_core::editor::EditorHandle;
 
-                if let Some(window) = self.editor_window.borrow().as_ref() {
+                if let Some(window) = self.editor_window() {
                     let param_id = &self.param_id_by_hash[&param_hash];
                     window
                         .get()
@@ -414,7 +421,7 @@ impl<P: ClapPlugin> MainThreadExecutor<Task<P>> for Wrapper<P> {
                 #[cfg(feature = "editor")]
                 {
                     use nice_plug_core::editor::EditorHandle;
-                    if let Some(window) = self.editor_window.borrow().as_ref() {
+                    if let Some(window) = self.editor_window() {
                         window.get().handle.state_changed();
                     }
                 }
@@ -428,7 +435,7 @@ impl<P: ClapPlugin> MainThreadExecutor<Task<P>> for Wrapper<P> {
             Task::ParameterModulationChanged(param_hash, modulation_offset) => {
                 use nice_plug_core::editor::EditorHandle;
 
-                if let Some(window) = self.editor_window.borrow().as_ref() {
+                if let Some(window) = self.editor_window() {
                     let param_id = &self.param_id_by_hash[&param_hash];
                     window
                         .get()
@@ -603,6 +610,8 @@ impl<P: ClapPlugin> Wrapper<P> {
             editor: AtomicRefCell::new(None),
             #[cfg(feature = "editor")]
             editor_window: AtomicRefCell::new(None),
+            #[cfg(feature = "editor")]
+            editor_gets_parent: AtomicBool::new(false),
             #[cfg(feature = "editor")]
             fallback_scale_factor: AtomicCell::new(None),
 
@@ -2375,7 +2384,7 @@ impl<P: ClapPlugin> Wrapper<P> {
         {
             use nice_plug_core::editor::EditorHandle;
 
-            if let Some(editor_window) = wrapper.editor_window.borrow().as_ref() {
+            if let Some(editor_window) = wrapper.editor_window() {
                 let editor_window = editor_window.get();
                 editor_window
                     .handle
@@ -2737,7 +2746,9 @@ impl<P: ClapPlugin> Wrapper<P> {
                     }
 
                     fn destroyed(&mut self) {
-                        if let Some(wrapper) = self.wrapper.upgrade() {
+                        if let Some(wrapper) = self.wrapper.upgrade()
+                            && !wrapper.editor_gets_parent.load(Ordering::SeqCst)
+                        {
                             unsafe_clap_call! {
                                 &*self.host_gui=>closed(
                                     &*wrapper.host_callback,
@@ -2784,7 +2795,7 @@ impl<P: ClapPlugin> Wrapper<P> {
                 ) {
                     Ok(editor_window) => {
                         *wrapper.editor_window.borrow_mut() =
-                            Some(fragile::Fragile::new(editor_window));
+                            Some(Arc::new(fragile::Fragile::new(editor_window)));
                         true
                     }
                     Err(e) => {
@@ -2806,6 +2817,16 @@ impl<P: ClapPlugin> Wrapper<P> {
         result
     }
 
+    /// The open editor. It stays alive until the returned handle goes, also when the host destroys it
+    /// meanwhile. Patched for VXT.
+    #[cfg(feature = "editor")]
+    #[allow(clippy::type_complexity)]
+    fn editor_window(
+        &self,
+    ) -> Option<Arc<fragile::Fragile<SpawnedEditor<<P::Editor as Editor>::Handle>>>> {
+        self.editor_window.borrow().clone()
+    }
+
     #[cfg(feature = "editor")]
     unsafe extern "C" fn ext_gui_set_parent(
         plugin: *const clap_plugin,
@@ -2819,7 +2840,7 @@ impl<P: ClapPlugin> Wrapper<P> {
         let wrapper = unsafe { &*((*plugin).plugin_data as *const Self) };
         let window = unsafe { &*window };
 
-        if let Some(editor_window) = wrapper.editor_window.borrow().as_ref() {
+        if let Some(editor_window) = wrapper.editor_window() {
             let editor_window = editor_window.get();
 
             let api = unsafe { CStr::from_ptr(window.api) };
@@ -2842,10 +2863,13 @@ impl<P: ClapPlugin> Wrapper<P> {
                 }
             };
 
-            if let Err(e) = editor_window
+            wrapper.editor_gets_parent.store(true, Ordering::SeqCst);
+            let result = editor_window
                 .handle
-                .set_parent(parent_handle, editor_window.window.borrow())
-            {
+                .set_parent(parent_handle, editor_window.window.borrow());
+            wrapper.editor_gets_parent.store(false, Ordering::SeqCst);
+
+            if let Err(e) = result {
                 crate::nice_error!("Failed to set editor parent window: {}", e);
 
                 false
@@ -2865,9 +2889,10 @@ impl<P: ClapPlugin> Wrapper<P> {
         check_null_ptr!((), plugin, unsafe { (*plugin).plugin_data });
         let wrapper = unsafe { &*((*plugin).plugin_data as *const Self) };
 
-        let mut editor_handle = wrapper.editor_window.borrow_mut();
+        // The editor goes after the borrow, or after the call into it that led here
+        let editor_handle = wrapper.editor_window.borrow_mut().take();
         if editor_handle.is_some() {
-            *editor_handle = None;
+            drop(editor_handle);
         } else {
             #[cfg(debug_assertions)]
             crate::nice_warn!("Tried destroying editor while the editor was not active");
@@ -2953,7 +2978,7 @@ impl<P: ClapPlugin> Wrapper<P> {
         check_null_ptr!(false, plugin, unsafe { (*plugin).plugin_data });
         let wrapper = unsafe { &*((*plugin).plugin_data as *const Self) };
 
-        if let Some(editor_window) = wrapper.editor_window.borrow().as_ref() {
+        if let Some(editor_window) = wrapper.editor_window() {
             let editor_window = editor_window.get();
 
             let size = unsafe { NativeSize::new(*width, *height) };
@@ -2983,7 +3008,7 @@ impl<P: ClapPlugin> Wrapper<P> {
         check_null_ptr!(false, plugin, unsafe { (*plugin).plugin_data });
         let wrapper = unsafe { &*((*plugin).plugin_data as *const Self) };
 
-        if let Some(editor_window) = wrapper.editor_window.borrow().as_ref() {
+        if let Some(editor_window) = wrapper.editor_window() {
             let editor_window = editor_window.get();
 
             if let Err(e) = editor_window
@@ -3017,7 +3042,7 @@ impl<P: ClapPlugin> Wrapper<P> {
 
         // Hand the new size to the editor. If there is no editor open, or the
         // editor doesn't support being resized, this fails and we tell the host so.
-        if let Some(editor_window) = wrapper.editor_window.borrow().as_ref() {
+        if let Some(editor_window) = wrapper.editor_window() {
             let editor_window = editor_window.get();
 
             if let Err(e) = editor_window.handle.set_size(
@@ -3055,7 +3080,7 @@ impl<P: ClapPlugin> Wrapper<P> {
         check_null_ptr!(false, plugin, unsafe { (*plugin).plugin_data });
         let wrapper = unsafe { &*((*plugin).plugin_data as *const Self) };
 
-        if let Some(editor_window) = wrapper.editor_window.borrow().as_ref() {
+        if let Some(editor_window) = wrapper.editor_window() {
             let editor_window = editor_window.get();
 
             if let Err(e) = editor_window.handle.show(editor_window.window.borrow()) {
@@ -3076,7 +3101,7 @@ impl<P: ClapPlugin> Wrapper<P> {
         check_null_ptr!(false, plugin, unsafe { (*plugin).plugin_data });
         let wrapper = unsafe { &*((*plugin).plugin_data as *const Self) };
 
-        if let Some(editor_window) = wrapper.editor_window.borrow().as_ref() {
+        if let Some(editor_window) = wrapper.editor_window() {
             let editor_window = editor_window.get();
 
             if let Err(e) = editor_window.handle.hide(editor_window.window.borrow()) {

@@ -230,4 +230,7 @@ Changed for VXT:
 
 - In CLAP and VST3, an extra input or output bus that the host does not pass is skipped. The checks were off by one, and
   VST3's compared inputs with the number of outputs, so a bus past the end was read.
+- In CLAP, the host may destroy the editor from inside a call into it, as REAPER does when it hears that the window is
+  gone. That panicked, which ended the host. A window that fails while it gets its parent is no longer reported as
+  closed too: the host has the answer already.
 - `IPlugView::onKeyDown()` and `onKeyUp()` offer each key with its character to `EditorHandle::on_key_from_host()` first.

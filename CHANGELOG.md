@@ -11,6 +11,8 @@ Each release's notes. The section of a version also goes into its GitHub release
 ### Fixed
 
 - A patch that does not play the selected zone opens on zone 1, and no longer looks switched off.
+- Windows: the DAW's keyboard shortcuts work while the editor is open.
+- Windows: the CLAP no longer crashes the DAW on a computer without OpenGL.
 
 ## 0.3.2
 
