@@ -8,6 +8,10 @@ Each release's notes. The section of a version also goes into its GitHub release
 
 - The HOME page's E1–E8 knobs are disabled while their OSC or COSM is off.
 
+### Fixed
+
+- A patch that does not play the selected zone opens on zone 1, and no longer looks switched off.
+
 ## 0.3.2
 
 ### New

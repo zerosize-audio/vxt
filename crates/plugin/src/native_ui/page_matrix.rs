@@ -812,6 +812,41 @@ mod tests {
         assert_eq!(readback.matrix[3], want);
     }
 
+    /// On the OS's own patches: the selected zone stays while the next patch plays it, and the editor is
+    /// back on a zone that sounds when it does not.
+    #[test]
+    fn firmware_the_editor_shows_a_zone_the_patch_plays() {
+        if crate::native_ui::skip_real_time_test() {
+            return;
+        }
+        let Some((engine, mut audio)) = boot_firmware() else { return };
+        let mut ui = NativeUiState::default();
+        let mut follow = |ui: &mut NativeUiState, number: u16| {
+            let mut actions = Vec::new();
+            ui.select_patch(&mut actions, number, None);
+            for action in actions {
+                if let crate::native_ui::NativeAction::MidiRaw(bytes) = action {
+                    assert!(engine.send_midi_raw(bytes));
+                }
+            }
+            // Well past the load, as the editor's frames would follow it.
+            for _ in 0..75 {
+                let _ = paced_rms(&mut audio, Duration::from_millis(20));
+                ui.sync_from_engine(engine.synth_state(ui.engine_generation), false);
+            }
+            assert_eq!(ui.local.patch_num, number);
+        };
+        // Patch 003 plays two zones, 005 all sixteen and 019 only the first.
+        follow(&mut ui, 2);
+        ui.select_zone(1);
+        follow(&mut ui, 4);
+        assert_eq!(ui.active_zone, 1, "patch 005 plays zone 2");
+        follow(&mut ui, 18);
+        assert_eq!(ui.active_zone, 0, "patch 019 plays zone 1 only");
+        let zone = ui.local.zones[usize::from(ui.active_zone)];
+        assert!(zone.osc1.sw && zone.osc2.sw && zone.tva_sw);
+    }
+
     /// A project that was saved on a silent TB filter sounds once the type is picked again, from
     /// another type and over itself: the page's own messages, heard on the emulated synth. It measures
     /// levels over wall-clock windows, so it needs `--release`; a debug build skips it.
