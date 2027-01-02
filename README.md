@@ -1,6 +1,6 @@
 # VXT Emulator
 
-![The HD editor's HOME page](docs/media/hd-home.png)
+![The editor's HOME page](docs/media/hd-home.png)
 
 A Roland V-Synth XT as a VST3 and CLAP plugin, and an Audio Unit on macOS. It emulates the hardware (the SH-4 CPU and the ESP effects chips) closely enough that Roland's own OS boots inside it and makes the sound. The plugin ships none of Roland's code: you give it the OS update ZIP from Roland's website, and it runs that.
 
@@ -48,11 +48,19 @@ The first start, and the first start after each update, boots the OS from scratc
 
 ## The editor
 
-The editor is new, made for this plugin: oscillators, COSM filters, amp, effects, a patch browser, and a RANDOM button that rolls a new patch from the current one. The VC-1 (D-50) and VC-2 (Vocal Designer) cards get editors of their own, with RANDOM too. Input and output level knobs (−12 to +12 dB) sit in the status line and are host parameters you can automate.
+The editor is new, made for this plugin: oscillators, COSM filters, amp, effects, a patch browser, and a RANDOM button that rolls a new patch from the current one. MAP in the header shows all 16 zones on one keyboard. Input and output level knobs (−12 to +12 dB) sit in the header and are host parameters you can automate.
+
+Double-click a knob or number to type a value, and Alt-click it to reset it. Click a wave, an effect type or a COSM type to choose from a list.
 
 Behind the editors a dim 3D model of the XT turns to frame each page. SETUP → DISPLAY → 3D BACKGROUND turns it off, and then the plugin creates no 3D context at all.
 
 ![The OSC page](docs/media/hd-osc.png)
+
+The VC-1 (D-50) and VC-2 (Vocal Designer) cards have editors of their own, with RANDOM too. The D-50's WG, TVF and TVA pages show both partials of a tone side by side, each with a switch that turns it on and off.
+
+![The D-50's WG page, with both partials of the upper tone](docs/media/d50-wg.png)
+
+![The Vocal Designer's HOME page](docs/media/vc2-home.png)
 
 ## Audio input
 
@@ -108,8 +116,8 @@ The internal disk has 18.7 MB free on a fresh instance, the same figure the synt
 - Forty instances playing at once take about 4 of the 14 cores of an Apple M4 Max, with no dropouts. [docs/performance.md](docs/performance.md) has the measurements and how to repeat them.
 - macOS on Apple silicon is where this gets played and tested day to day. The Windows and Linux builds come straight from CI and have had much less use, so bug reports are welcome.
 - The plugin makes no network requests. The Zerosize Audio manager handles updates.
-- The HD editor's MATRIX page shows and edits the patch's eight matrix controls, and RANDOM rolls them too. The XT rack has no C1/C2 knobs, Time Trip pad or D Beam, so the plugin adds five host parameters (C1, C2, Pad X, Pad Y, Beam) and sends them as CC20–CC24 on MIDI channel 1. A keyboard sending those CCs drives the same matrix sources (the host parameters don't follow it), and while the plugin runs it replaces the XT's own knob, pad and beam CC settings.
-- The HD editor's ARP page edits the patch's arpeggio: the motif, rates and grid, and a 16-line, 32-step pattern with a brush.
+- The MATRIX page shows and edits the patch's eight matrix controls, and RANDOM rolls them too. The XT rack has no C1/C2 knobs, Time Trip pad or D Beam, so the plugin adds five host parameters (C1, C2, Pad X, Pad Y, Beam) and sends them as CC20–CC24 on MIDI channel 1. A keyboard sending those CCs drives the same matrix sources (the host parameters don't follow it), and while the plugin runs it replaces the XT's own knob, pad and beam CC settings.
+- The ARP page edits the patch's arpeggio: the motif, rates and grid, and a 16-line, 32-step pattern with a brush.
 
 ## Building
 
