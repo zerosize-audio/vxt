@@ -8,8 +8,6 @@ Each release's notes. The section of a version also goes into its GitHub release
 
 - SETUP → DISPLAY → 3D OPACITY makes the 3D model behind the editor fainter or stronger. It starts at the look it had.
 
-## 0.3.3
-
 ### Changed
 
 - The HOME page's E1–E8 knobs are disabled while their OSC or COSM is off.
