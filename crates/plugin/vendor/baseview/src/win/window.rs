@@ -23,6 +23,9 @@ use winapi::um::processthreadsapi::GetCurrentThreadId;
 use winapi::um::winuser::{GetWindowThreadProcessId, IsWindow};
 // vxt-plugin: for `Window::is_visible`.
 use winapi::um::winuser::{GetAncestor, IsIconic, IsWindowVisible, GA_ROOT};
+// vxt-plugin: for `show_no_opengl`.
+#[cfg(feature = "opengl")]
+use winapi::um::winuser::{GetClientRect, SS_CENTER};
 
 use std::cell::{Cell, Ref, RefCell};
 use std::collections::VecDeque;
@@ -513,6 +516,35 @@ unsafe fn register_wnd_class() -> ATOM {
     RegisterClassW(&wnd_class)
 }
 
+/// What the window says when there is no OpenGL to draw the editor with.
+#[cfg(feature = "opengl")]
+const NO_OPENGL: &str = "\r\n\r\nThis window needs OpenGL 3.2, and the graphics driver in use does not have it.\r\n\
+    The plugin itself keeps working.";
+
+/// Fill the window with [`NO_OPENGL`], in a control that Windows draws itself and destroys with the
+/// window. vxt-plugin: upstream panicked instead, which aborts the host.
+#[cfg(feature = "opengl")]
+unsafe fn show_no_opengl(hwnd: HWND) {
+    let class: Vec<u16> = OsStr::new("STATIC\0").encode_wide().collect();
+    let text: Vec<u16> = OsStr::new(NO_OPENGL).encode_wide().chain([0]).collect();
+    let mut area: RECT = std::mem::zeroed();
+    GetClientRect(hwnd, &mut area);
+    CreateWindowExW(
+        0,
+        class.as_ptr(),
+        text.as_ptr(),
+        WS_CHILD | WS_VISIBLE | SS_CENTER,
+        0,
+        0,
+        area.right,
+        area.bottom,
+        hwnd,
+        null_mut(),
+        null_mut(),
+        null_mut(),
+    );
+}
+
 unsafe fn unregister_wnd_class(wnd_class: ATOM) {
     UnregisterClassW(wnd_class as _, null_mut());
 }
@@ -600,7 +632,8 @@ impl WindowState {
         );
     }
 
-    /// The handler is `None` only while it is being built, before `wnd_proc` can see this state.
+    /// The handler is `None` while it is being built, before `wnd_proc` can see this state, and for
+    /// good in a window that got no OpenGL.
     fn deliver(&self, handler: &mut Option<Box<dyn WindowHandler>>, event: Event) -> EventStatus {
         match handler {
             Some(handler) => handler.on_event(&mut crate::Window::new(self.create_window()), event),
@@ -760,13 +793,19 @@ impl Window<'_> {
             // todo: manage error ^
 
             #[cfg(feature = "opengl")]
-            let gl_context: Option<GlContext> = options.gl_config.map(|gl_config| {
+            let gl_context: Option<Result<GlContext, _>> = options.gl_config.map(|gl_config| {
                 let mut handle = Win32WindowHandle::empty();
                 handle.hwnd = hwnd as *mut c_void;
                 let handle = RawWindowHandle::Win32(handle);
 
-                GlContext::create(&handle, gl_config).expect("Could not create OpenGL context")
+                GlContext::create(&handle, gl_config)
             });
+            // vxt-plugin: without the OpenGL it asked for, the handler is not built; the window then
+            // ignores its events and shows a text (see `show_no_opengl`).
+            #[cfg(feature = "opengl")]
+            let no_opengl = matches!(gl_context, Some(Err(_)));
+            #[cfg(not(feature = "opengl"))]
+            let no_opengl = false;
 
             let proc_depth = ProcDepth::default();
             let (parent_handle, window_handle) = ParentHandle::new(hwnd, proc_depth.clone());
@@ -793,15 +832,13 @@ impl Window<'_> {
                 deferred_events: RefCell::new(VecDeque::new()),
 
                 #[cfg(feature = "opengl")]
-                gl_context,
+                gl_context: gl_context.and_then(Result::ok),
             });
 
-            let handler = {
-                let mut window = crate::Window::new(window_state.create_window());
-
-                build(&mut window)
-            };
-            *window_state.handler.borrow_mut() = Some(Box::new(handler));
+            if !no_opengl {
+                let handler = build(&mut crate::Window::new(window_state.create_window()));
+                *window_state.handler.borrow_mut() = Some(Box::new(handler));
+            }
 
             // Only works on Windows 10 unfortunately.
             SetProcessDpiAwarenessContext(
@@ -858,6 +895,11 @@ impl Window<'_> {
                     new_rect.bottom - new_rect.top,
                     SWP_NOZORDER | SWP_NOMOVE,
                 );
+            }
+
+            #[cfg(feature = "opengl")]
+            if no_opengl {
+                show_no_opengl(hwnd);
             }
 
             (window_handle, hwnd)

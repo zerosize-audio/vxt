@@ -220,7 +220,10 @@ The egui 0.37 port and the window sizing:
   `end_typing`), `vendor/egui-baseview/src/window.rs` (issue #15): on Windows an embedded window never took
   the focus, so no key reached a text field. It takes the focus while a field is open, and a message hook
   gives it its keys before the host's loop can use them. When the field closes, the focus goes back to the
-  window that had it. Keys with Alt stay with the host. `src/windows_typing_tests.rs` checks it with real windows.
+  window that had it. Keys with Alt stay with the host. `src/windows_window_tests.rs` checks it with real windows.
+- `vendor/baseview/src/gl/win.rs`, `src/win/window.rs`: without a graphics driver Windows has only OpenGL 1.1.
+  Upstream panicked when it opened a window there, which aborted the host. The window now shows a text in
+  place of the editor and closes as usual. `src/windows_window_tests.rs` opens such a window.
 - `vendor/baseview/src/x11/keyboard.rs`: Alt, Num Lock and Meta are read from the X modifier masks. Upstream
   reads mouse button masks, so on Linux every release of the left button came with Alt held.
 - The `wgpu` renderer is not used and not built. Its texture upload follows egui 0.37, but its `wgpu`

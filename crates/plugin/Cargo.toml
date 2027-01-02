@@ -83,7 +83,7 @@ clap-sys = { git = "https://github.com/micahrj/clap-sys.git", rev = "25d7f53fdb6
 libc = "0.2"
 
 [target.'cfg(windows)'.dev-dependencies]
-# Real windows for the typing test (src/windows_typing_tests.rs).
+# Real windows for the window tests (src/windows_window_tests.rs).
 baseview = { git = "https://github.com/RustAudio/baseview.git", rev = "9a0b42c09d712777b2edb4c5e0cb6baf21e988f0", features = ["opengl"] }
 raw-window-handle = "0.5"
 winapi = { version = "0.3.9", features = ["winuser", "windef"] }

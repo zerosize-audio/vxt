@@ -5838,7 +5838,7 @@ checksum = "85ccff8a4805aba1eaa4cd4afcd49f7557dd2cf5fd79ffc37f8959466effc5aa"
 [[package]]
 name = "zerosize-dialog"
 version = "0.1.0"
-source = "git+https://github.com/zerosize-audio/ui?branch=main#dda8d708fa959541a28e84b76eb6996ed5888404"
+source = "git+https://github.com/zerosize-audio/ui?branch=main#6419492cbcf8ce781e3ce4c21a7c892008ad47d9"
 dependencies = [
  "dispatch2",
  "objc2 0.6.5",
@@ -5848,15 +5848,16 @@ dependencies = [
 [[package]]
 name = "zerosize-ui"
 version = "0.1.0"
-source = "git+https://github.com/zerosize-audio/ui?branch=main#dda8d708fa959541a28e84b76eb6996ed5888404"
+source = "git+https://github.com/zerosize-audio/ui?branch=main#6419492cbcf8ce781e3ce4c21a7c892008ad47d9"
 dependencies = [
  "egui",
+ "libc",
 ]
 
 [[package]]
 name = "zerosize-x11"
 version = "0.1.0"
-source = "git+https://github.com/zerosize-audio/ui?branch=main#dda8d708fa959541a28e84b76eb6996ed5888404"
+source = "git+https://github.com/zerosize-audio/ui?branch=main#6419492cbcf8ce781e3ce4c21a7c892008ad47d9"
 dependencies = [
  "x11rb",
 ]
