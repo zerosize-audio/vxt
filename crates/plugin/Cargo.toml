@@ -1,6 +1,6 @@
 [package]
 name = "vxt-plugin"
-version = "0.3.1"
+version = "0.3.2"
 description = "VXT Emulator: CLAP, VST3 and (macOS) AU instrument that runs the user's own V-Synth XT OS package through vxt-engine"
 edition = "2024"
 rust-version = "1.97"
