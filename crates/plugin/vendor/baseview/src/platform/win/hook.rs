@@ -274,12 +274,15 @@ mod tests {
         seen
     }
 
-    /// Press Space in a window that has the focus.
-    fn press_space(hwnd: HWND) {
+    /// Press and release Space in a window that has the focus. Returns the keys that the host saw.
+    fn space(hwnd: HWND) -> Vec<u32> {
         let scan = 0x39 << 16;
+        let mut seen = Vec::new();
         for (message, lparam) in [(WM_KEYDOWN, scan | 1), (WM_KEYUP, scan | 0xC000_0001)] {
             assert_ne!(unsafe { PostMessageW(hwnd, message, VK_SPACE.into(), lparam) }, 0);
+            seen.extend(host_loop());
         }
+        seen
     }
 
     #[test]
@@ -311,13 +314,11 @@ mod tests {
         unsafe { SetFocus(hwnd) };
         host_loop();
 
-        press_space(hwnd);
-        assert_eq!(host_loop(), [WM_KEYDOWN, WM_CHAR, WM_KEYUP], "the host gets the key");
+        assert_eq!(space(hwnd), [WM_KEYDOWN, WM_CHAR, WM_KEYUP], "the host gets the key");
         assert_eq!(shared.keys.take(), ["Down  ", "Up  "], "the window is told once");
 
         shared.wants_keys.set(true);
-        press_space(hwnd);
-        assert_eq!(host_loop(), [], "the window keeps the key");
+        assert_eq!(space(hwnd), [], "the window keeps the key");
         assert_eq!(shared.keys.take(), ["Down  ", "Up  "]);
 
         drop(editor);
