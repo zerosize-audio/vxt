@@ -12,7 +12,7 @@
     reason = "HOME layout arithmetic on bounded 592-point content geometry"
 )]
 
-use egui::{Align2, Color32, Pos2, Rect, Sense, Stroke, Vec2};
+use egui::{Align2, Color32, Pos2, Rect, Sense, Stroke, UiBuilder, Vec2};
 use zerosize_ui::metrics::SPACE_4;
 use zerosize_ui::{Type, paint_tracked, tracked_width};
 use vxt_engine::synth_state::{
@@ -82,6 +82,15 @@ fn osc_group(osc2: bool) -> &'static str {
 
 fn cosm_group(cosm2: bool) -> &'static str {
     if cosm2 { "COSM 2" } else { "COSM 1" }
+}
+
+/// Whether the section an encoder belongs to is on in the active zone.
+fn is_on(state: &NativeUiState, enc: Encoder) -> bool {
+    let z = &state.local.zones[usize::from(state.active_zone)];
+    match enc {
+        Encoder::OscFirst { osc2 } | Encoder::OscSecond { osc2 } => if osc2 { z.osc2.sw } else { z.osc1.sw },
+        Encoder::Cosm { cosm2, .. } => if cosm2 { z.cosm2.sw } else { z.cosm1.sw },
+    }
 }
 
 /// Current label, value and range of an encoder in the active zone. Its default is the loaded patch's
@@ -358,7 +367,8 @@ pub fn draw(
         }
     }
 
-    // 3. E1–E8 as value rings along the bottom, under a hairline
+    // 3. E1–E8 as value rings along the bottom, under a hairline. The rings of a section that is off
+    // are disabled: dimmed, and no gesture changes them.
     ui.painter().line_segment([Pos2::new(left, divider_y), Pos2::new(right, divider_y)], Stroke::new(1.0_f32, theme::HAIRLINE));
     let slot_w = (right - left) / 8.0;
     let ring_top = rect.bottom() - RingSize::Large.slot_height() - 16.0;
@@ -367,9 +377,15 @@ pub fn draw(
         let cx = left + slot_w * (i as f32 + 0.5);
         let slot = Rect::from_min_size(Pos2::new(left + slot_w * i as f32, ring_top), Vec2::new(slot_w, RingSize::Large.slot_height()));
         let tag = format!("E{} {}", i + 1, v.group);
-        paint_tracked(ui.painter(), Pos2::new(cx, ring_top - 14.0), Align2::CENTER_CENTER, &tag, Type::CAPTION, theme::INK_SEC);
+        let on = is_on(state, enc);
+        let tag_ink = if on { theme::INK_SEC } else { theme::INK_MUTED };
+        paint_tracked(ui.painter(), Pos2::new(cx, ring_top - 14.0), Align2::CENTER_CENTER, &tag, Type::CAPTION, tag_ink);
         let spec = RingSpec { label: v.label, value: v.value, min: v.min, max: v.max, default: v.default, signed: v.signed, entry_at: None };
-        if let Some(nv) = kit::value_ring(ui, &format!("home_e{}", i + 1), slot, RingSize::Large, &spec) {
+        let mut ring_ui = ui.new_child(UiBuilder::new().id_salt(("home_ring", i)).max_rect(slot));
+        if !on {
+            ring_ui.disable();
+        }
+        if let Some(nv) = kit::value_ring(&mut ring_ui, &format!("home_e{}", i + 1), slot, RingSize::Large, &spec) {
             apply(state, actions, enc, nv);
         }
     }
@@ -640,6 +656,7 @@ mod tests {
         loaded.zones[0].osc1.osc_type = 1; // PCM: E1 is TIME
         loaded.zones[0].osc1.time = 12;
         st.sync_from_engine(Some(loaded), false);
+        st.local.zones[0].osc1.sw = true;
         st.local.zones[0].osc1.time = 40; // scrolled away from the loaded value
 
         let rect = Rect::from_min_size(Pos2::new(40.0, 100.0), Vec2::new(1200.0, 780.0));
@@ -694,5 +711,69 @@ mod tests {
         assert_eq!(st.local.patch_num, 6, "patch 007 is number 6");
         assert_eq!(sent.len(), 1, "only the patch select is sent: {sent:?}");
         assert!(matches!(&sent[0], NativeAction::MidiRaw(b) if *b == midi_select_patch(6)), "{sent:?}");
+    }
+
+    /// E1–E8 stop with their section: with OSC 1, OSC 2, COSM 1 or COSM 2 off, no gesture on its two
+    /// rings changes a value, and the other sections' rings still work.
+    #[test]
+    fn the_rings_of_a_section_that_is_off_do_not_react() {
+        use crate::native_ui::typed::{self, harness::{Screen, click}};
+        use egui::{Event, Modifiers, MouseWheelSource, MouseWheelUnit, TouchPhase};
+        use vxt_engine::synth_state::SynthState;
+
+        let rect = Rect::from_min_size(Pos2::new(40.0, 100.0), Vec2::new(1200.0, 780.0));
+        let slot_w = rect.width() / 8.0;
+        let ring_y = rect.bottom() - RingSize::Large.slot_height() - 16.0 + RingSize::Large.diameter() * 0.5;
+        let wheel = Event::MouseWheel { unit: MouseWheelUnit::Line, delta: Vec2::new(0.0, 1.0), phase: TouchPhase::Move, modifiers: Modifiers::NONE, source: MouseWheelSource::Unknown };
+        for off in 0..4 {
+            for (i, &enc) in ENCODERS.iter().enumerate() {
+                let mut st = NativeUiState::default();
+                // A loaded patch, for Alt-click to go back to.
+                st.sync_from_engine(Some(SynthState::default()), false);
+                let z = &mut st.local.zones[0];
+                (z.osc1.sw, z.osc2.sw, z.cosm1.sw, z.cosm2.sw) = (off != 0, off != 1, off != 2, off != 3);
+                write(&mut st, enc, 20);
+                let live = i / 2 != off;
+                let at = Pos2::new(rect.left() + slot_w * (i as f32 + 0.5), ring_y);
+                let mut s = Screen::new();
+                home_frame(&mut s, &mut st, rect, vec![Event::PointerMoved(at)], Modifiers::NONE);
+                let (wheeled, _) = home_frame(&mut s, &mut st, rect, vec![wheel.clone()], Modifiers::NONE);
+                assert_eq!(!wheeled.is_empty(), live, "wheel on E{} with section {off} off: {wheeled:?}", i + 1);
+                let (reset, _) = home_frame(&mut s, &mut st, rect, click(at, Modifiers::ALT), Modifiers::ALT);
+                assert_eq!(!reset.is_empty(), live, "Alt-click on E{} with section {off} off: {reset:?}", i + 1);
+                let mut s = Screen::new();
+                home_frame(&mut s, &mut st, rect, vec![], Modifiers::NONE);
+                home_frame(&mut s, &mut st, rect, click(at, Modifiers::NONE), Modifiers::NONE);
+                home_frame(&mut s, &mut st, rect, click(at, Modifiers::NONE), Modifiers::NONE);
+                assert_eq!(typed::open_text(&s.ctx).is_some(), live, "double-click on E{} with section {off} off", i + 1);
+            }
+        }
+    }
+
+    /// A section switched off while one of its values is typed: the field closes and nothing is sent.
+    #[test]
+    fn switching_a_section_off_closes_its_open_value() {
+        use crate::native_ui::typed::{self, harness::{Screen, click, enter, text}};
+        use egui::Modifiers;
+
+        let rect = Rect::from_min_size(Pos2::new(40.0, 100.0), Vec2::new(1200.0, 780.0));
+        let at = Pos2::new(
+            rect.left() + rect.width() / 8.0 * 4.5,
+            rect.bottom() - RingSize::Large.slot_height() - 16.0 + RingSize::Large.diameter() * 0.5,
+        );
+        let mut st = NativeUiState::default();
+        st.local.zones[0].cosm1.sw = true;
+        let mut s = Screen::new();
+        home_frame(&mut s, &mut st, rect, vec![], Modifiers::NONE);
+        home_frame(&mut s, &mut st, rect, click(at, Modifiers::NONE), Modifiers::NONE);
+        home_frame(&mut s, &mut st, rect, click(at, Modifiers::NONE), Modifiers::NONE);
+        home_frame(&mut s, &mut st, rect, vec![text("9")], Modifiers::NONE);
+        assert_eq!(typed::open_text(&s.ctx).as_deref(), Some("9"));
+        st.local.zones[0].cosm1.sw = false;
+        for events in [vec![], vec![], vec![enter()]] {
+            let (sent, _) = home_frame(&mut s, &mut st, rect, events, Modifiers::NONE);
+            assert!(sent.is_empty(), "{sent:?}");
+        }
+        assert_eq!(typed::open_text(&s.ctx), None);
     }
 }

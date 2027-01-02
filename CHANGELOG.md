@@ -2,6 +2,12 @@
 
 Each release's notes. The section of a version also goes into its GitHub release.
 
+## Unreleased
+
+### Changed
+
+- The HOME page's E1–E8 knobs are disabled while their OSC or COSM is off.
+
 ## 0.3.2
 
 ### New
