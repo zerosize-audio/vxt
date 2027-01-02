@@ -99,6 +99,7 @@ mod tests {
             buffer: crate::buffer::BufferField::new(std::sync::Arc::clone(&hub)),
             daw_sync: std::sync::Mutex::new(String::new()),
             bg3d: std::sync::atomic::AtomicBool::new(true),
+            bg3d_opacity: nice_plug::prelude::AtomicF32::new(crate::native_ui::bg3d::DEFAULT_OPACITY),
             card: crate::state::CardField::new(std::sync::Arc::clone(&hub)),
             pc_card: crate::state::PcCardField::new(std::sync::Arc::clone(&hub)),
             editor_state: crate::editor_state::EditorState::from_size(crate::EDITOR_SIZE.0, crate::EDITOR_SIZE.1),

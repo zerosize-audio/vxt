@@ -454,7 +454,7 @@ dependencies = [
 [[package]]
 name = "baseview"
 version = "0.4.2"
-source = "git+https://github.com/zerosize-audio/ui?branch=main#a800753e3b63886fa87629f7bede78307c78c8e7"
+source = "git+https://github.com/zerosize-audio/ui?branch=main#ccbc7fdbbfd43c7484f4cf423f9a7b945107891d"
 dependencies = [
  "block2 0.6.2",
  "bytemuck",
@@ -1335,7 +1335,7 @@ version = "0.5.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ab8ecd87370524b461f8557c119c405552c396ed91fc0a8eec68679eab26f94a"
 dependencies = [
- "libloading 0.8.9",
+ "libloading 0.7.4",
 ]
 
 [[package]]
@@ -1558,7 +1558,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e35d6e78f4cebb90e51d543db8fe41528851d6deeef6ef21ebd4bfdc1e784776"
 dependencies = [
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -4062,7 +4062,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys 0.4.15",
- "windows-sys 0.59.0",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -4075,7 +4075,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys 0.12.1",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -4447,7 +4447,7 @@ dependencies = [
  "getrandom 0.4.3",
  "once_cell",
  "rustix 1.1.6",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -5174,7 +5174,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.61.2",
+ "windows-sys 0.48.0",
 ]
 
 [[package]]
@@ -5765,7 +5765,7 @@ checksum = "85ccff8a4805aba1eaa4cd4afcd49f7557dd2cf5fd79ffc37f8959466effc5aa"
 [[package]]
 name = "zerosize-dialog"
 version = "0.1.0"
-source = "git+https://github.com/zerosize-audio/ui?branch=main#a800753e3b63886fa87629f7bede78307c78c8e7"
+source = "git+https://github.com/zerosize-audio/ui?branch=main#ccbc7fdbbfd43c7484f4cf423f9a7b945107891d"
 dependencies = [
  "dispatch2",
  "objc2 0.6.5",
@@ -5775,7 +5775,7 @@ dependencies = [
 [[package]]
 name = "zerosize-ui"
 version = "0.1.0"
-source = "git+https://github.com/zerosize-audio/ui?branch=main#a800753e3b63886fa87629f7bede78307c78c8e7"
+source = "git+https://github.com/zerosize-audio/ui?branch=main#ccbc7fdbbfd43c7484f4cf423f9a7b945107891d"
 dependencies = [
  "egui",
  "libc",

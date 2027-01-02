@@ -207,6 +207,8 @@ pub struct VxtParams {
     pub daw_sync: Mutex<String>,
     /// The instance's 3D background switch, from the global settings at start, not saved in projects.
     pub bg3d: AtomicBool,
+    /// The 3D background's opacity, kept as the switch is.
+    pub bg3d_opacity: AtomicF32,
     /// Active V-Card OS: `vsynth` (default, V-Synth 2.0), `vc1` (D-50), or `vc2` (Vocal Designer).
     #[persist = "card"]
     pub card: state::CardField,
@@ -287,6 +289,7 @@ impl<K: Kind> Vxt<K> {
                 },
                 daw_sync: Mutex::new((if start.daw_sync { "on" } else { "off" }).to_owned()),
                 bg3d: AtomicBool::new(start.bg3d),
+                bg3d_opacity: AtomicF32::new(start.bg3d_opacity),
                 card: state::CardField::new(Arc::clone(&hub)),
                 pc_card: state::PcCardField::new(Arc::clone(&hub)),
                 editor_state: {

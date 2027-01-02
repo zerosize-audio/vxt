@@ -1624,6 +1624,7 @@ pub(crate) mod tests {
             buffer: crate::buffer::BufferField::new(Arc::clone(hub)),
             daw_sync: Mutex::new(String::new()),
             bg3d: std::sync::atomic::AtomicBool::new(true),
+            bg3d_opacity: nice_plug::prelude::AtomicF32::new(crate::native_ui::bg3d::DEFAULT_OPACITY),
             card: crate::state::CardField::new(Arc::clone(hub)),
             pc_card: crate::state::PcCardField::new(Arc::clone(hub)),
             editor_state: crate::editor_state::EditorState::from_size(crate::EDITOR_SIZE.0, crate::EDITOR_SIZE.1),

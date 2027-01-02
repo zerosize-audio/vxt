@@ -8,6 +8,7 @@
 //! buffer = low
 //! daw-sync = off
 //! 3d-background = on
+//! 3d-opacity = 0.048
 //! hd-scale = 0.75
 //! ```
 //!
@@ -25,6 +26,7 @@ use std::path::{Path, PathBuf};
 
 use crate::buffer::Buffer;
 use crate::config;
+use crate::native_ui::bg3d::DEFAULT_OPACITY;
 use crate::window_scale;
 
 /// The file's name in the application support folder.
@@ -40,6 +42,8 @@ pub struct Settings {
     pub daw_sync: bool,
     /// The 3D background behind the native editors.
     pub bg3d: bool,
+    /// How opaque the 3D background is, 0 to 1.
+    pub bg3d_opacity: f32,
     /// The window's scale over the editor's design size (see `window_scale`).
     pub scale: f32,
 }
@@ -50,6 +54,7 @@ impl Default for Settings {
             buffer: Buffer::DEFAULT,
             daw_sync: true,
             bg3d: true,
+            bg3d_opacity: DEFAULT_OPACITY,
             scale: window_scale::default_scale(),
         }
     }
@@ -71,6 +76,10 @@ impl Settings {
             bg3d: value("3d-background")
                 .and_then(parse_on_off)
                 .unwrap_or(defaults.bg3d),
+            bg3d_opacity: value("3d-opacity")
+                .and_then(|value| value.parse().ok())
+                .filter(|opacity| (0.0..=1.0).contains(opacity))
+                .unwrap_or(defaults.bg3d_opacity),
             scale: value("hd-scale")
                 .and_then(parse_scale)
                 .or_else(|| value("scale-hd").and_then(parse_old_scale).map(|old| old / 2.0))
@@ -112,6 +121,7 @@ pub enum Change {
     Buffer(Buffer),
     DawSync(bool),
     Bg3d(bool),
+    Bg3dOpacity(f32),
     /// The window scale the grip left the window at.
     Scale(f32),
 }
@@ -123,6 +133,7 @@ impl Change {
             Self::Buffer(buffer) => ("buffer", buffer.name().to_owned()),
             Self::DawSync(on) => ("daw-sync", (if on { "on" } else { "off" }).to_owned()),
             Self::Bg3d(on) => ("3d-background", (if on { "on" } else { "off" }).to_owned()),
+            Self::Bg3dOpacity(opacity) => ("3d-opacity", format!("{opacity}")),
             // The shortest text that reads back as the same `f32`, so the window opens at the
             // very size it had.
             Self::Scale(scale) => ("hd-scale", format!("{scale}")),
@@ -217,6 +228,7 @@ pub(crate) mod tests {
             Change::Buffer(Buffer::Lowest),
             Change::DawSync(false),
             Change::Bg3d(false),
+            Change::Bg3dOpacity(0.5),
             Change::Scale(0.75),
         ];
         for change in changes {
@@ -226,12 +238,13 @@ pub(crate) mod tests {
         assert_eq!(loaded.buffer, Buffer::Lowest);
         assert!(!loaded.daw_sync);
         assert!(!loaded.bg3d);
+        assert!((loaded.bg3d_opacity - 0.5).abs() < 1e-6);
         assert!((loaded.scale - 0.75).abs() < 1e-3);
         // Saving a key again replaces its line.
         save(&dir.0, Change::DawSync(true)).expect("written");
         assert!(Settings::load(Some(&dir.0)).daw_sync);
         let text = fs::read_to_string(dir.file()).expect("file");
-        assert_eq!(text.lines().count(), 4, "{text}");
+        assert_eq!(text.lines().count(), 5, "{text}");
         assert_eq!(
             fs::read_dir(&dir.0).expect("folder").count(),
             1,
@@ -298,7 +311,7 @@ pub(crate) mod tests {
             Settings::default(),
             "not text"
         );
-        let garbage = "buffer = 12\ndaw-sync = maybe\n3d-background = yes\nhd-scale = 9\nscale-hd = NaN\n= off\n";
+        let garbage = "buffer = 12\ndaw-sync = maybe\n3d-background = yes\n3d-opacity = 7\nhd-scale = 9\nscale-hd = NaN\n= off\n";
         assert_eq!(Settings::parse(garbage), Settings::default());
         // A bad value only costs its own key.
         let mixed = Settings::parse("buffer = blue\ndaw-sync = off\nscale-hd = 2\n");

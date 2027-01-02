@@ -54,7 +54,7 @@ The editor is new, made for this plugin: oscillators, COSM filters, amp, effects
 
 Double-click a knob or number to type a value, and Alt-click it to reset it. Click a wave, an effect type or a COSM type to choose from a list.
 
-Behind the editors a dim 3D model of the XT turns to frame each page. SETUP → DISPLAY → 3D BACKGROUND turns it off, and then the plugin creates no 3D context at all.
+Behind the editors a dim 3D model of the XT turns to frame each page. SETUP → DISPLAY → 3D BACKGROUND turns it off, and then the plugin creates no 3D context at all. 3D OPACITY under it makes the model fainter or stronger.
 
 ![The OSC page](docs/media/hd-osc.png)
 

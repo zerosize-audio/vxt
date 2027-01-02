@@ -135,6 +135,10 @@ impl Default for BgParams {
     }
 }
 
+/// How opaque the model's main lines are unless the user changes it. The setting is this
+/// opacity, and the other parts keep their proportion to it.
+pub const DEFAULT_OPACITY: f32 = IntensityValues::subtle().primary_alpha;
+
 #[derive(Debug, Clone, Copy)]
 #[allow(
     clippy::struct_field_names,
@@ -1141,6 +1145,8 @@ pub struct Bg3d {
     target_intensity: IntensityValues,
     intensity: IntensityValues,
     enabled: bool,
+    /// The user's opacity over [`DEFAULT_OPACITY`].
+    strength: f32,
     view: BgView,
     target_view: ViewPreset,
     current_cam_pos: [f32; 3],
@@ -1176,6 +1182,7 @@ impl Bg3d {
             target_intensity: init_int,
             intensity: init_int,
             enabled,
+            strength: 1.0,
             view: BgView::Home,
             target_view: init_view,
             current_cam_pos: init_view.cam_pos,
@@ -1219,6 +1226,11 @@ impl Bg3d {
                 self.last_instant = None;
             }
         }
+    }
+
+    /// Sets how opaque the model's main lines are, 0..=1; the rest follows in proportion.
+    pub fn set_opacity(&mut self, opacity: f32) {
+        self.strength = opacity.clamp(0.0, 1.0) / DEFAULT_OPACITY;
     }
 
     /// Sets target synth parameters (damped per frame).
@@ -1396,6 +1408,7 @@ impl Bg3d {
             self.params.cutoff.clamp(0.0, 1.0),
         );
 
+        let shown = |alpha: f32| (alpha * self.strength).min(1.0);
         FrameSnapshot {
             cam_pos,
             look_at: self.current_look_at,
@@ -1406,14 +1419,14 @@ impl Bg3d {
             cutoff_pos: [cutoff_x, 0.61 + hover_y, 0.55],
             focus: self.focus,
             show_model: self.intensity.primary_alpha > 0.005,
-            primary_alpha: self.intensity.primary_alpha,
-            control_alpha: self.intensity.control_alpha,
-            detail_alpha: self.intensity.detail_alpha,
-            xray_alpha: self.intensity.xray_alpha,
-            floor_alpha: self.intensity.floor_alpha,
-            lit_accent_alpha: self.intensity.accent_alpha * led_pulse,
-            cutoff_slice_alpha: self.intensity.accent_alpha * self.cutoff_alpha * 0.85,
-            focus_bracket_alpha: self.intensity.accent_alpha * self.focus_alpha * 0.85,
+            primary_alpha: shown(self.intensity.primary_alpha),
+            control_alpha: shown(self.intensity.control_alpha),
+            detail_alpha: shown(self.intensity.detail_alpha),
+            xray_alpha: shown(self.intensity.xray_alpha),
+            floor_alpha: shown(self.intensity.floor_alpha),
+            lit_accent_alpha: shown(self.intensity.accent_alpha * led_pulse),
+            cutoff_slice_alpha: shown(self.intensity.accent_alpha * self.cutoff_alpha * 0.85),
+            focus_bracket_alpha: shown(self.intensity.accent_alpha * self.focus_alpha * 0.85),
         }
     }
 
@@ -2691,5 +2704,25 @@ mod tests {
         let mv = mat4_mul(&v, &MAT4_IDENTITY);
         assert!(p.iter().all(|x| x.is_finite()));
         assert!(mv.iter().all(|x| x.is_finite()));
+    }
+
+    #[test]
+    fn the_opacity_scales_every_layer_from_todays_look() {
+        let mut bg = Bg3d::new(true);
+        let alphas = |bg: &Bg3d| {
+            let s = bg.snapshot();
+            [s.primary_alpha, s.control_alpha, s.detail_alpha, s.floor_alpha]
+        };
+        let today = alphas(&bg);
+        bg.set_opacity(DEFAULT_OPACITY);
+        assert_eq!(alphas(&bg), today, "the default changes nothing");
+        bg.set_opacity(DEFAULT_OPACITY * 2.0);
+        for (now, was) in alphas(&bg).into_iter().zip(today) {
+            assert!((now - was * 2.0).abs() < 1e-5, "{now} is not twice {was}");
+        }
+        bg.set_opacity(1.0);
+        assert!(alphas(&bg).into_iter().all(|a| a <= 1.0));
+        bg.set_opacity(0.0);
+        assert_eq!(alphas(&bg), [0.0; 4]);
     }
 }

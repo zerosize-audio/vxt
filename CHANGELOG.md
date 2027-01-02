@@ -2,6 +2,12 @@
 
 Each release's notes. The section of a version also goes into its GitHub release.
 
+## Unreleased
+
+### New
+
+- SETUP → DISPLAY → 3D OPACITY makes the 3D model behind the editor fainter or stronger. It starts at the look it had.
+
 ## 0.3.3
 
 ### Changed

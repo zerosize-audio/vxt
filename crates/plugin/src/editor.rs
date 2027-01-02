@@ -27,11 +27,11 @@ use crate::config;
 use crate::controller::{self, ControllerEdit};
 use crate::gain::{self, Gain, GainEdit};
 use crate::hub::{Hub, Snapshot};
-use crate::native_ui::bg3d::{Bg3d, BgParams, BgView};
+use crate::native_ui::bg3d::{Bg3d, BgParams, BgView, DEFAULT_OPACITY};
 use crate::native_ui::card::CardUiState;
 use crate::native_ui::{self, kit, theme, NativeAction, NativeUiState};
 use zerosize_ui::metrics::{SPACE_2, SPACE_3, SPACE_4, SPACE_6};
-use zerosize_ui::{settings_row, Icon, Mark, Readout, Segment, Type};
+use zerosize_ui::{settings_row, AmountSlider, Icon, Mark, Readout, Segment, Type};
 use crate::settings::Change;
 use crate::skin::{self, Readouts};
 use crate::VxtParams;
@@ -488,6 +488,7 @@ fn setup_page(ui: &mut egui::Ui, state: &mut State, snap: &Snapshot, body: Rect,
 /// have changed it.
 fn bg3d_frame(ui: &egui::Ui, state: &mut State, rect: Rect) -> bool {
     state.bg3d.set_enabled(state.params.bg3d.load(Ordering::Relaxed));
+    state.bg3d.set_opacity(state.params.bg3d_opacity.load(Ordering::Relaxed));
     if !state.bg3d.is_visible() {
         free_bg3d(ui, state, rect);
         return false;
@@ -843,13 +844,33 @@ fn general_tab(ui: &mut egui::Ui, state: &mut State, snap: &Snapshot) {
     });
 }
 
-/// DISPLAY: the 3D background.
+/// DISPLAY: the 3D background and its opacity.
 fn display_tab(ui: &mut egui::Ui, state: &mut State) {
     settings_row(ui, "3D BACKGROUND", LABEL_WIDTH, |ui| {
         let labels = ["OFF".to_owned(), "ON".to_owned()];
         let on = state.params.bg3d.load(Ordering::Relaxed);
         if let Some(i) = segment(ui, &labels, usize::from(on)) {
             choose_bg3d(state, i == 1);
+        }
+    });
+    ui.add_space(SPACE_3);
+
+    settings_row(ui, "3D OPACITY", LABEL_WIDTH, |ui| {
+        let mut opacity = state.params.bg3d_opacity.load(Ordering::Relaxed);
+        let slider = AmountSlider::new(&mut opacity).caption("").default(DEFAULT_OPACITY);
+        // Without a caption the kit's track still starts 20 in: back to the column.
+        let resp = ui
+            .horizontal(|ui| {
+                ui.add_space(-20.0);
+                ui.add(slider)
+            })
+            .inner;
+        if resp.changed() {
+            state.params.bg3d_opacity.store(opacity, Ordering::Relaxed);
+        }
+        // Shown while it is dragged, kept for new instances when it is let go.
+        if resp.drag_stopped() || resp.clicked() {
+            state.params.settings.remember(Change::Bg3dOpacity(opacity));
         }
     });
     ui.add_space(SPACE_3);
@@ -1252,6 +1273,7 @@ mod tests {
             buffer: crate::buffer::BufferField::new(Arc::clone(&hub)),
             daw_sync: std::sync::Mutex::new(String::new()),
             bg3d: std::sync::atomic::AtomicBool::new(true),
+            bg3d_opacity: nice_plug::prelude::AtomicF32::new(crate::native_ui::bg3d::DEFAULT_OPACITY),
             card: crate::state::CardField::new(Arc::clone(&hub)),
             pc_card: crate::state::PcCardField::new(Arc::clone(&hub)),
             editor_state: crate::editor_state::EditorState::from_size(crate::EDITOR_SIZE.0, crate::EDITOR_SIZE.1),
@@ -1442,7 +1464,7 @@ mod tests {
             .map(|heading| text.find(heading).unwrap_or_else(|| panic!("{heading} is not painted")))
             .collect();
         assert!(at.windows(2).all(|pair| pair[0] < pair[1]), "headings out of order: {at:?}");
-        for row in ["PACKAGE", "3D BACKGROUND", "BUFFER"] {
+        for row in ["PACKAGE", "3D BACKGROUND", "3D OPACITY", "BUFFER"] {
             assert_eq!(text.matches(row).count(), 1, "{row} is painted once");
         }
     }
@@ -1523,6 +1545,7 @@ mod tests {
             buffer: crate::buffer::BufferField::new(Arc::clone(&hub)),
             daw_sync: std::sync::Mutex::new(String::new()),
             bg3d: std::sync::atomic::AtomicBool::new(true),
+            bg3d_opacity: nice_plug::prelude::AtomicF32::new(crate::native_ui::bg3d::DEFAULT_OPACITY),
             card,
             pc_card: crate::state::PcCardField::new(Arc::clone(&hub)),
             editor_state: crate::editor_state::EditorState::from_size(crate::EDITOR_SIZE.0, crate::EDITOR_SIZE.1),
