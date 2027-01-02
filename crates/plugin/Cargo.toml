@@ -46,9 +46,9 @@ serde = { version = "1", features = ["derive"] }
 # copy, so both must name the branch.
 zerosize-ui = { git = "https://github.com/zerosize-audio/ui", branch = "main" }
 # XMOD: modulation between all synths that run on this computer. Needs libclang to build.
-zerosize-xmod = { git = "https://github.com/zerosize-audio/mod.git", branch = "dev/relaxed-archimedes-pn995o" }
-zerosize-xmod-link = { git = "https://github.com/zerosize-audio/mod.git", branch = "dev/relaxed-archimedes-pn995o" }
-zerosize-xmod-ui = { git = "https://github.com/zerosize-audio/mod.git", branch = "dev/relaxed-archimedes-pn995o" }
+zerosize-xmod = { git = "https://github.com/zerosize-audio/mod.git", branch = "main" }
+zerosize-xmod-link = { git = "https://github.com/zerosize-audio/mod.git", branch = "main" }
+zerosize-xmod-ui = { git = "https://github.com/zerosize-audio/mod.git", branch = "main" }
 rfd = "0.15"
 # rfd's file dialogs, without the ways they can take the host down on macOS.
 zerosize-dialog = { git = "https://github.com/zerosize-audio/ui", branch = "main" }
