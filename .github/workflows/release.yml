@@ -229,8 +229,12 @@ jobs:
           path: dist/*.zip
           if-no-files-found: error
 
+  # The effects chip's engines against recordings of a real chip.
+  chip:
+    uses: ./.github/workflows/chip-tests.yml
+
   release:
-    needs: [version, build]
+    needs: [version, build, chip]
     if: needs.version.outputs.release == 'true'
     runs-on: ubuntu-latest
     permissions:
