@@ -4,6 +4,10 @@ Each release's notes. The section of a version also goes into its GitHub release
 
 ## Unreleased
 
+### New
+
+- VXT takes notes through XMOD: another plugin on the XMOD page can play it.
+
 ### Changed
 
 - The HOME page's E1–E8 knobs are disabled while their OSC or COSM is off.

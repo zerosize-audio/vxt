@@ -8,7 +8,7 @@ use vxt_engine::patchbay::{Patch, Voice};
 use vxt_engine::synth_state as ss;
 use vxt_engine::{CardMode, Options, cache, setup};
 use zerosize_xmod::Address;
-use zerosize_xmod::conformance::{Conformance, id_list};
+use zerosize_xmod::conformance::{Conformance, Player, id_list};
 
 use super::*;
 use crate::native_ui::matrix_labels::DESTS;
@@ -400,4 +400,48 @@ fn the_page_draws_in_the_skin_of_the_synth() {
     drop(slots);
     first.panel().tick();
     assert_eq!(first.panel().instances().len(), 1);
+}
+
+/// A note that another plugin plays gets to the OS like one of the host, at its frame, and the plugin hears of it.
+#[test]
+#[allow(clippy::cast_possible_truncation, clippy::cast_precision_loss, clippy::cast_sign_loss, reason = "short times")]
+fn notes_that_come_through_xmod_are_played() {
+    const HOST_BLOCK: usize = 128;
+    let studio = Studio::loopback();
+    let mut slot = Slot::new(&studio, None);
+    let panel = slot.panel();
+    let wait = panel.wait(&Seat::format(48_000.0, HOST_BLOCK));
+    let mut player = Player::new(&studio, 48_000.0, HOST_BLOCK);
+    player.play_on(&panel);
+    let to_engine = ENGINE_RATE / 48_000.0;
+    let (at, key, channel) = (10, 60, 3);
+    let (mut frame, mut got, mut told) = (0, Vec::new(), Vec::new());
+    for block in 0..200 {
+        player.panel().tick();
+        let song = (block * HOST_BLOCK) as f64;
+        let notes: &[Note] = match block {
+            40 => &[Note::On { frame: at, key, channel, velocity: 0.5 }],
+            150 => &[Note::Off { frame: at, key, channel }],
+            _ => &[],
+        };
+        player.render(Clock { song, playing: true, tempo: 120.0 }, HOST_BLOCK, notes);
+        let song = song - f64::from(wait.frames());
+        let start = (block * HOST_BLOCK) as f64 * to_engine;
+        slot.seat.send(Moment { frame: start.round() as u64, song, playing: true, ..Moment::default() });
+        while (frame + 37) as f64 <= start + HOST_BLOCK as f64 * to_engine {
+            panel.tick();
+            slot.block(frame, 0.0);
+            got.extend(slot.offsets.messages().iter().map(|(at, message)| (frame + *at as u64, *message)));
+            frame += 37;
+        }
+        slot.seat.played(|message| told.push(message));
+    }
+    let messages: Vec<[u8; 3]> = got.iter().map(|(_, message)| *message).collect();
+    assert_eq!(messages, [[0x93, 60, 64], [0x83, 60, 0]]);
+    assert_eq!(told, messages);
+    assert!(wait.frames() > 0);
+    for ((frame, _), block) in got.iter().zip([40, 150]) {
+        let due = ((block * HOST_BLOCK + 10) as f64 + f64::from(wait.frames())) * to_engine;
+        assert!((*frame as f64 - due).abs() <= 2.0, "at {frame}, not at {due}");
+    }
 }

@@ -684,6 +684,8 @@ impl<K: Kind> Plugin for Vxt<K> {
             }
         }
         self.relay_clock(clock_sent, u32::MAX);
+        // Notes from other synths hold a capture back as well.
+        self.params.xmod.played(|bytes| self.hub.saved.note_midi(&bytes));
         // The controller values follow the host's automation, as CCs after this block's MIDI. Only the
         // V-Synth OS has them assigned (`controllers_assigned`), so a card OS gets none, and a V-Synth OS
         // that starts again gets all five values once its assignments are back.

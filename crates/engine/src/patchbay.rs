@@ -52,6 +52,7 @@ pub struct Offsets {
     fast: [Lane; FAST],
     matrix: [Option<f32>; MATRIX],
     ext_in: Lane,
+    midi: Vec<(usize, [u8; 3])>,
     pub listen: Listen,
 }
 
@@ -86,6 +87,7 @@ impl Offsets {
             fast: std::array::from_fn(|_| lane.clone()),
             matrix: [None; MATRIX],
             ext_in: lane,
+            midi: Vec::with_capacity(256),
             listen: Listen::default(),
         }
     }
@@ -97,7 +99,20 @@ impl Offsets {
             lane.on = false;
         }
         self.matrix = [None; MATRIX];
+        self.midi.clear();
         self.listen = Listen::default();
+    }
+
+    /// Plays a channel message on the synth, `frame` frames into the block. The synth gets it like those of the host,
+    /// but it is not in [`Heard::midi`]: the patchbay knows of it already.
+    pub fn play(&mut self, frame: usize, message: [u8; 3]) {
+        self.midi.push((frame, message));
+    }
+
+    /// What was given to [`Offsets::play`].
+    #[must_use]
+    pub fn messages(&self) -> &[(usize, [u8; 3])] {
+        &self.midi
     }
 
     /// One value for each frame, in the unit that [`Fast`] gives. 0 where nothing is written.
@@ -176,6 +191,7 @@ const NUDGE: [u8; 2] = [0xA0, 0];
 ///
 /// ```text
 /// before(m, end, ..)   the patchbay gets a block, the machine its offsets
+/// played()             what the patchbay plays: the machine gets it with the host's MIDI
 /// m.run_cycles(end)
 /// play(..)             for each frame that the machine made
 /// ```
@@ -249,6 +265,12 @@ impl Patch {
             bay.exchange(&mut self.heard, &mut self.offsets);
         }
         self.offset(m, from, frames);
+    }
+
+    /// What the patchbay plays on the synth in this block, with the frame on the timeline of [`Heard::frame`].
+    pub fn played(&mut self) -> impl Iterator<Item = (u64, [u8; 3])> {
+        let first = self.heard.frame;
+        self.offsets.midi.drain(..).map(move |(frame, message)| (first + frame as u64, message))
     }
 
     /// The machine's output of the chunk.
@@ -326,5 +348,39 @@ impl Drop for Patch {
         if let Some(bay) = self.bay.take() {
             *self.slot.lock() = Some(bay);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Plays a key 5 frames into its third block.
+    struct Keys(u32);
+
+    impl Patchbay for Keys {
+        fn exchange(&mut self, _: &mut Heard, offsets: &mut Offsets) {
+            self.0 += 1;
+            if self.0 == 3 {
+                offsets.play(5, [0x90, 60, 100]);
+            }
+        }
+    }
+
+    #[test]
+    fn what_a_patchbay_plays_is_for_one_block_and_has_its_frame() {
+        let mut m = Machine::new(vec![0; 0x20000], machine::Model::VSynthXt, None);
+        let chunk = crate::Options::default().chunk_cycles;
+        let mut patch = Patch::new(&PatchSlot::new(Keys(0)), &mut m, chunk);
+        let mut played = Vec::new();
+        let mut starts = Vec::new();
+        for _ in 0..5 {
+            let end = m.cycles + chunk;
+            patch.before(&mut m, end, 0, std::iter::empty());
+            starts.push(patch.heard.frame);
+            played.extend(patch.played());
+            m.cycles = end;
+        }
+        assert_eq!(played, [(starts[2] + 5, [0x90, 60, 100])]);
     }
 }

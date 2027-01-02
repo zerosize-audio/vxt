@@ -1440,6 +1440,9 @@ fn play(
             if let Some(patch) = &mut patch {
                 let midi = pending.iter().take_while(|_| prerolled).map(|s| (s.cycle, s.msg.bytes));
                 patch.before(m, end, origin, midi);
+                for (frame, bytes) in patch.played() {
+                    schedule(&mut pending, origin, TimedMidi { frame, len: 3, bytes });
+                }
             }
             run_chunk(m, end, &mut pending, !prerolled);
             if !narrowed && prerolled && m.jit.as_ref().is_some_and(|jit| jit.pending_count() == 0) {

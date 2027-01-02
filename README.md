@@ -88,6 +88,7 @@ Press **+ ROUTE** to connect a source to a destination. What arrives is added to
 
 - **VXT sends** both oscillators, five LFOs, 13 envelopes and its output. LFOs and envelopes are those of the voice that was played last.
 - **VXT takes** modulation at every destination of the synth's own matrix. Pitch, pulse width and time, formant and fat, level, amp, pan, the three effect sends and the cutoff and resonance of the TVFs follow at audio rate. The others, such as envelope times and LFO rates, move about 90 times per second.
+- **VXT takes notes** too: another plugin on the page can play it.
 - **EXT IN** takes audio, for an oscillator that is set to ExtIn.
 
 Routes are saved with the project. C1, C2, Pad X and Pad Y are sources for all synths. Modulation of the voices needs OS 2.02; with another version, VXT still sends its output and takes EXT IN.

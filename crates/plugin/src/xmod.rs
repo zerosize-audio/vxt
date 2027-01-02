@@ -191,6 +191,8 @@ pub struct Cables {
     moment: Moment,
     synth: Patched,
     notes: Vec<Note>,
+    /// What others have played and the plugin does not know yet.
+    untold: Vec<[u8; 3]>,
     out: [Vec<f32>; 2],
 }
 
@@ -212,6 +214,7 @@ impl Cables {
             moment: Moment::default(),
             synth: Patched::default(),
             notes: Vec::with_capacity(512),
+            untold: Vec::with_capacity(TOLD),
             out: [Vec::new(), Vec::new()],
         }
     }
@@ -248,6 +251,23 @@ fn note(notes: &mut Vec<Note>, frame: usize, [status, key, velocity]: [u8; 3]) {
     }
 }
 
+/// Adds a note that another synth plays. Notes stay in order of time.
+fn insert(notes: &mut Vec<Note>, note: Note) {
+    let at = notes.partition_point(|other| other.frame() <= note.frame());
+    notes.insert(at, note);
+}
+
+/// A note as the host would send it.
+#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "clamped to 1..=127")]
+fn message(note: Note) -> [u8; 3] {
+    match note {
+        Note::On { key, channel, velocity, .. } => {
+            [0x90 | channel & 0x0F, key & 0x7F, (velocity * 127.0).round().clamp(1.0, 127.0) as u8]
+        }
+        Note::Off { key, channel, .. } => [0x80 | channel & 0x0F, key & 0x7F, 0],
+    }
+}
+
 impl Patchbay for Cables {
     fn exchange(&mut self, heard: &mut Heard, offsets: &mut Offsets) {
         self.follow();
@@ -257,6 +277,22 @@ impl Patchbay for Cables {
             note(&mut self.notes, *frame, *message);
         }
         let clock = self.moment.clock(heard.frame, format.host_rate);
+        engine.set_offline(self.moment.offline);
+        engine.notes(clock, heard.frames, |note| {
+            let bytes = message(note);
+            offsets.play(note.frame() as usize, bytes);
+            insert(&mut self.notes, note);
+            if self.untold.len() < TOLD {
+                self.untold.push(bytes);
+            }
+        });
+        if !self.untold.is_empty()
+            && let Some(mut played) = glance(&self.seat.played)
+        {
+            let room = TOLD - played.len();
+            let told = room.min(self.untold.len());
+            played.extend(self.untold.drain(..told));
+        }
         for out in &mut self.out {
             out.resize(heard.frames, 0.0);
         }
@@ -264,7 +300,6 @@ impl Patchbay for Cables {
         // The synth has both for the time of this call.
         std::mem::swap(&mut self.synth.heard, heard);
         std::mem::swap(&mut self.synth.offsets, offsets);
-        engine.set_offline(self.moment.offline);
         engine.render(&mut self.synth, clock, &self.notes, self.moment.macros, [left, right]);
         std::mem::swap(&mut self.synth.heard, heard);
         std::mem::swap(&mut self.synth.offsets, offsets);
@@ -276,10 +311,11 @@ impl Patchbay for Cables {
 #[derive(Clone, Default)]
 pub struct Seat(Arc<Inner>);
 
-#[derive(Default)]
 struct Inner {
     /// For the worker.
     wiring: Mutex<Vec<Wiring>>,
+    /// The notes that others have played, from the worker to the audio thread. Both only glance at it.
+    played: Mutex<Vec<[u8; 3]>>,
     /// The newest one, from the audio thread to the worker. Both only glance at it.
     moment: Mutex<Moment>,
     state: Mutex<State>,
@@ -291,6 +327,20 @@ struct State {
     joined: Option<(Panel, Xmod)>,
     /// What the project says, until the synth takes its place.
     loaded: Option<String>,
+}
+
+/// Room for the notes that the plugin has not heard of yet.
+const TOLD: usize = 1024;
+
+impl Default for Inner {
+    fn default() -> Self {
+        Self {
+            wiring: Mutex::default(),
+            played: Mutex::new(Vec::with_capacity(TOLD)),
+            moment: Mutex::default(),
+            state: Mutex::default(),
+        }
+    }
 }
 
 impl Seat {
@@ -331,6 +381,7 @@ impl Seat {
             if let Some(problem) = panel.problem() {
                 nice_log!("XMOD: {problem}");
             }
+            panel.accept_notes();
             state.joined = Some((panel.clone(), Xmod::new(panel)));
             self.wire([Wiring::Join(Box::new(engine))]);
         }
@@ -339,9 +390,17 @@ impl Seat {
         panel.map(|panel| panel.wait(&format)).unwrap_or_default()
     }
 
-    /// Lock the block's position once before the audio thread does (see `Vxt::warm_locks`).
+    /// Lock the block's position and the notes once before the audio thread does (see `Vxt::warm_locks`).
     pub(crate) fn warm(&self) {
         drop(self.0.moment.lock());
+        drop(self.0.played.lock());
+    }
+
+    /// Passes on the notes that others have played on the synth since the last call (audio thread).
+    pub fn played(&self, mut f: impl FnMut([u8; 3])) {
+        if let Some(mut played) = glance(&self.0.played) {
+            played.drain(..).for_each(&mut f);
+        }
     }
 
     /// Tells the worker where the song is (audio thread).
