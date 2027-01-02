@@ -14,7 +14,8 @@ mkdir "$1"
 cd "$1"
 git init -q gearmulator
 git -C gearmulator remote add origin https://github.com/dsp56300/gearmulator.git
-git -C gearmulator sparse-checkout set --no-cone "/$tests/fixtures/"
+# No leading slash: Git Bash on Windows would make a Windows path of it.
+git -C gearmulator sparse-checkout set --no-cone "$tests/fixtures/"
 for try in 1 2 3; do
   git -C gearmulator fetch -q --depth 1 --filter=blob:none origin "$commit" && break
   [ "$try" = 3 ] && exit 1
