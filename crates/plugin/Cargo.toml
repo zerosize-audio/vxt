@@ -102,7 +102,7 @@ nice-plug = { path = "vendor/nice-plug" }
 nice-plug-core = { path = "vendor/nice-plug-core" }
 egui-baseview = { path = "vendor/egui-baseview" }
 # baseview from the UI kit: a close on Linux always waits for the window's thread, on macOS no hidden window is
-# left behind, and the editor opens before macOS 14 too.
+# left behind and the editor opens before macOS 14 too, and on Windows the host gets the keys the editor ignores.
 baseview = { git = "https://github.com/zerosize-audio/ui", branch = "main" }
 
 # This crate is its own workspace, so the root profile does not apply here. Whole-program LTO with

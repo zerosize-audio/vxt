@@ -454,7 +454,7 @@ dependencies = [
 [[package]]
 name = "baseview"
 version = "0.4.2"
-source = "git+https://github.com/zerosize-audio/ui?branch=main#42e74ece7d111002879663d3ea5fb37f8e17ed3a"
+source = "git+https://github.com/zerosize-audio/ui?branch=main#a800753e3b63886fa87629f7bede78307c78c8e7"
 dependencies = [
  "block2 0.6.2",
  "bytemuck",
@@ -5765,7 +5765,7 @@ checksum = "85ccff8a4805aba1eaa4cd4afcd49f7557dd2cf5fd79ffc37f8959466effc5aa"
 [[package]]
 name = "zerosize-dialog"
 version = "0.1.0"
-source = "git+https://github.com/zerosize-audio/ui?branch=main#42e74ece7d111002879663d3ea5fb37f8e17ed3a"
+source = "git+https://github.com/zerosize-audio/ui?branch=main#a800753e3b63886fa87629f7bede78307c78c8e7"
 dependencies = [
  "dispatch2",
  "objc2 0.6.5",
@@ -5775,7 +5775,7 @@ dependencies = [
 [[package]]
 name = "zerosize-ui"
 version = "0.1.0"
-source = "git+https://github.com/zerosize-audio/ui?branch=main#42e74ece7d111002879663d3ea5fb37f8e17ed3a"
+source = "git+https://github.com/zerosize-audio/ui?branch=main#a800753e3b63886fa87629f7bede78307c78c8e7"
 dependencies = [
  "egui",
  "libc",
