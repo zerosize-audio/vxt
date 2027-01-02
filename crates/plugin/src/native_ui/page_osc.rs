@@ -1042,6 +1042,18 @@ mod tests {
         st
     }
 
+    /// docs/index.html, the user guide, names every ring with its range and every analog wave.
+    #[test]
+    fn the_guide_has_every_oscillator_ring() {
+        let page = include_str!("../../../../docs/index.html");
+        for p in (0..2u8).flat_map(|t| main_params(t).iter().chain(depth_params(t))).chain(&[Param::LfoRate, Param::LfoDelay]) {
+            let s = spec(*p);
+            let line = format!("<tr><th>{}</th><td>{} to {}{}</td>", s.label, s.min, if s.signed { "+" } else { "" }, s.max);
+            assert!(page.contains(&line), "docs/index.html lacks {line}");
+        }
+        assert!(page.contains(&vxt_engine::synth_state::ANALOG_WAVES.join(" \u{b7} ")));
+    }
+
     /// The caption says what a click and a double-click do: the wave's list, and typing the wave.
     #[test]
     fn the_wave_captions_say_double_click_types() {

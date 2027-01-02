@@ -1,0 +1,467 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>VXT Emulator user guide</title>
+<meta name="description" content="How VXT Emulator works: installing it, every page of the editor, the D-50 and VC-2 cards, samples and setup.">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Crect width='16' height='16' fill='%230a0a0a'/%3E%3Ccircle cx='8' cy='8' r='5' fill='none' stroke='%23ededed'/%3E%3Ccircle cx='11.5' cy='4.5' r='2' fill='%23ff5a1f'/%3E%3C/svg%3E">
+<link rel="preload" href="help/Geist.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="stylesheet" href="help/help.css">
+<script>try { if (localStorage.getItem("vxt-look") === "light") document.documentElement.classList.add("light"); } catch {}</script>
+<script src="help/help.js" defer></script>
+</head>
+<body>
+<header class="bar">
+  <a class="own" href="#top">vxt <span>user guide</span></a>
+  <div class="look" role="group" aria-label="Colours"><button data-look="dark">dark</button><button data-look="light">light</button></div>
+  <a href="https://github.com/zerosize-audio/vxt/releases/latest">download</a>
+</header>
+
+<div class="first" id="top">
+  <h1>vxt</h1>
+  <div class="say">
+    <p>A Roland V-Synth XT that runs inside your DAW. It emulates the hardware, and Roland's own system software makes the sound.</p>
+    <p>VST3 and CLAP for macOS, Windows and Linux. Audio Unit for macOS. Free and open source. You bring the OS file, a free download from Roland.</p>
+  </div>
+</div>
+
+<div class="book">
+<nav class="index" aria-label="Contents">
+  <a href="#start"><i>1</i>start</a>
+  <a href="#front"><i>2</i>the front</a>
+  <a href="#values"><i>3</i>values</a>
+  <a href="#zones"><i>4</i>zones</a>
+  <a href="#sound"><i>5</i>sound</a>
+  <a class="sub" href="#patches">patches</a>
+  <a class="sub" href="#osc">osc</a>
+  <a class="sub" href="#filter">filter</a>
+  <a class="sub" href="#amp">amp</a>
+  <a class="sub" href="#fx">fx</a>
+  <a href="#random"><i>6</i>random</a>
+  <a href="#motion"><i>7</i>motion</a>
+  <a class="sub" href="#matrix">matrix</a>
+  <a class="sub" href="#arp">arp</a>
+  <a class="sub" href="#xmod">xmod</a>
+  <a href="#cards"><i>8</i>cards</a>
+  <a class="sub" href="#d-50">d-50</a>
+  <a class="sub" href="#vc-2">vc-2</a>
+  <a href="#input"><i>9</i>audio input</a>
+  <a href="#analyzer"><i>10</i>analyzer</a>
+  <a href="#setup"><i>11</i>setup</a>
+  <a class="sub" href="#sounds">your sounds</a>
+  <a href="#help"><i>12</i>if it is silent</a>
+</nav>
+
+<main>
+<section id="start">
+  <h2><i>1</i>start</h2>
+  <ol class="steps">
+    <li>Install VXT, and download the V-Synth XT OS from Roland.</li>
+    <li>Put VXT Emulator on an instrument track and open its window.</li>
+    <li>Open <b>SETUP</b>, click <b>CHOOSE…</b> next to <b>PACKAGE</b> and pick the OS ZIP.</li>
+    <li>Wait about a minute while it starts for the first time. Later starts take about a second.</li>
+    <li>Play. Click the patch name for the list of 512, or press <b>RANDOM</b>.</li>
+  </ol>
+  <h3>Install</h3>
+  <p>The easy way is <a href="https://github.com/zerosize-audio/manager#install">Zerosize Audio Manager</a>, a free app for macOS, Windows and Linux. Find VXT Emulator in its list and press <b>INSTALL</b>. It puts the plugins where your DAW looks for them and offers each update.</p>
+  <p>Or do it by hand. Take the ZIP for your system from the <a href="https://github.com/zerosize-audio/vxt/releases/latest">latest release</a>, and copy the format your DAW uses:</p>
+  <table class="keys">
+    <tr><th>macOS</th><td><code>~/Library/Audio/Plug-Ins</code>, in <code>VST3</code>, <code>CLAP</code> or <code>Components</code></td></tr>
+    <tr><th>Windows</th><td><code>C:\Program Files\Common Files</code>, in <code>VST3</code> or <code>CLAP</code></td></tr>
+    <tr><th>Linux</th><td><code>~/.vst3</code> or <code>~/.clap</code></td></tr>
+  </table>
+  <p>If you copied it by hand and your DAW on macOS refuses to load it, clear the download mark once:</p>
+  <pre>xattr -dr com.apple.quarantine \
+  ~/Library/Audio/Plug-Ins/VST3/"VXT Emulator.vst3" \
+  ~/Library/Audio/Plug-Ins/CLAP/"VXT Emulator.clap" \
+  ~/Library/Audio/Plug-Ins/Components/"VXT Emulator.component"</pre>
+  <h3 id="os">Get the OS</h3>
+  <p>VXT contains none of Roland's software. Open Roland's <a href="https://www.roland.com/global/support/by_product/v-synth_xt/updates_drivers/">V-Synth XT updates page</a> and download <b>V-Synth XT System Update Version 2.02 (PC)</b>. You get <code>VSYNTHXTv202.zip</code>. Take the PC file on a Mac too, and don't unpack it.</p>
+  <p>New instances find the same file by themselves. The first start after an update of VXT takes about a minute again.</p>
+</section>
+
+<section id="front">
+  <h2><i>2</i>the front</h2>
+  <p class="lead">HOME shows the patch, the way its sound takes from left to right, and the eight knobs that matter most.</p>
+  <svg class="front" viewBox="0 0 1280 960" role="group" aria-label="Drawing of the HOME page, with numbers that lead to the list below">
+    <rect class="d" x="1" y="1" width="1278" height="958" rx="8"/><path class="d" d="M0 60H1280M0 880H1280M40 692H1240"/>
+    <text class="cap" x="58" y="35">ZONE</text>
+    <text class="cap o" x="129" y="35">Z01</text>
+    <text class="cap" x="210" y="35">MAP</text>
+    <text class="cap" x="275" y="35">STRUCT</text>
+    <text class="cap o" x="319" y="35">1</text>
+    <text class="cap" x="351" y="35">2</text>
+    <text class="cap" x="382" y="35">3</text>
+    <text class="cap" x="430" y="35">MONO</text>
+    <text class="cap o" x="493" y="35">POLY</text>
+    <text class="cap" x="550" y="35">BPM</text>
+    <text class="cap" x="672" y="35">OCT</text>
+    <text class="cap o" x="805" y="35">ARP</text>
+    <text class="cap" x="869" y="35">PORTA</text>
+    <text class="cap" x="1020" y="35">IN</text>
+    <text class="cap" x="1090" y="35">OUT</text>
+    <path class="d" d="M100 24l-6 6 6 6M159 24l6 6-6 6M708 24l-6 6 6 6M756 24l6 6-6 6"/><text class="big" x="603" y="37" style="font-size:19px">112.0</text><text class="big" x="732" y="37" style="font-size:19px">+0</text><circle class="s" cx="1052" cy="30" r="13"/><circle class="s" cx="1124" cy="30" r="13"/><circle class="dot" cx="1052" cy="18" r="3"/><circle class="dot" cx="1124" cy="18" r="3"/><rect class="d" x="1160" y="12" width="80" height="36" rx="2"/><path class="d" d="M1200 18V42"/><circle class="d" cx="1180" cy="30" r="8"/><circle class="dot" cx="1180" cy="30" r="3"/><circle class="d" cx="1220" cy="30" r="9"/><rect class="dot" x="1216.5" y="26.5" width="7" height="7"/>
+    <path class="d" d="M63 190l-6 6 6 6M355 190l6 6-6 6"/><text class="big" x="208" y="241" style="font-size:130px;letter-spacing:-.04em">001</text><text class="name" x="416" y="172">Night Harbour</text><text class="cap" x="416" y="200" style="text-anchor:start">BELL / MALLET / HIT</text><text class="cap" x="416" y="244" style="text-anchor:start">AMOUNT</text><path class="d" d="M575 240H837"/><path class="d on" d="M487 240H575"/><rect class="d" x="908" y="222" width="224" height="36" rx="3"/><text class="cap" x="1020" y="245">RANDOM</text><rect class="d" x="1144" y="222" width="96" height="36" rx="3"/><text class="cap" x="1192" y="245">UNDO</text>
+    <path class="d" d="M140 456H1140"/>
+    <circle class="s" cx="140" cy="412" r="29"/><circle class="dot" cx="140" cy="412" r="6"/><text class="cap" x="188" y="417" style="text-anchor:start">OSC 1</text>
+    <circle class="s" cx="140" cy="500" r="29"/><circle class="dot" cx="140" cy="500" r="6"/><text class="cap" x="188" y="505" style="text-anchor:start">OSC 2</text>
+    <circle class="s" cx="340" cy="456" r="29"/><circle class="dot" cx="340" cy="456" r="6"/><text class="cap" x="340" y="507">MOD</text>
+    <circle class="s" cx="540" cy="456" r="29"/><circle class="dot" cx="540" cy="456" r="6"/><text class="cap" x="540" y="507">COSM 1</text>
+    <circle class="s" cx="740" cy="456" r="29"/><circle class="dot" cx="740" cy="456" r="6"/><text class="cap" x="740" y="507">COSM 2</text>
+    <circle class="s" cx="940" cy="456" r="29"/><circle class="dot" cx="940" cy="456" r="6"/><text class="cap" x="940" y="507">AMP</text>
+    <circle class="s" cx="1140" cy="456" r="29"/><circle class="dot" cx="1140" cy="456" r="6"/><text class="cap" x="1140" y="507">FX</text>
+    <circle class="d" cx="115" cy="784" r="57"/><circle class="dot" cx="140" cy="733" r="5"/><text class="big" x="115" y="793" style="font-size:25px">+12</text><text class="cap" x="115" y="718">E1 OSC 1</text><text class="cap" x="115" y="863">TIME</text>
+    <circle class="d" cx="265" cy="784" r="57"/><circle class="dot" cx="248" cy="729" r="5"/><text class="big" x="265" y="793" style="font-size:25px">-8</text><text class="cap" x="265" y="718">E2 OSC 1</text><text class="cap" x="265" y="863">FORMANT</text>
+    <circle class="d" cx="415" cy="784" r="57"/><circle class="dot" cx="459" cy="748" r="5"/><text class="big" x="415" y="793" style="font-size:25px">+24</text><text class="cap" x="415" y="718">E3 OSC 2</text><text class="cap" x="415" y="863">PW / MOD</text>
+    <circle class="d" cx="565" cy="784" r="57"/><circle class="dot" cx="583" cy="730" r="5"/><text class="big" x="565" y="793" style="font-size:25px">72</text><text class="cap" x="565" y="718">E4 OSC 2</text><text class="cap" x="565" y="863">FAT</text>
+    <circle class="d" cx="715" cy="784" r="57"/><circle class="dot" cx="660" cy="769" r="5"/><text class="big" x="715" y="793" style="font-size:25px">28</text><text class="cap" x="715" y="718">E5 COSM 1</text><text class="cap" x="715" y="863">ATTACK</text>
+    <circle class="d" cx="865" cy="784" r="57"/><circle class="dot" cx="904" cy="742" r="5"/><text class="big" x="865" y="793" style="font-size:25px">84</text><text class="cap" x="865" y="718">E6 COSM 1</text><text class="cap" x="865" y="863">SUSTAIN</text>
+    <circle class="d" cx="1015" cy="784" r="57"/><circle class="dot" cx="1051" cy="740" r="5"/><text class="big" x="1015" y="793" style="font-size:25px">82</text><text class="cap" x="1015" y="718">E7 COSM 2</text><text class="cap" x="1015" y="863">CUTOFF</text>
+    <circle class="d" cx="1165" cy="784" r="57"/><circle class="dot" cx="1128" cy="741" r="5"/><text class="big" x="1165" y="793" style="font-size:25px">44</text><text class="cap" x="1165" y="718">E8 COSM 2</text><text class="cap" x="1165" y="863">RESO</text>
+    <circle cx="63" cy="898" r="4" style="fill:var(--accent)"/>
+    <text class="cap" x="63" y="931" style="font-size:15px">HOME</text>
+    <text class="cap" x="189" y="931" style="font-size:15px">PATCHES</text>
+    <text class="cap" x="308" y="931" style="font-size:15px">OSC</text>
+    <text class="cap" x="421" y="931" style="font-size:15px">FILTER</text>
+    <text class="cap" x="533" y="931" style="font-size:15px">AMP</text>
+    <text class="cap" x="621" y="931" style="font-size:15px">FX</text>
+    <text class="cap" x="728" y="931" style="font-size:15px">MATRIX</text>
+    <text class="cap" x="847" y="931" style="font-size:15px">XMOD</text>
+    <text class="cap" x="947" y="931" style="font-size:15px">ARP</text>
+    <text class="cap" x="1073" y="931" style="font-size:15px">ANALYZER</text>
+    <text class="cap" x="1211" y="931" style="font-size:15px">SETUP</text>
+    <a href="#f1" aria-label="1, zone and map"><circle cx="129" cy="84" r="17"/><text x="129" y="91">1</text></a>
+    <a href="#f2" aria-label="2, structure"><circle cx="319" cy="84" r="17"/><text x="319" y="91">2</text></a>
+    <a href="#f3" aria-label="3, mono, poly and tempo"><circle cx="493" cy="84" r="17"/><text x="493" y="91">3</text></a>
+    <a href="#f4" aria-label="4, octave, arpeggio and portamento"><circle cx="805" cy="84" r="17"/><text x="805" y="91">4</text></a>
+    <a href="#f5" aria-label="5, levels"><circle cx="1088" cy="84" r="17"/><text x="1088" y="91">5</text></a>
+    <a href="#f6" aria-label="6, setup and panic"><circle cx="1200" cy="84" r="17"/><text x="1200" y="91">6</text></a>
+    <a href="#f7" aria-label="7, patch number"><circle cx="208" cy="284" r="17"/><text x="208" y="291">7</text></a>
+    <a href="#f8" aria-label="8, patch name"><circle cx="790" cy="154" r="17"/><text x="790" y="161">8</text></a>
+    <a href="#f9" aria-label="9, random"><circle cx="870" cy="284" r="17"/><text x="870" y="291">9</text></a>
+    <a href="#f10" aria-label="10, oscillators"><circle cx="76" cy="456" r="17"/><text x="76" y="463">10</text></a>
+    <a href="#f11" aria-label="11, modulator"><circle cx="340" cy="396" r="17"/><text x="340" y="403">11</text></a>
+    <a href="#f12" aria-label="12, COSM"><circle cx="640" cy="456" r="17"/><text x="640" y="463">12</text></a>
+    <a href="#f13" aria-label="13, amp and effects"><circle cx="1040" cy="456" r="17"/><text x="1040" y="463">13</text></a>
+    <a href="#f14" aria-label="14, knobs E1 to E8"><circle cx="640" cy="718" r="17"/><text x="640" y="725">14</text></a>
+    <a href="#f15" aria-label="15, pages"><circle cx="947" cy="886" r="17"/><text x="947" y="893">15</text></a>
+  </svg>
+  <ol class="legend">
+    <li id="f1"><i>1</i><span><b>ZONE</b> Which of the patch's 16 zones you edit. <b>MAP</b> shows them all on one keyboard. See <a href="#zones">zones</a>.</span></li>
+    <li id="f2"><i>2</i><span><b>STRUCT</b> Picks one of the synth's three ways to wire the two oscillators, the modulator and the two COSMs.</span></li>
+    <li id="f3"><i>3</i><span><b>MONO POLY</b> One note at a time, or several. <b>BPM</b> is the tempo. With <b>DAW SYNC</b> on it follows your DAW.</span></li>
+    <li id="f4"><i>4</i><span><b>OCT</b> shifts the keyboard by octaves. <b>ARP</b> and <b>PORTA</b> switch the arpeggio and the glide on.</span></li>
+    <li id="f5"><i>5</i><span><b>IN</b> and <b>OUT</b> Levels from -12 to +12 dB. Your DAW can automate both.</span></li>
+    <li id="f6"><i>6</i><span>The gear opens <a href="#setup">setup</a>; the light in its middle is the engine's. The square is <b>PANIC</b>: it releases every held note.</span></li>
+    <li id="f7"><i>7</i><span>The patch, 001 to 512. Use the arrows, scroll over the number, or double-click it and type.</span></li>
+    <li id="f8"><i>8</i><span>The name. Click it for the list of <a href="#patches">patches</a>. Its category is below.</span></li>
+    <li id="f9"><i>9</i><span><b>AMOUNT</b>, <b>RANDOM</b> and <b>UNDO</b> A new patch made from this one. See <a href="#random">random</a>.</span></li>
+    <li id="f10"><i>10</i><span>The two oscillators, with the wave each one plays. A click on any circle opens its page.</span></li>
+    <li id="f11"><i>11</i><span><b>MOD</b> How the two oscillators meet: mixed, ring, FM or sync.</span></li>
+    <li id="f12"><i>12</i><span><b>COSM 1</b> and <b>COSM 2</b> Two filters or sound shapers. See <a href="#filter">filter</a>.</span></li>
+    <li id="f13"><i>13</i><span><b>AMP</b> shapes the loudness. <b>FX</b> names the effects that are on.</span></li>
+    <li id="f14"><i>14</i><span><b>E1 to E8</b> The two main controls of each oscillator and COSM. They go dim while their part is off.</span></li>
+    <li id="f15"><i>15</i><span>The pages. The orange dot marks the one in view.</span></li>
+  </ol>
+</section>
+
+<section id="values">
+  <h2><i>3</i>values</h2>
+  <p class="lead">Every ring and number in the editor works the same way. Try it here.</p>
+  <div class="toy" data-toy="value"></div>
+  <table class="keys">
+    <tr><th>Drag</th><td>Up for more, down for less.</td></tr>
+    <tr><th>Shift and drag</th><td>The same, about four times finer.</td></tr>
+    <tr><th>Scroll</th><td>One step at a time. On this page, click the ring first.</td></tr>
+    <tr><th>Double-click</th><td>Type a value. Enter takes it, Escape leaves it as it was. Text that isn't a value turns the field red.</td></tr>
+    <tr><th>Alt-click</th><td>Back to the value of the loaded patch.</td></tr>
+    <tr><th>Click a name</th><td>A wave, an effect, a COSM type or a matrix source opens a list. Type in the list to narrow it.</td></tr>
+    <tr><th>Drag the corner</th><td>Makes the whole window bigger or smaller.</td></tr>
+  </table>
+</section>
+
+<section id="zones">
+  <h2><i>4</i>zones</h2>
+  <p class="lead">A patch has up to 16 zones. Each one is a whole sound of its own, on its own part of the keyboard.</p>
+  <p>The pages OSC, FILTER and AMP show one zone at a time: the one that <b>ZONE</b> names. Effects, matrix and arpeggio belong to the whole patch.</p>
+  <p><b>MAP</b> in the top line draws all 16 on one keyboard, each with its keys and the waves it plays. Click a zone, its bar or a key to edit that zone. Click the name of a wave to choose another one. The key ranges themselves can't be changed there.</p>
+  <p>The MAP is also the place to look at drum and split patches, where every zone plays another sample.</p>
+</section>
+
+<div class="part" id="sound">
+  <h2><i>5</i>sound</h2>
+  <p class="lead">The pages in the order you hear them: pick a patch, then oscillators, filters, amp and effects.</p>
+</div>
+
+<section id="patches">
+  <h2>patches</h2>
+  <p class="lead">All 512 patches by name, 64 to a page.</p>
+  <p>Click a name to load it. Type in the search field to find one, or use the category button to see only one kind, such as <b>BASS / GUITAR</b>.</p>
+  <h3>Save your own</h3>
+  <p>Press <b>SAVE PATCH</b>, type a name, pick a category, click the slot that should take it, and press <b>SAVE</b>. The patch stays in your DAW project. To use it in another project, save it as a preset under <a href="#sounds">your sounds</a>.</p>
+  <p>The categories: No Assign · Synth · Lead · Pad / Strings · Vox / Choir · Piano / Keyboards · Bass / Guitar · Winds · Bell / Mallet / Hit · Melodic Sequence · Rhythmic Sequence · Arpeggio · FX / Noise / Ambient · Ethnic · Drum / Perc · Combination / Others.</p>
+</section>
+
+<section id="osc">
+  <h2>osc</h2>
+  <p class="lead">Two oscillators and the modulator between them. Each oscillator plays an analog wave, a sample, or the audio that comes in.</p>
+  <figure class="shot"><img src="media/hd-osc.png" width="1280" height="960" loading="lazy" alt="The OSC page with a sample, its waveform, rings and pitch envelope"><figcaption>The OSC page with a sample. 1, 2 and MOD at the top left choose the part.</figcaption></figure>
+  <h3>In every oscillator</h3>
+  <table class="range">
+    <tr><th>COARSE</th><td>-48 to +48</td><td>Tunes in semitones.</td></tr>
+    <tr><th>FINE</th><td>-50 to +50</td><td>Tunes in cents.</td></tr>
+    <tr><th>PITCH</th><td>-63 to +63</td><td>The pitch knob of the oscillator.</td></tr>
+    <tr><th>LEVEL</th><td>0 to 127</td><td>How loud it is.</td></tr>
+    <tr><th>PIT LFO</th><td>-63 to +63</td><td>How far the LFO moves the pitch.</td></tr>
+    <tr><th>PIT ENV</th><td>-63 to +63</td><td>How far the pitch envelope moves it.</td></tr>
+    <tr><th>RATE</th><td>0 to 127</td><td>How fast the LFO runs.</td></tr>
+    <tr><th>DELAY</th><td>0 to 127</td><td>How long it waits after a note starts.</td></tr>
+  </table>
+  <p>The LFO's wave is <b>TRI</b>, <b>SIN</b>, <b>SAW</b>, <b>SQR</b>, <b>TRP</b>, <b>S&amp;H</b>, <b>RND</b> or <b>CHS</b>. With <b>KEY SYNC</b> on, it starts again with each note. Drag the points of the pitch envelope, or turn its four rings.</p>
+  <h3>Analog</h3>
+  <p>Fourteen waves: SAW · SQUARE · TRIANGLE · SINE · RAMP · JUNO · HQ-SAW · HQ-SQUARE · NOISE · LA-SAW · LA-SQUARE · SUPER-SAW · FEEDBACK-OSC · X-MOD-OSC.</p>
+  <table class="range">
+    <tr><th>PW / MOD</th><td>-63 to +63</td><td>Pulse width, or how strong the wave's own modulation is.</td></tr>
+    <tr><th>FAT</th><td>0 to 127</td><td>Makes the low end fuller.</td></tr>
+    <tr><th>DETUNE</th><td>-63 to +63</td><td>Spreads the waves that are made of several.</td></tr>
+    <tr><th>IMPACT</th><td>0 to 40</td><td>Gives the start of the note more punch.</td></tr>
+    <tr><th>SUB LVL</th><td>0 to 127</td><td>How loud the sub-oscillator is.</td></tr>
+    <tr><th>SUB OCT</th><td>0 to 3</td><td>Which octave it plays in.</td></tr>
+    <tr><th>PW LFO</th><td>-63 to +63</td><td>How far the LFO moves PW / MOD.</td></tr>
+    <tr><th>PW ENV</th><td>-63 to +63</td><td>How far the envelope moves it.</td></tr>
+  </table>
+  <h3>PCM</h3>
+  <p>A sample. What made the V-Synth famous is VariPhrase: pitch, speed and character of a sample are three separate knobs. Click the wave's name for the list, which is sorted in groups. Samples you load yourself are in it too.</p>
+  <table class="range">
+    <tr><th>TIME</th><td>-63 to +63</td><td>How fast the sample plays, without touching its pitch.</td></tr>
+    <tr><th>FORMANT</th><td>-63 to +63</td><td>The character of the sound, also without touching its pitch.</td></tr>
+    <tr><th>TIME LFO</th><td>-63 to +63</td><td>How far the LFO moves TIME.</td></tr>
+    <tr><th>TIME ENV</th><td>-63 to +63</td><td>How far the envelope moves it.</td></tr>
+    <tr><th>FRMT LFO</th><td>-63 to +63</td><td>How far the LFO moves FORMANT.</td></tr>
+    <tr><th>FRMT ENV</th><td>-63 to +63</td><td>How far the envelope moves it.</td></tr>
+  </table>
+  <p>Three switches belong to samples: <b>VARIPHRASE</b>, <b>TEMPO SYNC</b> and <b>ROBOT VOICE</b>.</p>
+  <h3>Ext In</h3>
+  <p>Plays the sound that comes into the plugin. See <a href="#input">audio input</a>.</p>
+  <h3>Mod</h3>
+  <table class="keys">
+    <tr><th>Mix</th><td>Both oscillators, added together.</td></tr>
+    <tr><th>Ring + Orig</th><td>Ring modulation, with the original sound beside it.</td></tr>
+    <tr><th>FM + Orig</th><td>Frequency modulation, with the original sound beside it.</td></tr>
+    <tr><th>Env Ring</th><td>Ring modulation that follows an envelope, with attack and release.</td></tr>
+    <tr><th>OSC Sync</th><td>One oscillator restarts the other.</td></tr>
+  </table>
+</section>
+
+<section id="filter">
+  <h2>filter</h2>
+  <p class="lead">COSM 1 and COSM 2. Each can be any of 16 types: filters, amps, a resonator, a compressor and more.</p>
+  <div class="toy" data-toy="filter"></div>
+  <p>With a filter, drag the curve itself: left and right is the cutoff, up and down the resonance. The drawing above uses the editor's own curve. Below the main controls are an envelope and an LFO for each COSM.</p>
+  <p>Click the big name to choose a type. <b>Through</b> leaves the sound as it is.</p>
+  <table class="range types">
+    <tr><th>Overdrive / Dist</th><td>Overdrive and distortion.</td><td><b>DRIVE, TONE, DRIVE TYPE, DRIVE LFO, DRIVE ENV, TONE ENV, LEVEL</b></td></tr>
+    <tr><th>Wave Shape</th><td>Bends the wave into another shape.</td><td><b>DRIVE, TONE, SHAPE TYPE, DRIVE LFO, DRIVE ENV, TONE ENV, LEVEL</b></td></tr>
+    <tr><th>Amp Simulator</th><td>A guitar amp, without the speaker.</td><td><b>GAIN, BASS, MIDDLE, TREBLE, AMP TYPE, LEVEL</b></td></tr>
+    <tr><th>Speaker Sim</th><td>Twelve speaker cabinets.</td><td><b>SPEAKER TYPE</b></td></tr>
+    <tr><th>Resonator</th><td>Rings like the body of an instrument.</td><td><b>SIZE, BALANCE, FILTER TYPE, SIZE LFO, SIZE ENV</b></td></tr>
+    <tr><th>1st SideBandFlt</th><td>Lets a narrow band through, around the key you play.</td><td><b>WIDTH, LPF, HPF, LPF KEY, OCTAVE</b></td></tr>
+    <tr><th>2nd SideBandFlt</th><td>A second sideband filter, with a Q of its own.</td><td><b>WIDTH, LPF, Q, LPF KEY, OCTAVE</b></td></tr>
+    <tr><th>Comb Filter</th><td>A short delay that colours the sound like a comb.</td><td><b>TONE, OCTAVE</b></td></tr>
+    <tr><th>Dual Filter</th><td>Two filters in one.</td><td><b>FILTER TYPE, FLT1 CUT, FLT1 RESO, FLT1 LFO, FLT1 ENV, FLT2 CUT, FLT2 RESO, FLT2 ENV</b></td></tr>
+    <tr><th>TVF</th><td>The synth's own filter.</td><td><b>MODE, CUTOFF, RESONANCE, KEY FOLLOW, ENV DEPTH, LFO DEPTH, RESO LFO, RESO ENV</b></td></tr>
+    <tr><th>Dynamic TVF</th><td>A TVF that also answers how hard you play.</td><td><b>MODE, CUTOFF, RESONANCE, KEY FOLLOW, ENV DEPTH, DYN ENV, LFO DEPTH, RESO ENV</b></td></tr>
+    <tr><th>Compressor</th><td>Evens out loud and quiet.</td><td><b>ATTACK, SUSTAIN, LEVEL</b></td></tr>
+    <tr><th>Limiter</th><td>Keeps peaks down.</td><td><b>THRESHOLD, RELEASE, RATIO, ATTACK, LEVEL</b></td></tr>
+    <tr><th>Freq Shifter</th><td>Moves every frequency by the same amount, so the sound turns metallic.</td><td><b>EFFECT, BALANCE, EFFECT LFO, EFFECT ENV</b></td></tr>
+    <tr><th>Lo-Fi Processor</th><td>Fewer bits and a lower sample rate.</td><td><b>FILTER, BALANCE, BIT DOWN, RATE DOWN, FILTER LFO, FILTER ENV</b></td></tr>
+    <tr><th>TB Filter</th><td>A bass-machine low-pass, then a high-pass.</td><td><b>CUTOFF, RESONANCE, KEY FOLLOW, ENV DEPTH, LFO DEPTH, HPF, HPF ENV, LEVEL</b></td></tr>
+  </table>
+</section>
+
+<section id="amp">
+  <h2>amp</h2>
+  <p class="lead">How loud a note is from its start to its end.</p>
+  <div class="toy" data-toy="envelope"></div>
+  <p>Drag the points or turn the rings. The TVA's LFO moves the level, with a depth, a rate and a delay of its own.</p>
+  <table class="range">
+    <tr><th>LEVEL</th><td>0 to 127</td><td>How loud the zone is.</td></tr>
+    <tr><th>PAN</th><td>0 to 127</td><td>Where it is between left and right.</td></tr>
+    <tr><th>MFX SEND</th><td>0 to 127</td><td>How much of the zone goes to the MFX.</td></tr>
+    <tr><th>CHO SEND</th><td>0 to 127</td><td>How much goes to the chorus.</td></tr>
+    <tr><th>REV SEND</th><td>0 to 127</td><td>How much goes to the reverb.</td></tr>
+  </table>
+</section>
+
+<section id="fx">
+  <h2>fx</h2>
+  <p class="lead">Three effects side by side: MFX, chorus and reverb. The whole patch shares them.</p>
+  <p>Click an effect's name for the list, or step through it with the arrows. Each has a switch, a level, and sends to the effects after it. If an effect makes no difference, look at the sends on <a href="#amp">amp</a> first.</p>
+  <h3>MFX</h3>
+  <p>Thru · Parametric EQ · Graphic EQ · Resonant Filter · Isolator &amp; Flt · Distortion / OD · Amp Simulator · Auto Wah · Humanizer · Dynamic Proc · Tape Echo Sim · Stereo Delay · Multi Tap Delay · Reverse Delay · Vocal Echo · Band Pass Delay · AnalogDly-&gt;Cho · Digital Chorus · Space Chorus · Hexa Chorus · Analog Flanger · BOSS Flanger · Step Flanger · Analog Phaser · Digital Phaser · Rotary · Tremolo/AutoPan · Stereo PitchShf · OD/DS-&gt;Cho/Flg · OD/DS-&gt;Delay · Cho/Flg-&gt;Delay · Enh-&gt;Cho/Flg · Enh-&gt;Delay · Vocal Multi · Guitar Multi · Bass Multi · EP Multi · Keyboard Multi · Phonograph · Radio Tuning · Bit Rate Conv · Pseudo Stereo.</p>
+  <h3>Chorus</h3>
+  <p>Off · Chorus 1 · Chorus 2 · Chorus 3 · Chorus 4 · Feedback Chorus · Flanger · Short Delay · Fbk Short Delay.</p>
+  <h3>Reverb</h3>
+  <p>Room 1 · Room 2 · Room 3 · Hall 1 · Hall 2 · Hall 3 · Garage · Plate · Non-Linear · Delay.</p>
+</section>
+
+<section id="random">
+  <h2><i>6</i>random</h2>
+  <p class="lead">A new patch, made from the one you hear. AMOUNT says how far it may go.</p>
+  <div class="toy" data-toy="random"></div>
+  <p>Every value moves part of the way to a random one. At 25 % the patch is still itself; at 100 % little of it is left. Waves and types change more often at higher amounts. The effects' own settings stay.</p>
+  <p><b>UNDO</b> brings the patch back. The sound pauses for a moment while the new one is sent to the synth. The D-50 and the VC-2 have <b>RANDOM</b> too.</p>
+</section>
+
+<div class="part" id="motion">
+  <h2><i>7</i>motion</h2>
+  <p class="lead">What moves the sound while you play: the matrix, the arpeggio, and other synths.</p>
+</div>
+
+<section id="matrix">
+  <h2>matrix</h2>
+  <p class="lead">Eight slots. Each takes one source and sends it to two places.</p>
+  <p>Click a source or a destination to choose it from a list, and set how strong it is with <b>SENS</b>, from -63 to +63. Sources are MIDI controllers, pitch bend, aftertouch, velocity, the key you play, and the controllers below.</p>
+  <p>The hardware has knobs, a pad and a beam. Here they are on the page and in your DAW's list of parameters, so you can automate them:</p>
+  <table class="range">
+    <tr><th>C1, C2</th><td>CC 20, CC 21</td><td>Two free knobs.</td></tr>
+    <tr><th>PAD X, PAD Y</th><td>CC 22, CC 23</td><td>The square pad. Let go and it returns to the middle, unless the patch has Pad Hold on.</td></tr>
+    <tr><th>BEAM</th><td>CC 24</td><td>In place of the D Beam.</td></tr>
+  </table>
+  <p>A keyboard that sends those controllers on MIDI channel 1 moves the same sources.</p>
+</section>
+
+<section id="arp">
+  <h2>arp</h2>
+  <p class="lead">The patch's arpeggio, with a pattern you can paint.</p>
+  <div class="toy" data-toy="arp"></div>
+  <p>Press an empty step to place the brush there, press a filled one to clear it, and drag to go on. <b>TIE</b>, a thin line, holds the note before it. In the editor you can also scroll over a step to change its value, double-click to type it, and Alt-click to go back to the loaded patch's. Each line is a note or a MIDI controller.</p>
+  <table class="keys">
+    <tr><th>MOTIF</th><td><b>UP</b>, <b>DOWN</b>, <b>UP&amp;DOWN</b>, <b>RANDOM</b>, <b>NOTE-ORDER</b>, <b>RHYTHM</b>, <b>PHRASE</b> or <b>AUTO</b>. Choose <b>RHYTHM</b> or <b>PHRASE</b> to hear a pattern as you recorded it.</td></tr>
+    <tr><th>GRID</th><td>The length of a step: <b>1/4</b>, <b>1/8</b>, <b>1/8.</b>, <b>1/16</b>, <b>1/16.</b> or <b>1/32</b>.</td></tr>
+    <tr><th>OCTAVE</th><td>How far the arpeggio wanders, from -3 to +3.</td></tr>
+    <tr><th>END POINT</th><td>After how many steps it starts again, 1 to 32.</td></tr>
+    <tr><th>KBD VELO</th><td>How much your playing decides the loudness.</td></tr>
+    <tr><th>DURATION</th><td>How long each note lasts.</td></tr>
+    <tr><th>SHUFFLE</th><td>How much it swings.</td></tr>
+    <tr><th>REAL REC</th><td>Records what you play into the pattern while the DAW plays.</td></tr>
+    <tr><th>STEP REC</th><td>Records it one step at a time. <b>TIE</b> and <b>REST</b> take the place of the brush.</td></tr>
+  </table>
+</section>
+
+<section id="xmod">
+  <h2>xmod</h2>
+  <p class="lead">Modulation between plugins. VXT connects to other instances of itself and to every synth with <a href="https://github.com/zerosize-audio/mod">XMOD</a> on the same computer, in any DAW.</p>
+  <p>Press <b>+ ROUTE</b>, choose a source and a destination. What arrives is added to the patch's value while it plays. The patch itself doesn't change, and the routes are saved with your project.</p>
+  <table class="keys">
+    <tr><th>VXT sends</th><td>Both oscillators, five LFOs, 13 envelopes, its output, and <b>C1</b>, <b>C2</b>, <b>PAD X</b> and <b>PAD Y</b>. LFOs and envelopes are those of the voice you played last.</td></tr>
+    <tr><th>VXT takes</th><td>Modulation at every destination of its own matrix. Pitch, pulse width, time, formant, level, pan, sends and the TVF's cutoff and resonance follow at audio speed. The others move about 90 times a second.</td></tr>
+    <tr><th>EXT IN</th><td>Another synth's audio, for an oscillator that is set to Ext In.</td></tr>
+  </table>
+  <p>While a route moves VXT, it reports a little more latency, so that everything is on time when the song plays. In Logic Pro and GarageBand you may have to reload the plugin after you add the first route or remove the last.</p>
+</section>
+
+<div class="part" id="cards">
+  <h2><i>8</i>cards</h2>
+  <p class="lead">The V-Synth XT came with two other instruments inside. Choose one under <b>SETUP</b>, <b>V-CARD</b>.</p>
+  <p>Each card keeps its own patches and edits when you switch.</p>
+</div>
+
+<section id="d-50">
+  <h2>d-50</h2>
+  <p class="lead">The VC-1 card is Roland's D-50. A patch has an upper and a lower tone, and each tone has two partials.</p>
+  <figure class="shot"><img src="media/d50-wg.png" width="1280" height="960" loading="lazy" alt="The WG page of the D-50 with a sample on the left and a square wave on the right"><figcaption>The WG page shows both partials of a tone. U and L at the top left choose the tone.</figcaption></figure>
+  <table class="keys">
+    <tr><th>HOME</th><td>The patch, both tones and the balance between them.</td></tr>
+    <tr><th>PATCHES</th><td>The card's 64 patches. <b>SAVE PATCH</b> works here too.</td></tr>
+    <tr><th>TONE</th><td>The structure of the two partials, the pitch envelope, three LFOs, EQ and chorus.</td></tr>
+    <tr><th>WG</th><td>The waves. A partial is a square or saw with pulse width, or one of 128 samples.</td></tr>
+    <tr><th>TVF</th><td>The filter of each partial, with its envelope.</td></tr>
+    <tr><th>TVA</th><td>The loudness of each partial, with its envelope.</td></tr>
+    <tr><th>COMMON</th><td>How the keyboard is shared out, tuning, bender, portamento, chase, output and reverb.</td></tr>
+  </table>
+</section>
+
+<section id="vc-2">
+  <h2>vc-2</h2>
+  <p class="lead">The VC-2 card is the Vocal Designer, a vocoder. You sing or speak into it and play the notes.</p>
+  <figure class="shot"><img src="media/vc2-home.png" width="1280" height="960" loading="lazy" alt="The HOME page of the Vocal Designer with its signal path"><figcaption>The HOME page of the VC-2. The voice comes in at MIC.</figcaption></figure>
+  <p>It needs a voice: see <a href="#input">audio input</a>.</p>
+  <table class="keys">
+    <tr><th>CARRIER</th><td>What sings: two oscillators and <b>GROWL</b>.</td></tr>
+    <tr><th>MOD</th><td>The voice that drives it, with its pitch, time and formant.</td></tr>
+    <tr><th>VOCODER</th><td>How the two meet: the formant type, attack, release, tone and hold. <b>AUTO NOTE ON</b> is here.</td></tr>
+    <tr><th>EQ / AMP</th><td>Two bands for the carrier, drawn as a curve you can drag, and its level.</td></tr>
+    <tr><th>FX</th><td>MFX, chorus and reverb.</td></tr>
+  </table>
+  <p>The editor can't save a VC-2 patch into a slot. Your edits stay in the DAW project.</p>
+</section>
+
+<section id="input">
+  <h2><i>9</i>audio input</h2>
+  <p class="lead">The vocoder and the Ext In oscillator need sound coming in. There are two plugins for that.</p>
+  <p><b>VXT Emulator</b> is the instrument. It has a stereo sidechain input. <b>VXT Emulator FX</b> is an effect for an audio track. It starts on the VC-2, and you play it from a MIDI track. It replaces the sound of its track, so use a send if you want to keep the dry voice.</p>
+  <table class="keys">
+    <tr><th>Ableton Live</th><td>Set the instrument's sidechain in the device's routing. For the FX, send a MIDI track's output to the FX device.</td></tr>
+    <tr><th>Logic Pro</th><td>Use the Side Chain menu in the plugin's header. The FX is under AU MIDI-controlled Effects, in the instrument slot of a software instrument track. Pick the audio track in its Side Chain menu.</td></tr>
+    <tr><th>Bitwig</th><td>Set the sidechain in the device's inspector. The FX gets its notes from a Note Receiver on its track.</td></tr>
+    <tr><th>Cubase</th><td>Switch on the instrument's side-chain bus. Route MIDI to the FX.</td></tr>
+    <tr><th>REAPER</th><td>Route a track to channels 3/4 of the instrument's track. Send MIDI to the track of the FX.</td></tr>
+  </table>
+</section>
+
+<section id="analyzer">
+  <h2><i>10</i>analyzer</h2>
+  <p class="lead">What comes out of the plugin, as a picture.</p>
+  <p>A spectrum as a curve or in third-octave bands, meters for left and right, an oscilloscope with its trigger, and the phase and correlation of the two channels. <b>LIVE</b> stops and starts the picture, and <b>RESET PEAKS</b> forgets the highest levels.</p>
+</section>
+
+<section id="setup">
+  <h2><i>11</i>setup</h2>
+  <table class="keys">
+    <tr><th>PACKAGE</th><td>The OS file. See <a href="#os">get the OS</a>.</td></tr>
+    <tr><th>V-CARD</th><td>V-Synth, D-50 or VC-2.</td></tr>
+    <tr><th>DAW SYNC</th><td>Takes tempo and position from your DAW.</td></tr>
+    <tr><th>3D BACKGROUND</th><td>The dim model of the XT behind the pages. Switch it off to save graphics work.</td></tr>
+    <tr><th>BUFFER</th><td><b>LOWEST</b> is about 23 ms and the default, <b>LOW</b> 46 ms, <b>NORMAL</b> 93 ms. Your DAW makes up for it when the song plays. Choose a higher one if you hear gaps.</td></tr>
+    <tr><th>ENGINE</th><td>Speed, CPU, dropouts and latency, as they are now.</td></tr>
+  </table>
+  <p>In Logic Pro and GarageBand, reload the plugin after you change <b>BUFFER</b>. Logic can't notice the new latency while the plugin runs.</p>
+</section>
+
+<section id="sounds">
+  <h2>your sounds</h2>
+  <p class="lead">Samples, presets, projects and the PC card are in SETUP, under SOUNDS.</p>
+  <table class="keys">
+    <tr><th>LOAD SAMPLES…</th><td>WAV or AIFF, one or many. They appear in the oscillator's list of waves and are saved with your DAW project. <b>SAVE TO DISK</b> writes them to the synth's own disk as well.</td></tr>
+    <tr><th>SAVE PRESET…</th><td>The patch, with the samples it plays, as a folder. Or without samples, as a <code>.p00</code> file.</td></tr>
+    <tr><th>LOAD PRESET…</th><td>Reads one into the patch number beside <b>INTO</b>.</td></tr>
+    <tr><th>SAVE PROJECT…</th><td>All 512 patches and the samples, as a folder.</td></tr>
+    <tr><th>LOAD PROJECT…</th><td>Reads one. It replaces everything the synth holds.</td></tr>
+    <tr><th>PC CARD</th><td><b>NEW CARD…</b> makes a file that the synth sees as a memory card, 128 MB to 2 GB. Your DAW project only remembers where the file is, so keep the two together.</td></tr>
+    <tr><th>RESET TO FACTORY…</th><td>Back to the patches and disk of the OS file. The card stays as it is.</td></tr>
+  </table>
+  <p>There is room for 272.7 seconds of mono samples at 44.1 kHz, about half that in stereo. A load that doesn't fit says so and changes nothing.</p>
+</section>
+
+<section id="help">
+  <h2><i>12</i>if it is silent</h2>
+  <table class="keys">
+    <tr><th>No package</th><td>Open <b>SETUP</b> and choose the OS ZIP. It has to be the PC file, still packed.</td></tr>
+    <tr><th>It is starting</th><td>The first start takes about a minute and shows its progress. <b>COMPILING</b> goes away by itself.</td></tr>
+    <tr><th>One patch is silent</th><td>Look at the circles on HOME: a dim one is off. Check <b>LEVEL</b> on amp, and the zone you are in.</td></tr>
+    <tr><th>The vocoder is silent</th><td>It needs a voice and notes at the same time. See <a href="#input">audio input</a>.</td></tr>
+    <tr><th>A note hangs</th><td>Press <b>PANIC</b>, the square at the top right.</td></tr>
+    <tr><th>Gaps in the sound</th><td>Set <b>BUFFER</b> to <b>LOW</b> or <b>NORMAL</b>. The emulator has to run faster than real time, so an old computer may not keep up.</td></tr>
+    <tr><th>The window says it needs OpenGL</th><td>The graphics driver is missing or too old for the editor. The sound still works. Install the driver of your graphics card's maker.</td></tr>
+    <tr><th>Pages are missing</th><td>The editor needs OS version 2.02. Another version plays without an editor.</td></tr>
+  </table>
+  <p>Something else? <a href="https://github.com/zerosize-audio/vxt/issues">Tell us on GitHub</a>, with your DAW, your system and the version of VXT.</p>
+</section>
+
+<footer>VXT Emulator is free software under the GPL-3.0. <a href="https://github.com/zerosize-audio/vxt">Source</a>, <a href="https://github.com/zerosize-audio/vxt/blob/main/CHANGELOG.md">changes</a>.<br>An independent project, not affiliated with or endorsed by Roland. V-Synth is a trademark of Roland Corporation. Patch and wave names in the pictures are made up.</footer>
+</main>
+</div>
+</body>
+</html>

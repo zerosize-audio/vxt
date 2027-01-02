@@ -6,6 +6,8 @@ A Roland V-Synth XT as a VST3 and CLAP plugin, and an Audio Unit on macOS. It em
 
 The VC-1 (D-50) and VC-2 (vocoder) cards that come with the XT OS work too.
 
+The [user guide](https://zerosize-audio.github.io/vxt/) explains every page, with drawings you can play with.
+
 ## Download
 
 There are two ways to install: with the Zerosize Audio manager, or by hand from a release zip.

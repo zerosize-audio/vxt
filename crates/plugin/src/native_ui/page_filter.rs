@@ -611,6 +611,21 @@ mod tests {
         Rect::from_min_max(Pos2::new(24.0, 168.0), Pos2::new(616.0, 272.0))
     }
 
+    /// docs/index.html, the user guide, names every COSM type with its controls, and every effect.
+    #[test]
+    fn the_guide_has_every_cosm_type_and_effect() {
+        use vxt_engine::synth_state::{CHORUS_TYPES, COSM_TYPES, MFX_TYPES, REVERB_TYPES};
+        let page = include_str!("../../../../docs/index.html").replace("&gt;", ">").replace("&amp;", "&");
+        for (t, name) in COSM_TYPES.iter().enumerate().skip(1) {
+            let named: Vec<_> = cosm_param_specs(t as u8).iter().map(|s| s.1).filter(|l| !l.starts_with("PARAM ")).collect();
+            let row = page.lines().find(|l| l.contains(&format!("<th>{name}</th>"))).unwrap_or_else(|| panic!("docs/index.html lacks {name}"));
+            assert!(row.contains(&format!("<b>{}</b>", named.join(", "))), "{name}: {named:?}");
+        }
+        for list in [MFX_TYPES, CHORUS_TYPES, REVERB_TYPES] {
+            assert!(page.contains(&list.join(" \u{b7} ")), "docs/index.html lacks one of {list:?}");
+        }
+    }
+
     /// A drag to the point where cutoff 100 and resonance 30 sit gives those values, and sends the
     /// same bytes as the old COSM knobs (`0x02 + 4 × index`, nibble-encoded) for them.
     #[test]
