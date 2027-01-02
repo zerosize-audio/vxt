@@ -37,7 +37,7 @@ mod zone_map;
 
 use std::time::{Duration, Instant};
 
-use nih_plug_egui::egui::{self, Align2, Color32, CornerRadius, Pos2, Rect, Sense, Stroke, StrokeKind, Vec2};
+use egui::{Align2, Color32, CornerRadius, Pos2, Rect, Sense, Stroke, StrokeKind, Vec2};
 use zerosize_ui::metrics::{BUTTON_H, SPACE_2, SPACE_3, SPACE_6};
 use zerosize_ui::{KnobStyle, Type, paint_ring, paint_tracked, tracked_width};
 use vxt_engine::patch_save::{PatchSave, PatchSaveResult};
@@ -1154,7 +1154,7 @@ fn draw_nav(ui: &mut egui::Ui, rect: Rect, state: &mut NativeUiState, setup: boo
 pub(crate) mod tests {
     use super::*;
     use std::collections::HashMap;
-    use nih_plug_egui::egui::{Event, Modifiers};
+    use egui::{Event, Modifiers};
     use crate::native_ui::typed::{self, harness::{Screen, click, enter, text}};
     use vxt_engine::synth_state::{MATRIX_SLOTS, MatrixSlot, PatchEntry, WaveEntry};
 
@@ -1482,7 +1482,7 @@ pub(crate) mod tests {
             frame(&mut st, vec![egui::Event::PointerMoved(at)]);
         }
         if lines != 0.0 {
-            let wheel = egui::Event::MouseWheel { unit: egui::MouseWheelUnit::Line, delta: Vec2::new(0.0, -lines), modifiers: egui::Modifiers::NONE, phase: nih_plug_egui::egui::TouchPhase::Move, source: nih_plug_egui::egui::MouseWheelSource::Unknown };
+            let wheel = egui::Event::MouseWheel { unit: egui::MouseWheelUnit::Line, delta: Vec2::new(0.0, -lines), modifiers: egui::Modifiers::NONE, phase: egui::TouchPhase::Move, source: egui::MouseWheelSource::Unknown };
             frame(&mut st, vec![egui::Event::PointerMoved(at), wheel]);
             for _ in 0..60 {
                 frame(&mut st, vec![egui::Event::PointerMoved(at)]);

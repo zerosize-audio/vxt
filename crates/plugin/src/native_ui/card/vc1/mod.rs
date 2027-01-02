@@ -12,7 +12,7 @@ mod page_tone;
 mod page_wg;
 pub mod params;
 
-use nih_plug_egui::egui::{self, Align2, Pos2, Rect, Stroke, Vec2};
+use egui::{Align2, Pos2, Rect, Stroke, Vec2};
 
 use super::{ANALYZER_PAGE, CardUiState, XMOD_PAGE};
 use crate::native_ui::kit::{self, RingSize};

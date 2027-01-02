@@ -10,7 +10,7 @@
     reason = "picker rows are small indices into the wave and effect tables"
 )]
 
-use nih_plug_egui::egui::{self, Align2, CornerRadius, Pos2, Rect, Sense, Stroke, StrokeKind, Vec2};
+use egui::{Align2, CornerRadius, Pos2, Rect, Sense, Stroke, StrokeKind, Vec2};
 use vxt_engine::synth_state::{ANALOG_WAVES, CHORUS_TYPES, COSM_TYPES, MFX_TYPES, MatrixField, REVERB_TYPES, SynthCatalog};
 use zerosize_ui::{Icon, Type, metrics};
 

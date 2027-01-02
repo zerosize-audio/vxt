@@ -13,7 +13,7 @@
     reason = "envelope and drag maths on bounded 0..=127 values and small screen coordinates"
 )]
 
-use nih_plug_egui::egui::{self, Align2, Color32, Pos2, Rect, Sense, Vec2};
+use egui::{Align2, Color32, Pos2, Rect, Sense, Vec2};
 use vxt_engine::synth_state::{
     EnvState, LFO_WAVES, LfoState, SynthCatalog, addr_env, addr_lfo, addr_zone, dt1_biased, dt1_nib2, dt1_u7,
 };
@@ -613,7 +613,7 @@ mod tests {
     }
 
     use crate::native_ui::typed::{self, harness::{click, enter, text, Screen}};
-    use nih_plug_egui::egui::{Event, Modifiers, PointerButton};
+    use egui::{Event, Modifiers, PointerButton};
 
     /// Top-left of the readout and of the wide numeral under test.
     const ORIGIN: Pos2 = Pos2::new(200.0, 200.0);

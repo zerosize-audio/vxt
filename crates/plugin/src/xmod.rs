@@ -9,9 +9,9 @@ mod ports;
 
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, TryLockError};
 
-use nih_plug::params::persist::PersistentField;
-use nih_plug::prelude::{Transport, nih_log};
-use nih_plug_egui::egui::{Align, Layout, Rect, Ui, UiBuilder, vec2};
+use nice_plug::params::persist::PersistentField;
+use nice_plug::prelude::{Transport, nice_log};
+use egui::{Align, Layout, Rect, Ui, UiBuilder, vec2};
 use vxt_engine::ENGINE_RATE;
 use vxt_engine::patchbay::{Fast, Heard, Listen, Offsets, PatchSlot, Patchbay, max_frames};
 use zerosize_ui::metrics::{BUTTON_H, SPACE_3, SPACE_10};
@@ -329,7 +329,7 @@ impl Seat {
             state.joined = None;
             let (engine, panel) = studio().join::<Patched>(&INFO, loaded.as_deref());
             if let Some(problem) = panel.problem() {
-                nih_log!("XMOD: {problem}");
+                nice_log!("XMOD: {problem}");
             }
             state.joined = Some((panel.clone(), Xmod::new(panel)));
             self.wire([Wiring::Join(Box::new(engine))]);

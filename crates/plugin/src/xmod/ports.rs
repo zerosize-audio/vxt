@@ -2,7 +2,7 @@
 //!
 //! Projects store the ids, so they never change. `ids.txt` lists them.
 
-use nih_plug::prelude::Params;
+use nice_plug::prelude::Params;
 use vxt_engine::synth_state::{ArpLine, ArpState, CosmState, EnvState, LfoState, MatrixSlot, OscState, SynthState, ZoneState};
 use zerosize_xmod::{DestInfo, Fold, PortId, Ports, Rate, Scope, Share, SourceInfo, Unit, ports};
 

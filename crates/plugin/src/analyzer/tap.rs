@@ -173,7 +173,7 @@ fn slot(index: u64) -> usize {
 mod tests {
     use super::*;
     #[cfg(debug_assertions)]
-    use assert_no_alloc::assert_no_alloc;
+    use nice_assert_no_alloc::assert_no_alloc;
 
     const RATE: f32 = 48_000.0;
 

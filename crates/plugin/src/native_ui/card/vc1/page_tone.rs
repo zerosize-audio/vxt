@@ -2,7 +2,7 @@
 //! sub-pages: P-ENV (the pitch envelope graph), LFO (three rows and the pitch-mod depths) and
 //! EQ·CHORUS.
 
-use nih_plug_egui::egui::{self, Align2, Pos2, Rect, Sense, Stroke, Vec2};
+use egui::{Align2, Pos2, Rect, Sense, Stroke, Vec2};
 
 use super::page_home::{P1_PCM, P2_PCM, RING_MOD};
 use super::params::{self as p};

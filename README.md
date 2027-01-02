@@ -135,6 +135,6 @@ Releases happen by themselves. Bump `version` in `crates/plugin/Cargo.toml` and 
 
 ## License and credits
 
-The plugin is GPL-3.0, because the effects engine comes from [gearmulator](https://github.com/dsp56300/gearmulator)'s ESP code. The other crates are MIT or Apache-2.0. Plugin framework: [nih-plug](https://github.com/robbert-vdh/nih-plug).
+The plugin is GPL-3.0, because the effects engine comes from [gearmulator](https://github.com/dsp56300/gearmulator)'s ESP code. The other crates are MIT or Apache-2.0. Plugin framework: [nice-plug](https://codeberg.org/BillyDM/nice-plug).
 
 This is an independent project, not affiliated with or endorsed by Roland. V-Synth is a trademark of Roland Corporation. Please get the OS from Roland and don't redistribute it with this plugin.

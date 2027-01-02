@@ -9,9 +9,9 @@
 
 use std::time::{Duration, Instant};
 
-use nih_plug_egui::egui::{self, Align2, Color32, CornerRadius, Key, Pos2, Rect, Stroke, StrokeKind, Vec2};
-use nih_plug_egui::egui::text::CCursor;
-use nih_plug_egui::egui::text_selection::CCursorRange;
+use egui::{Align2, Color32, CornerRadius, Key, Pos2, Rect, Stroke, StrokeKind, Vec2};
+use egui::text::CCursor;
+use egui::text_selection::CCursorRange;
 use vxt_engine::patch_save::{PatchSave, PatchSaveResult};
 use zerosize_ui::metrics::{BUTTON_H, SPACE_2, SPACE_4};
 use zerosize_ui::{Type, paint_tracked};

@@ -29,7 +29,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use nih_plug_egui::egui::{self, Align2, Color32, CornerRadius, Pos2, Rect, Vec2};
+use egui::{Align2, Color32, CornerRadius, Pos2, Rect, Vec2};
 use vxt_engine::card_sysex::{self, Model};
 use vxt_engine::synth_state::SynthCatalog;
 use vxt_engine::{CardImage, PatchNames};

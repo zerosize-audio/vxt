@@ -5,7 +5,7 @@
 
 use std::time::Instant;
 
-use nih_plug_egui::egui::{self, Align2, Pos2, Rect, Vec2};
+use egui::{Align2, Pos2, Rect, Vec2};
 use vxt_engine::card_sysex::{self, Model};
 use vxt_engine::patch_save::{PatchSaveResult, VC1_NAME_LEN};
 use vxt_engine::PatchNames;
@@ -139,7 +139,7 @@ pub(crate) fn patch_save_result(st: &mut CardUiState, result: PatchSaveResult, n
 
 #[cfg(test)]
 mod tests {
-    use nih_plug_egui::egui::{self, Pos2, Rect};
+    use egui::{Pos2, Rect};
     use vxt_engine::card_sysex::Model;
 
     use super::*;
@@ -206,7 +206,7 @@ mod tests {
 mod save_tests {
     use std::time::Instant;
 
-    use nih_plug_egui::egui::{Event, Key, Modifiers, Pos2, Rect, Vec2};
+    use egui::{Event, Key, Modifiers, Pos2, Rect, Vec2};
     use vxt_engine::card_sysex::{Model, d50_name_codes};
     use vxt_engine::patch_save::{PatchSave, PatchSaveResult};
 

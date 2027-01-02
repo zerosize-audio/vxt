@@ -9,7 +9,7 @@
     reason = "band indices and 0..=30 gains are small"
 )]
 
-use nih_plug_egui::egui::{self, Align2, Pos2, Rect, Sense, Stroke, Vec2};
+use egui::{Align2, Pos2, Rect, Sense, Stroke, Vec2};
 
 use super::params::{self, EQ_HZ, EQ_Q_VALUES};
 use crate::native_ui::card::{self, CardUiState};

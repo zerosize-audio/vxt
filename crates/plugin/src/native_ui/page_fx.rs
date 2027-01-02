@@ -14,7 +14,7 @@
     reason = "FX parameter indices and 0..=127 values are small"
 )]
 
-use nih_plug_egui::egui::{self, Align2, Pos2, Rect, Sense, Stroke, Vec2};
+use egui::{Align2, Pos2, Rect, Sense, Stroke, Vec2};
 use zerosize_ui::{Type, metrics};
 use vxt_engine::synth_state::{
     CHORUS_TYPES, MFX_TYPES, REVERB_TYPES, SynthCatalog, dt1_nib4_biased, dt1_u7,

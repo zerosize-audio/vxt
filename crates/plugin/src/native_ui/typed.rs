@@ -6,7 +6,7 @@
 //! cancels. Text that reads nothing turns the field red and keeps it open. The field stays inside
 //! the screen. These are thin names over the kit for the editors' own controls.
 
-use nih_plug_egui::egui::{self, Rect};
+use egui::{Rect};
 
 pub(crate) use zerosize_ui::entry::{NameEntry, alt_clicked, is_open, read};
 #[cfg(test)]
@@ -45,7 +45,7 @@ pub(crate) fn entry(
 /// egui's double-click window) and builds the pointer and key events the tests send.
 #[cfg(test)]
 pub(crate) mod harness {
-    use nih_plug_egui::egui::{self, CentralPanel, Event, Key, Modifiers, PointerButton, Pos2, RawInput, Rect};
+    use egui::{CentralPanel, Event, Key, Modifiers, PointerButton, Pos2, RawInput, Rect};
 
     pub(crate) struct Screen {
         pub(crate) ctx: egui::Context,
@@ -145,8 +145,8 @@ mod tests {
     use super::*;
     use crate::native_ui::card::{vc1::params as vc1p, vc2::params as vc2p};
     use crate::native_ui::theme;
-    use nih_plug_egui::egui::{Color32, vec2};
-    use nih_plug_egui::egui::{CentralPanel, Event, Key, Modifiers, PointerButton, Pos2, RawInput};
+    use egui::{Color32, vec2};
+    use egui::{CentralPanel, Event, Key, Modifiers, PointerButton, Pos2, RawInput};
 
     fn plain(v: i32) -> String {
         v.to_string()

@@ -87,6 +87,7 @@ jobs:
         run: |
           cargo test --lib
           cargo test -p xtask
+          cargo test -p egui-baseview --lib
 
       - name: Test engine
         run: cargo test -p vxt-engine --lib

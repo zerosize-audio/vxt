@@ -1498,7 +1498,7 @@ pub(crate) mod tests {
         hub.set_package(Path::new(MISSING));
         hub.prefer_pc_card(gone.clone());
         let field = crate::state::PcCardField::new(Arc::clone(&hub));
-        let saved = || nih_plug::params::persist::PersistentField::map(&field, Clone::clone);
+        let saved = || nice_plug::params::persist::PersistentField::map(&field, Clone::clone);
         assert_eq!(saved(), "/Volumes/Gone/Song.img");
         let _ = hub.insert_pc_card(Path::new("/cards/Other.img"));
         assert_eq!(hub.pc_card_path(), gone, "a choice that has not gone in does not replace it");
@@ -1621,7 +1621,7 @@ pub(crate) mod tests {
             bg3d: std::sync::atomic::AtomicBool::new(true),
             card: crate::state::CardField::new(Arc::clone(hub)),
             pc_card: crate::state::PcCardField::new(Arc::clone(hub)),
-            editor_state: nih_plug_egui::EguiState::from_size(crate::EDITOR_SIZE.0, crate::EDITOR_SIZE.1),
+            editor_state: crate::editor_state::EditorState::from_size(crate::EDITOR_SIZE.0, crate::EDITOR_SIZE.1),
             machine_state: crate::state::MachineState::new(Arc::clone(hub)),
             preset: crate::preset::PresetField::new(Arc::clone(hub)),
             work_copy: crate::work_copy::WorkCopyField::new(Arc::clone(hub)),
@@ -1699,8 +1699,8 @@ pub(crate) mod tests {
     fn a_saved_card_is_applied_before_the_machine_state_that_goes_with_it() {
         use std::collections::BTreeMap;
 
-        use nih_plug::params::persist::serialize_field;
-        use nih_plug::prelude::Params;
+        use nice_plug::params::persist::serialize_field;
+        use nice_plug::prelude::Params;
 
         use crate::state::encode_base64;
 
@@ -1859,7 +1859,7 @@ pub(crate) mod tests {
     /// held by another thread for 400 ms, which is what a stalled or booting engine looks like.
     #[test]
     fn saved_state_map_returns_at_once_while_the_engine_is_busy() {
-        use nih_plug::params::persist::PersistentField;
+        use nice_plug::params::persist::PersistentField;
 
         use crate::state::{decode_base64, encode_base64, MachineState};
 

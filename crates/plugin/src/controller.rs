@@ -5,7 +5,7 @@
 //! The parameters are ordinary, so the host saves and automates them like the level knobs. The
 //! [`Sender`] turns their values into CCs, sending each one only when it changes.
 
-use nih_plug::prelude::*;
+use nice_plug::prelude::*;
 use vxt_engine::controllers::{CHANNEL, Controller, cc};
 
 use crate::VxtParams;

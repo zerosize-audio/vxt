@@ -2,7 +2,7 @@
 //! LOWER: tone name, structure as two partial circles, mute by click), the tone-balance crossfader
 //! and eight rings along the bottom.
 
-use nih_plug_egui::egui::{self, Align2, Pos2, Rect, Sense, Stroke, Vec2};
+use egui::{Align2, Pos2, Rect, Sense, Stroke, Vec2};
 use vxt_engine::card_sysex::d50_name;
 
 use super::params::{self as p, PATCH_BASE};
@@ -179,7 +179,7 @@ mod tests {
     use crate::native_ui::card::sample_state;
     use crate::native_ui::typed::harness::{click, enter, text, Screen};
     use crate::native_ui::typed;
-    use nih_plug_egui::egui::Modifiers;
+    use egui::Modifiers;
     use vxt_engine::card_sysex::Model;
 
     /// The page's content rect (1200 × 780) and the crossfader's handle at balance 50.
@@ -212,7 +212,7 @@ mod tests {
     }
 
     /// One frame of the VC-1 HOME hero on `s`; returns the frame's root id.
-    fn hero_frame(s: &mut Screen, st: &mut CardUiState, actions: &mut Vec<NativeAction>, events: Vec<nih_plug_egui::egui::Event>) -> egui::Id {
+    fn hero_frame(s: &mut Screen, st: &mut CardUiState, actions: &mut Vec<NativeAction>, events: Vec<egui::Event>) -> egui::Id {
         let mut root = None;
         s.frame(events, Modifiers::NONE, |ui| {
             root = Some(ui.scope_id());

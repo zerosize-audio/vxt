@@ -9,7 +9,7 @@
     reason = "slot indices and 7-bit matrix values are small; geometry stays in screen points"
 )]
 
-use nih_plug_egui::egui::{self, Align2, Color32, CornerRadius, Painter, Pos2, Rect, Sense, Stroke, StrokeKind, Vec2};
+use egui::{Align2, Color32, CornerRadius, Painter, Pos2, Rect, Sense, Stroke, StrokeKind, Vec2};
 use zerosize_ui::Type;
 use vxt_engine::synth_state::{
     MATRIX_SLOTS, MatrixField, MatrixSlot, SynthCatalog, addr_patch_common, dt1_biased, dt1_u7, matrix_pid,
@@ -706,7 +706,7 @@ mod tests {
 
     #[test]
     fn unknown_values_render_without_panicking() {
-        let ctx = nih_plug_egui::egui::Context::default();
+        let ctx = egui::Context::default();
         ctx.set_fonts(crate::skin::fonts());
         let mut st = NativeUiState::default();
         st.local.matrix[0] = MatrixSlot { source: 120, dest1: 90, sens1: 5, dest2: 78, sens2: -3 };

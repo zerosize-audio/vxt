@@ -19,7 +19,7 @@ mod page_mod;
 mod page_vocoder;
 pub(crate) mod params;
 
-use nih_plug_egui::egui::{self, Align2, Pos2, Rect, Sense, Vec2};
+use egui::{Align2, Pos2, Rect, Sense, Vec2};
 use zerosize_ui::Type;
 
 use super::{ANALYZER_PAGE, BODY_MARGIN, CAPTION_GAP, CardUiState, Param, STATUS_GAP, XMOD_PAGE, caption_at};
@@ -203,7 +203,7 @@ pub(super) fn ring_grid(
 
 #[cfg(test)]
 mod tests {
-    use nih_plug_egui::egui::{self, Pos2, Rect, Vec2};
+    use egui::{Pos2, Rect, Vec2};
     use vxt_engine::card_sysex::{self, Model};
 
     use super::*;
@@ -362,7 +362,7 @@ mod tests {
 
     /// Opens the typed field over the status widget `id` (two clicks, the second a double-click) and
     /// types `typed` with Enter; the widget is laid out first.
-    fn type_over_status(s: &mut crate::native_ui::typed::harness::Screen, st: &mut CardUiState, widget: impl nih_plug_egui::egui::AsIdSalt, typed: &str) {
+    fn type_over_status(s: &mut crate::native_ui::typed::harness::Screen, st: &mut CardUiState, widget: impl egui::AsIdSalt, typed: &str) {
         use crate::native_ui::typed::harness::{click, enter, text};
         let root = status_frame(s, st, vec![], egui::Modifiers::NONE).1;
         let at = s.ctx.read_response(root.with(widget)).expect("laid out").rect.center();

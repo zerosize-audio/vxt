@@ -17,7 +17,7 @@
 
 use std::f32::consts::TAU;
 
-use nih_plug_egui::egui::{self, Align2, Pos2, Rect, Sense, Stroke, Vec2};
+use egui::{Align2, Pos2, Rect, Sense, Stroke, Vec2};
 use vxt_engine::synth_state::{
     ANALOG_WAVES, EnvState, LFO_WAVES, MOD_TYPES, OscState, SynthCatalog, SynthState, addr_env, addr_lfo, addr_zone, dt1_biased, dt1_nib2,
     dt1_nib4_u16, dt1_u7,
@@ -1053,7 +1053,7 @@ mod tests {
     #[test]
     fn the_wave_captions_with_their_hints_fit_the_name_row() {
         use crate::native_ui::typed::harness::Screen;
-        use nih_plug_egui::egui::Modifiers;
+        use egui::Modifiers;
         let longest_analog = wave_caption(0, (ANALOG_WAVES.len() - 1) as u8, 0);
         for caption_text in [longest_analog, wave_caption(1, 0, 511)] {
             let mut s = Screen::new();

@@ -13,7 +13,7 @@
     reason = "bar, scope and meter geometry works in small screen coordinates"
 )]
 
-use nih_plug_egui::egui::{
+use egui::{
     self, Align2, Color32, CornerRadius, Mesh, Painter, Pos2, Rect, Sense, Shape, Stroke,
     StrokeKind, Vec2,
 };
@@ -592,7 +592,7 @@ mod tests {
     use super::*;
     use crate::analyzer::analysis::{Analyzer, Edge, Input};
     use crate::analyzer::tap;
-    use nih_plug_egui::egui::{self, Pos2, Rect, Vec2};
+    use egui::{Pos2, Rect, Vec2};
     use std::f32::consts::TAU;
 
     const SCREEN: Vec2 = crate::native_ui::CANVAS;

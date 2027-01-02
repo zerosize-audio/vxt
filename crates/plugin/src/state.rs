@@ -67,8 +67,8 @@ use std::time::{Duration, Instant};
 #[cfg(feature = "profiling")]
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use nih_plug::params::persist::PersistentField;
-use nih_plug::prelude::nih_error;
+use nice_plug::params::persist::PersistentField;
+use nice_plug::prelude::nice_error;
 #[cfg(feature = "profiling")]
 use vxt_engine::usage;
 use vxt_engine::{CardMode, StateError, StateTiming};
@@ -1147,7 +1147,7 @@ impl Hub {
             }
             Err(e) => {
                 if cfg!(any(debug_assertions, feature = "profiling")) {
-                    nih_error!("VXT Emulator: the saved state is not valid base64: {e}");
+                    nice_error!("VXT Emulator: the saved state is not valid base64: {e}");
                 }
             }
         }
@@ -1717,10 +1717,10 @@ mod tests {
         assert!(decode_base64("TWFuT").is_err());
     }
 
-    /// The host's save and load go through nih-plug's JSON helpers with the field as `T = String`.
+    /// The host's save and load go through nice-plug's JSON helpers with the field as `T = String`.
     #[test]
     fn persist_field_round_trips_through_the_host_json() {
-        use nih_plug::params::persist::{deserialize_field, serialize_field};
+        use nice_plug::params::persist::{deserialize_field, serialize_field};
 
         let hub = Arc::new(Hub::new());
         let field = MachineState::new(Arc::clone(&hub));

@@ -17,7 +17,7 @@
 
 use std::time::Instant;
 
-use nih_plug_egui::egui::{self, Align2, CornerRadius, Pos2, Rect, Sense, Stroke, StrokeKind, Vec2};
+use egui::{Align2, CornerRadius, Pos2, Rect, Sense, Stroke, StrokeKind, Vec2};
 use vxt_engine::patch_save::VSYNTH_NAME_LEN;
 use vxt_engine::synth_state::{CATEGORIES, SynthCatalog};
 use zerosize_ui::metrics::{BUTTON_H, FIELD_H, SPACE_4};
@@ -305,7 +305,7 @@ mod tests {
 mod save_tests {
     use std::time::{Duration, Instant};
 
-    use nih_plug_egui::egui::{Event, Key, Modifiers, Pos2, Rect, Vec2};
+    use egui::{Event, Key, Modifiers, Pos2, Rect, Vec2};
     use vxt_engine::patch_save::{PatchSave, PatchSaveResult};
 
     use super::*;

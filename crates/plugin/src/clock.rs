@@ -499,7 +499,7 @@ mod tests {
     fn a_block_does_not_allocate() {
         let mut clk = ClockGen::new(true);
         let mut out = Block::default();
-        assert_no_alloc::assert_no_alloc(|| {
+        nice_assert_no_alloc::assert_no_alloc(|| {
             clk.block(transport(120.0, true, 3.3), 512, RATE, &mut out);
             out.clear();
             clk.block(transport(120.0, false, 3.3), 512, RATE, &mut out);

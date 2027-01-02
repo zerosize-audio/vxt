@@ -3,7 +3,7 @@
 //! adds its switch, coarse and fine tune. GROWL has its switch, intensity and speed and their mod
 //! depths. Portamento, glide, bender and vibrato sit in a quieter row along the bottom.
 
-use nih_plug_egui::egui::{self, Align2, Pos2, Rect, Vec2};
+use egui::{Align2, Pos2, Rect, Vec2};
 
 use super::params::{self, Osc};
 use crate::native_ui::card::{self, CardUiState};

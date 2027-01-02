@@ -5,7 +5,7 @@
 //! segment, its x sets the segment's time and its y the level it arrives at. The last node is the
 //! end level, which is a switch (0 or 100); only its time can be dragged.
 
-use nih_plug_egui::egui::{self, Pos2, Rect};
+use egui::{Pos2, Rect};
 
 use super::params::{self as p};
 use super::{band, both_partials, ROW_RING};

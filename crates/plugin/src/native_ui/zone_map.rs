@@ -9,7 +9,7 @@
     reason = "zone keys are 0..=127 and lanes are small indices into the overlay's geometry"
 )]
 
-use nih_plug_egui::egui::{self, Align2, CornerRadius, Key, Pos2, Rect, Sense, Stroke, StrokeKind, Vec2};
+use egui::{Align2, CornerRadius, Key, Pos2, Rect, Sense, Stroke, StrokeKind, Vec2};
 use vxt_engine::synth_state::{OscState, SynthCatalog};
 use zerosize_ui::{Icon, Type, metrics, paint_tracked};
 
@@ -362,7 +362,7 @@ mod tests {
     use crate::native_ui::NAV_H;
     use crate::native_ui::tests::sample_state;
     use crate::native_ui::typed::harness::{Screen, texts};
-    use nih_plug_egui::egui::{Event, Modifiers};
+    use egui::{Event, Modifiers};
 
     /// The body the overlay covers on the canvas: between the status line and the navigation line.
     fn body() -> Rect {

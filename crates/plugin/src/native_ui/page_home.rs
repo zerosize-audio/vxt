@@ -12,7 +12,7 @@
     reason = "HOME layout arithmetic on bounded 592-point content geometry"
 )]
 
-use nih_plug_egui::egui::{self, Align2, Color32, Pos2, Rect, Sense, Stroke, Vec2};
+use egui::{Align2, Color32, Pos2, Rect, Sense, Stroke, Vec2};
 use zerosize_ui::metrics::SPACE_4;
 use zerosize_ui::{Type, paint_tracked, tracked_width};
 use vxt_engine::synth_state::{
@@ -632,7 +632,7 @@ mod tests {
     #[test]
     fn alt_click_returns_an_e_ring_to_the_loaded_patch() {
         use crate::native_ui::typed::harness::{Screen, click};
-        use nih_plug_egui::egui::Modifiers;
+        use egui::Modifiers;
         use vxt_engine::synth_state::SynthState;
 
         let mut st = NativeUiState::default();
@@ -662,8 +662,8 @@ mod tests {
         s: &mut crate::native_ui::typed::harness::Screen,
         st: &mut NativeUiState,
         rect: Rect,
-        events: Vec<nih_plug_egui::egui::Event>,
-        modifiers: nih_plug_egui::egui::Modifiers,
+        events: Vec<egui::Event>,
+        modifiers: egui::Modifiers,
     ) -> (Vec<NativeAction>, egui::Id) {
         let (mut actions, mut root) = (Vec::new(), None);
         s.frame(events, modifiers, |ui| {
@@ -677,7 +677,7 @@ mod tests {
     #[test]
     fn typing_a_patch_number_selects_it() {
         use crate::native_ui::typed::{self, harness::{Screen, click, enter, text}};
-        use nih_plug_egui::egui::Modifiers;
+        use egui::Modifiers;
         use vxt_engine::synth_state::midi_select_patch;
 
         let rect = Rect::from_min_size(Pos2::new(40.0, 100.0), Vec2::new(1200.0, 780.0));

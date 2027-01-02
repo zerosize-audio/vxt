@@ -85,7 +85,7 @@ useful to check start-up and logging only.
 - Latency reported to the host: the SETUP → BUFFER fill (4096, 2048 or 1024 frames at 44.1 kHz, so
   about 93, 46 or 23 ms) plus the resampler's delay. The fill never goes below the largest block the
   host has sent plus 320 frames. A change is reported from `process` with `set_latency_samples`. VST3
-  and CLAP hosts pick it up; the Audio Unit doesn't, because nih-plug asks for a restart while
+  and CLAP hosts pick it up; the Audio Unit doesn't, because nice-plug asks for a restart while
   processing and clap-wrapper's AUv2 wrapper ignores restart requests, so an AU host keeps the old
   value until the plugin is reloaded.
 - MIDI is stamped one fill past the playback position, so a message keeps its offset within the host
@@ -108,140 +108,34 @@ useful to check start-up and logging only.
 - The binary exports two plugins: `VXT Emulator`, an instrument with a stereo sidechain input, and `VXT Emulator FX`, an effect with a stereo main input that takes MIDI and starts on the VC-2 card.
 - Audio out: stereo. The host sample rate is converted from 44.1 kHz with `rubato` (256-tap windowed sinc, about 4.4 ms of delay at any rate).
 
-## Vendored baseview and egui-baseview (macOS OpenGL fix, re-entrant events)
+## Plugin framework and editor window
 
-The editor's window comes from `baseview` and its egui backend `egui-baseview`. On macOS their OpenGL
-code made its own context current and then cleared the current context (`clearCurrentContext`) after
-each frame, and dropped the window's GL objects in whatever context was current at the time. VCV Rack
-draws its interface with OpenGL on the same thread, so after the editor was closed VCV's text and menus
-disappeared.
+The plugin is built on [nice-plug](https://codeberg.org/BillyDM/nice-plug). The editor's window comes from the
+`baseview` in the [Zerosize Audio UI kit](https://github.com/zerosize-audio/ui), which `[patch.crates-io]` puts in place
+of the published one, so the window and the controls are of the same commit (see `Cargo.lock`).
 
-This folder patches both crates with `[patch]` entries that point at copies in `vendor/`:
+Three crates are patched with copies in `vendor/`. Each one's `README.md` ends with a "Local patch" section that lists
+the changes:
 
-- `vendor/baseview` is `RustAudio/baseview` at `9a0b42c09d712777b2edb4c5e0cb6baf21e988f0`, the revision
-  `Cargo.lock` uses for `egui-baseview` and `nih_plug_egui`. `Cargo.lock` also lists the revision
-  `579130ecb4f9f315ae52190af42f0ea46aeaa4a2` for nih-plug's standalone wrapper; the `[patch]` replaces
-  that one too, so `cargo tree -i baseview` shows a single package, the vendored copy.
-- `vendor/egui-baseview` is `BillyDM/egui-baseview` at `ec70c3fe6b2f070dcacbc22924431edbe24bd1c0`.
+- `vendor/egui-baseview`: draws egui in the window. Typing, drawing only what changed, and OpenGL next to a host that
+  draws with it too.
+- `vendor/nice-plug`: processing modes for exports, CLAP input buses, VST3 keys.
+- `vendor/nice-plug-core`: the types for these.
 
-Both copies come from the cargo git checkouts at the revisions in `Cargo.lock`, with `.git` and `.github`
-removed. Their licence files are kept (`vendor/baseview/LICENSE-APACHE`, `vendor/baseview/LICENSE-MIT`,
-`vendor/egui-baseview/LICENSE`). I searched upstream for an existing fix and found none.
+In `src/`, `host_window.rs` opens and sizes the window, `editor_state.rs` keeps its size in the project, `host_keys.rs`
+translates keys from VST3 hosts, and `no_opengl.rs` explains an empty window on Windows without a graphics driver.
 
-Changes (search for "Patched in by vxt-plugin" or "vxt-plugin" in `vendor/`):
-
-- `vendor/baseview/src/gl/macos.rs`: `GlContext::make_current` saves the CGL context that is current
-  (`CGLGetCurrentContext`) before making its own current. `make_not_current` restores that saved context
-  (`CGLSetCurrentContext`) instead of clearing the current context. `Drop` restores the saved context
-  first if its own context is still current, so a released context never stays current.
-- `vendor/baseview/src/macos/window.rs` and `view.rs`: `WindowInner::close` now emits
-  `WindowEvent::WillClose` to the handler before it tears the window down. Before this, only a close
-  from the window's close button did. The handler is called only if it is not already borrowed.
-- `vendor/baseview/src/deferred.rs` (new), `src/macos/window.rs`, `src/win/window.rs`,
-  `src/win/drop_target.rs` (issue #2): a window event that arrives while the handler is borrowed (a
-  sheet or modal loop started inside `on_frame` makes the window resign key status or dispatches
-  messages to it) is queued and delivered, in order, when that borrow ends, and its status is
-  `EventStatus::Ignored`. Before, `borrow_mut` panicked inside the native callback, which aborts the
-  host. A frame that arrives while the handler is borrowed is skipped. On Windows the keyboard state
-  is no longer borrowed twice when `PeekMessageW` re-enters the window procedure, and a window
-  destroyed from inside a handler call leaks its state rather than freeing it under that call. The
-  X11 backend owns its handler outright and is never re-entered, so it is unchanged.
-  `vendor/baseview/examples/reenter_on_frame.rs` (macOS) makes the window lose key status from inside
-  `on_frame` and checks that nothing aborts.
-- `vendor/baseview/src/capture.rs` (new), `src/win/window.rs` (issue #4): the Windows window tracks
-  which mouse buttons are down instead of counting them, and handles `WM_CAPTURECHANGED`. When the
-  capture is taken away mid-drag (another window's `SetCapture`, a menu, Alt-Tab, `WM_CANCELMODE`),
-  it forgets those buttons and sends the handler a `ButtonReleased` for each, so the drag ends. Before,
-  the counter never returned to 0, every later click took the capture and never released it, and the
-  host's window could not be moved or clicked. The state is stored before `ReleaseCapture`, whose
-  nested `WM_CAPTURECHANGED` then finds nothing down. macOS and X11 have no such counter.
-- `vendor/baseview/src/close.rs` (new), `src/win/window.rs`, `Cargo.toml` (winapi
-  `processthreadsapi`): the Windows `WindowHandle::close`, which the editor handle calls when the
-  host closes the editor, destroys the window at once instead of posting it a message to destroy
-  itself. The window's state owns the handler, and through the GUI context the plugin instance and
-  its threads, and was freed only when the host next dispatched messages: a host that destroyed the
-  plugin and unloaded the library first left all of that running in unmapped code, and the process
-  crashed. The close is still posted when it comes from another thread or while the window's
-  procedure is on the stack (counted per window for the whole of `wnd_proc`), where destroying would
-  free the state under that call; nothing is done if the window is already gone. A window destroyed
-  by a posted close no longer has its freed state read by the rest of that `wnd_proc` call. macOS
-  already closes at once; X11 now waits for its window thread (next item).
-- `vendor/baseview/src/window_thread.rs` (new), `src/x11/window.rs`, `src/x11/event_loop.rs`: the X11
-  `WindowHandle::close` waits until the window's thread has closed the window and returned, instead of
-  only setting a flag that the thread read at its next wake-up while nothing waited for it. That thread
-  owns the handler, and through the GUI context the plugin instance and its threads, so all of that,
-  and the thread running the library's code, outlived the host's destroy: the plugin's `Drop` ran at
-  some later time on that thread, possibly after the host had unloaded the library. `close` wakes the
-  thread's `poll` through a socket pair polled with the X connection, then waits for it, at most 2 s:
-  a thread stuck on something the closing thread holds (a host callback waiting for the host's main
-  thread) is left to finish on its own, as before, instead of hanging the host. On the window's own
-  thread `close` still only sets the flag. Dropping the handle without `close` now closes the same way;
-  before, nothing closed that window.
-- `vendor/egui-baseview/src/window.rs`: handles `WillClose` by calling `Renderer::destroy`.
-- `vendor/baseview/src/window.rs` and `src/win/window.rs` (`Window::is_visible`),
-  `vendor/egui-baseview/src/window.rs`: while the window, or the host window around it, is hidden or
-  minimised, frames are not drawn. The UI code still runs, since it also records notes and applies
-  edits, and texture changes are held until the next drawn frame. A minimised window cost 60 frames a
-  second, a whole core with NVIDIA's OpenGL driver (GTX 1060). Windows only: elsewhere
-  `is_visible` is always true.
-- `vendor/egui-baseview` and `vendor/nih_plug_egui` re-export `egui_glow`, for the editor's 3D background.
-- `vendor/nih_plug_egui/src/editor.rs`: no vsync on Windows. Intel's OpenGL driver busy-waits for the
-  vertical blank in `SwapBuffers`, which took about 90 % of a core on the UI thread (HD Graphics 630);
-  baseview's 15 ms frame timer paces the frames there. Other systems keep vsync.
-- `vendor/egui-baseview/src/window.rs`: on Windows, a frame that looks like the one on screen is not
-  drawn. The UI code runs at every tick as before, and its shapes, size and texture changes are compared
-  with those last drawn, so a widget needs no repaint request of its own. The picture is drawn at least
-  once a second all the same, in case the system lost it. The editor's 3D background moves 30 times a
-  second and keeps its paint callback in between, since a new callback always counts as a change.
-- `vendor/egui-baseview/src/renderer/opengl/renderer.rs`: on Windows, synchronous debug output is on,
-  which keeps NVIDIA's driver from running the GL calls on a thread of its own. That thread spun
-  between frames and took a whole core while the editor was open (GTX 1060: 120 to 25 % of a core for
-  the standalone, idle). Drivers without debug output are left alone.
-- `vendor/egui-baseview/src/renderer/opengl/renderer.rs`: `Renderer::destroy` deletes the painter's GL
-  objects while the window's own context is current, then restores the previous one. The painter is
-  no longer dropped on whatever context the host has current. If `destroy` never ran, the painter's
-  objects are leaked (they are freed with the NSOpenGLContext) rather than deleted in a foreign context.
-- `Cargo.toml`: `[patch]` entries, and `vendor/*` excluded from the workspace.
-- Warnings, since CI builds with `-D warnings` and a patched crate's lints are not capped:
-  `vendor/baseview/Cargo.toml` declares objc's `cfg(feature = "cargo-clippy")`, `src/win/window.rs`
-  names its elided lifetimes, `src/win/drop_target.rs` allows the Windows API parameter names, and
-  `vendor/nih_plug_egui/src/widgets/param_slider.rs` types a float literal.
-
-The egui 0.37 port and the window sizing:
-
-- `vendor/egui-baseview/src/window.rs`: each frame runs through `Context::run_ui`, which lays a discarded
-  pass out again itself. An `InnerSize` command is in egui's zoomed points, and only a frame's last one
-  is used. A frame with texture changes is painted even if nothing asked for a repaint. Modifier keys
-  reach egui as `ModifiersChanged` events. Resizing and dragging past the window's edge are the UI
-  kit's (`zerosize_ui::window`), so nothing here holds the pointer back.
-- `vendor/baseview/src/x11/window.rs`, `Cargo.toml`: `has_focus` and `focus` use `zerosize-x11`, and
-  `vendor/egui-baseview` takes the keyboard when a text field becomes active on Linux as on macOS.
-- `vendor/baseview/src/win/typing.rs` (new), `src/win/window.rs`, `src/window.rs` (`begin_typing`,
-  `end_typing`), `vendor/egui-baseview/src/window.rs` (issue #15): on Windows an embedded window never took
-  the focus, so no key reached a text field. It takes the focus while a field is open, and a message hook
-  gives it its keys before the host's loop can use them. When the field closes, the focus goes back to the
-  window that had it. Keys with Alt stay with the host. `src/windows_window_tests.rs` checks it with real windows.
-- `vendor/baseview/src/gl/win.rs`, `src/win/window.rs`: without a graphics driver Windows has only OpenGL 1.1.
-  Upstream panicked when it opened a window there, which aborted the host. The window now shows a text in
-  place of the editor and closes as usual. `src/windows_window_tests.rs` opens such a window.
-- `vendor/baseview/src/x11/keyboard.rs`: Alt, Num Lock and Meta are read from the X modifier masks. Upstream
-  reads mouse button masks, so on Linux every release of the left button came with Alt held.
-- The `wgpu` renderer is not used and not built. Its texture upload follows egui 0.37, but its `wgpu`
-  version does not match `egui-wgpu` 0.37.
-
-Not verified in VCV (the user's check): that VCV's interface survives the editor being closed and
-reopened. The standalone opens and runs without errors (`--backend dummy`); a window open and close
-through the GUI was not automated.
+CI builds with `-D warnings`, which also counts for patched crates.
 
 ## Why a separate workspace
 
-nih-plug's `standalone` feature pulls in `midir` 0.9, which links `alsa` 0.7. The `poc` frontend in
+nice-plug's `standalone` feature pulls in `midir` 0.9, which links `alsa` 0.7. The `poc` frontend in
 the main emu workspace uses `cpal` 0.18, which links `alsa` 0.9. Cargo refuses to resolve two packages
 that link the same native library, so the two cannot share one workspace. This folder has its own
 `Cargo.lock` and `target/`.
 
-The bundler in `nih_plug_xtask` finds the workspace root by walking up to the outermost `Cargo.toml`,
-which here would be the emu workspace. `xtask/` therefore calls `nih_plug_xtask::build` and `bundle`
+The bundler in `nice_plug_xtask` finds the workspace root by walking up to the outermost `Cargo.toml`,
+which here would be the emu workspace. `xtask/` therefore calls `nice_plug_xtask::build` and `bundle`
 directly from this folder.
 
 ## Editor

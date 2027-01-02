@@ -4,7 +4,7 @@
 //! list of all, and the OSC page's PCM picture of the wave as the hero. Rings for coarse, fine and
 //! keyfollow, and the LFO, P-ENV and BENDER modes as small segments.
 
-use nih_plug_egui::egui::{self, Align2, Pos2, Rect, Sense, Shape, Stroke, Vec2};
+use egui::{Align2, Pos2, Rect, Sense, Shape, Stroke, Vec2};
 
 use super::page_home::{P1_PCM, P2_PCM};
 use super::params::{self as p};
@@ -196,7 +196,7 @@ mod tests {
     use super::*;
     use crate::native_ui::card::sample_state;
     use crate::native_ui::typed::harness::{click, enter, text, Screen};
-    use nih_plug_egui::egui::{Event, Modifiers, PointerButton};
+    use egui::{Event, Modifiers, PointerButton};
     use vxt_engine::card_sysex::Model;
 
     /// The PCM hero's content rect, and the wave's value field's point on the drawn numeral.

@@ -3,7 +3,7 @@
 //! Near-black ground, white line ink, grey hairlines and a single orange highlight that marks the
 //! one active thing on screen (selected tab, edited value, active zone, power-on LED, drag).
 
-use nih_plug_egui::egui::{Color32, FontId, Painter};
+use egui::{Color32, FontId, Painter};
 use zerosize_ui::{Neutrals, Skin};
 
 use crate::skin;
