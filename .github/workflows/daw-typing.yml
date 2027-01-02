@@ -1,6 +1,6 @@
 name: daw-typing
 
-# Typing into the editor inside REAPER on Windows, the released version next to this branch. See
+# Typing into the editor inside REAPER on Windows: the released version NEW_TAG next to BASE_TAG. See
 # .github/daw/typing_test.py. REAPER comes from reaper.fm and the OS package from Roland at run time
 # (checked by SHA-256). Neither they nor anything made from them is cached or uploaded.
 on:
@@ -20,40 +20,15 @@ defaults:
 
 env:
   BASE_TAG: v0.3.1
+  NEW_TAG: v0.3.2
   OS_URL: https://static.roland.com/assets/media/zip/VSYNTHXTv202.zip
   MESA_URL: https://github.com/pal1000/mesa-dist-win/releases/download/26.3.3/mesa3d-26.3.3-release-msvc.7z
   MESA_SHA256: 13e1eac06eae95235d9fc539479e76249aae620073db2a9f3724c25a4d92f48c
   OS_SHA256: e994487fb12c5f96bce1eede9a545c9ff1702727d7eb70c0db94aa845baba32c
 
 jobs:
-  build:
-    runs-on: windows-latest
-    timeout-minutes: 60
-    steps:
-      - uses: actions/checkout@v4
-      # Built once per state of the source, so a change to the test alone starts at once.
-      - uses: actions/cache@v4
-        id: built
-        with:
-          path: plugin.tgz
-          key: daw-plugin-Windows-${{ hashFiles('crates/**', 'Cargo.*') }}
-      - uses: dtolnay/rust-toolchain@stable
-        if: steps.built.outputs.cache-hit != 'true'
-      - name: Bundle
-        if: steps.built.outputs.cache-hit != 'true'
-        working-directory: crates/plugin
-        run: |
-          cargo xtask bundle vxt-plugin --release
-          tar -czf ../../plugin.tgz -C target/bundled .
-      - uses: actions/upload-artifact@v4
-        with:
-          name: plugin-Windows
-          path: plugin.tgz
-          retention-days: 3
-
   typing:
     name: ${{ matrix.format }} in REAPER ${{ matrix.reaper }}, graphics ${{ matrix.graphics }}
-    needs: build
     strategy:
       fail-fast: false
       matrix:
@@ -72,20 +47,19 @@ jobs:
         with:
           python-version: "3.13"
       - run: python -m pip install --quiet numpy psutil
-      - uses: actions/download-artifact@v4
-        with:
-          name: plugin-Windows
-          path: built
       - name: Both plugin versions
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          mkdir new base released
-          tar -xzf built/plugin.tgz -C new
-          gh release download "$BASE_TAG" -R "$GITHUB_REPOSITORY" -p "*Windows.zip" -D released
-          python -m zipfile -e released/*.zip released/files
-          find released/files -maxdepth 2 -name 'VXT Emulator.*' -exec cp -R {} base/ \;
+          for pair in "base $BASE_TAG" "new $NEW_TAG"; do
+            set -- $pair
+            mkdir "$1" "zip-$1"
+            gh release download "$2" -R "$GITHUB_REPOSITORY" -p "*Windows.zip" -D "zip-$1"
+            python -m zipfile -e "zip-$1"/*.zip "zip-$1/files"
+            find "zip-$1/files" -maxdepth 2 -name 'VXT Emulator.*' -exec cp -R {} "$1/" \;
+            (cd "zip-$1" && ls *.zip)
+          done
       - name: Download the V-Synth XT OS package
         run: |
           set -euo pipefail
