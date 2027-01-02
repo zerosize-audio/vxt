@@ -204,13 +204,38 @@ class Session:
         found = re.search(rb'"preset":"\\"([A-Za-z0-9+/=]*)\\""', data)
         return base64.b64decode(found[1]) if found else None
 
-    def run(self):
-        self.wait("ready", 800)
+    def find_editor(self):
         time.sleep(2)
+        self.editor = None
         for window in self.own():
             editors = [c for c in windows(user.EnumChildWindows, window) if class_of(c).startswith("Baseview")]
             if editors:
                 self.editor, self.window = editors[0], window
+
+    def run_without_graphics(self):
+        """The editor cannot be drawn: its window says so, twice, and REAPER and the sound go on."""
+        self.wait("ready", 800)
+        for time_ in ("first", "second"):
+            self.find_editor()
+            said = [title_of(c) for c in windows(user.EnumChildWindows, self.editor)] if self.editor else []
+            self.check(f"the window says what is missing, the {time_} time", any("needs OpenGL 3.2" in t for t in said), repr(said))
+            self.click((640, 480), 2)
+            self.space_plays("with the window open")
+            press(" ")
+            time.sleep(4)
+            self.ask("peak")
+            peak = float([v for e, v in self.events() if e == "peak"][-1])
+            self.check("the synth sounds with the window open", peak > 0.03, f"peak {peak:.2f}")
+            self.ask("stop")
+            self.ask("close")
+            self.find_editor()
+            self.check("the window closes", self.editor is None and self.process.poll() is None)
+            self.ask("open")
+        self.ask_quit()
+
+    def run(self):
+        self.wait("ready", 800)
+        self.find_editor()
         user.SetWindowPos(self.window, 0, 0, 0, 0, 0, 1 | 4)
         time.sleep(1)
         rect = w.RECT()
@@ -290,6 +315,7 @@ def main():
     parser.add_argument("--package", type=pathlib.Path, required=True)
     parser.add_argument("--work", type=pathlib.Path, required=True)
     parser.add_argument("--format", required=True)
+    parser.add_argument("--no-graphics", action="store_true", help="this machine has no OpenGL driver")
     parser.add_argument("--startup-script", action="store_true", help="for REAPER 5, which takes no script on its command line")
     parser.add_argument("versions", nargs="+")
     args = parser.parse_args()
@@ -298,7 +324,7 @@ def main():
         print(f"{version}:", flush=True)
         session = Session(version, pathlib.Path(folder).resolve(), args)
         try:
-            session.run()
+            session.run_without_graphics() if args.no_graphics else session.run()
         except Exception as error:  # pylint: disable=broad-except
             session.check("the session ran to its end", False, str(error))
             print("  windows:", [(class_of(h), title_of(h)[:60], [title_of(c) for c in windows(user.EnumChildWindows, h)][:6]) for h in session.own()], [e for e in session.events() if e[0] != "state"][-5:])

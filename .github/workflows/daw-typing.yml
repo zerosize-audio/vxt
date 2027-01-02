@@ -62,7 +62,8 @@ jobs:
           - { format: CLAP, reaper: "786", major: 7, graphics: software }
           - { format: VST3, reaper: "599", major: 5, graphics: software, options: --startup-script }
           # No OpenGL driver, as a virtual machine or a remote desktop can have.
-          - { format: VST3, reaper: "786", major: 7, graphics: none }
+          - { format: VST3, reaper: "786", major: 7, graphics: none, options: --no-graphics }
+          - { format: CLAP, reaper: "786", major: 7, graphics: none, options: --no-graphics }
     runs-on: windows-latest
     timeout-minutes: 60
     steps:

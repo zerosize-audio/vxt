@@ -76,6 +76,10 @@ local function session()
         r.Main_OnCommand(1016, 0)
       elseif what == "close" then
         r.TrackFX_Show(track, 0, 2)
+      elseif what == "open" then
+        r.TrackFX_Show(track, 0, 3)
+      elseif what == "peak" then
+        log("peak", r.Track_GetPeakInfo(track, 0))
       elseif what == "quit" then
         r.TrackFX_Delete(track, 0)
         wait(1)
